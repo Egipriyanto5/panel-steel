@@ -190,7 +190,8 @@ class TestPanelTugasFeatures(unittest.TestCase):
             self.assertEqual(st.settings["paralel"],7)
             ex=e.export_data(); self.assertNotIn("steel_api_key",ex["settings"])
     def test_paralel_default(self):
-        self.assertEqual(eng.DEFAULT_SETTINGS["paralel"],10)
+        self.assertEqual(eng.DEFAULT_SETTINGS["paralel"],3)  # P0 hard cap
+        self.assertEqual(eng.PARALEL_HARD_CAP,10)
 
 class TestImportAktifPanelTugas(unittest.TestCase):
     def test_import_file_aktif(self):
@@ -314,6 +315,109 @@ class TestAutoWd(unittest.TestCase):
             self.assertEqual(e.maybe_auto_wd(a)["status"], "unknown")
             self.assertEqual(e.pr.posts, [])
             self.assertEqual(len(e.store.wd_log), 1)  # log tidak spam
+
+
+class TestRotasiApiKey(unittest.TestCase):
+    def _engine(self, d, n=12):
+        st = eng.Store(d)
+        e = eng.Engine.__new__(eng.Engine); e.store = st
+        e.running, e.status = {}, {}
+        teks = "\n".join(f"steel-key-{i:02d}-rahasia" for i in range(n))
+        baru, total = e.tambah_keys(teks)
+        self.assertEqual((baru, total), (n, n))  # stok 10+ key
+        return e, st
+
+    def test_migrasi_key_lama_dan_masked(self):
+        s = dict(eng.DEFAULT_SETTINGS, steel_api_key="key-lama-rahasia",
+                 steel_api_keys=[])
+        pool = eng.ensure_key_pool(s)
+        self.assertEqual(len(pool), 1)
+        pub = eng.public_keys(s)
+        self.assertNotIn("key-lama-rahasia", json.dumps(pub))
+        self.assertTrue(pub[0]["masked"].endswith("hasia") or "••••" in pub[0]["masked"])
+
+    def test_rotasi_habis_rate_limit_sampai_sukses(self):
+        with tempfile.TemporaryDirectory() as d:
+            e, st = self._engine(d, 12)
+            a = eng.new_account("akun1")
+            dipakai = []
+            def fn(key):
+                dipakai.append(key)
+                if len(dipakai) == 1:
+                    return {"status":"macet","info":"insufficient_funds",
+                            "steel_create_failed":True,"key_error":"habis",
+                            "profile_id":"","cost_usd":0}
+                if len(dipakai) == 2:
+                    return {"status":"macet","info":"429 rate limit",
+                            "steel_create_failed":True,"key_error":"cooldown",
+                            "profile_id":"","cost_usd":0}
+                return {"status":"ok","info":"klik follow","profile_id":"p1",
+                        "credits_used":0.0123,"cost_usd":0.0123,
+                        "session_id":"sess1"}
+            hasil = e._steel_rotasi(a, "follow", fn)
+            self.assertEqual(hasil["status"], "ok")
+            self.assertEqual(len(dipakai), 3)  # otomatis key berikutnya
+            pub = eng.public_keys(st.settings)
+            self.assertEqual(pub[0]["status"], "habis")
+            self.assertEqual(pub[1]["status"], "cooldown")
+            self.assertTrue(pub[2]["aktif"])
+            self.assertEqual(pub[2]["usage_usd"], 0.0123)
+            self.assertEqual(len(st.steel_usage), 3)
+            # Usage per key + Biaya Steel, tanpa key utuh di status publik
+            b = eng.biaya_summary(st)
+            self.assertEqual(b["sessions"], 3)
+            self.assertEqual(b["keys_sehat"], 10)
+            self.assertNotIn("steel-key-02-rahasia",
+                             json.dumps(e.public_status()))
+
+    def test_semua_key_habis_pesan_jelas_dan_reset(self):
+        with tempfile.TemporaryDirectory() as d:
+            e, st = self._engine(d, 2)
+            a = eng.new_account("akun1")
+            hasil = e._steel_rotasi(a, "follow", lambda k: {
+                "status":"macet","info":"budget_exceeded","profile_id":"",
+                "steel_create_failed":True,"key_error":"habis","cost_usd":0})
+            self.assertIn("Semua API key", hasil["info"])
+            e.reset_key(eng.public_keys(st.settings)[0]["id"])
+            self.assertEqual(eng.public_keys(st.settings)[0]["status"], "sehat")
+            e.hapus_key(eng.public_keys(st.settings)[0]["id"])
+            self.assertEqual(len(st.settings["steel_api_keys"]), 1)
+
+    def test_classify_key_error(self):
+        self.assertEqual(eng.classify_key_error("insufficient_funds"), "habis")
+        self.assertEqual(eng.classify_key_error("402 payment required"), "habis")
+        self.assertEqual(eng.classify_key_error("429 Too Many Requests"), "cooldown")
+        self.assertEqual(eng.classify_key_error("concurrency limit"), "cooldown")
+        self.assertEqual(eng.classify_key_error("401 invalid api key"), "invalid")
+        self.assertEqual(eng.classify_key_error("tombol follow tidak ketemu"), "")
+
+    def test_export_import_tidak_bawa_stok_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            e, st = self._engine(d, 3)
+            ex = e.export_data()
+            self.assertNotIn("steel_api_keys", ex["settings"])
+            self.assertNotIn("steel-key-00", json.dumps(ex))
+            e.import_data(json.dumps({"settings":{"steel_api_keys":[
+                {"key":"key-penyusup-rahasia"}],"paralel":5},
+                "accounts":[{"nama":"akun9","sessionid":"s"}]}))
+            self.assertEqual(len(st.settings["steel_api_keys"]), 3)
+            self.assertNotIn("penyusup", json.dumps(st.settings["steel_api_keys"]))
+
+    def test_biaya_wallet_sync_dan_circuit(self):
+        with tempfile.TemporaryDirectory() as d:
+            e, st = self._engine(d, 1)
+            st.settings["wallet_balance_usd"] = 10.0
+            st.settings["wallet_sync_at"] = time.time() - 60
+            st.steel_usage = [{"time":int(time.time()),"cost_usd":2.5,
+                               "ok":True,"key_id":"x"}]
+            b = eng.biaya_summary(st)
+            self.assertEqual(b["sisa_estimasi"], 7.5)
+            self.assertTrue(b["alert"])  # di bawah $10
+            a = eng.new_account("akun1")
+            for _ in range(3):
+                e._catat_incident(a, "suspend")
+            self.assertTrue(e._circuit_aktif())
+            self.assertIn("Circuit", e.start_all())
 
 
 if __name__=="__main__": unittest.main(verbosity=1)

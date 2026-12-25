@@ -18,12 +18,35 @@ import time
 
 import requests
 
-from engine import STEEL_BASE, classify_page, ds_user_id_from_sessionid, \
-    steel_payload
+from engine import STEEL_BASE, classify_key_error, classify_page, \
+    ds_user_id_from_sessionid, steel_payload
 
 
 class SteelError(Exception):
-    pass
+    def __init__(self, pesan, status_code=0):
+        super().__init__(pesan)
+        self.status_code = status_code
+        self.key_error = classify_key_error(f"{status_code} {pesan}")
+
+
+def _credits(data):
+    """creditsUsed dari respons Steel (session/release), kalau ada.
+    Diperlakukan sebagai biaya USD tercatat; tidak ada = estimasi
+    durasi $0.10/jam di _jalankan, ditandai credits_used None."""
+    if not isinstance(data, dict):
+        return None
+    for k in ("creditsUsed", "credits_used", "costUsd", "cost_usd", "cost"):
+        try:
+            if data.get(k) is not None:
+                return float(data[k])
+        except (TypeError, ValueError):
+            pass
+    for v in data.values():
+        if isinstance(v, dict):
+            c = _credits(v)
+            if c is not None:
+                return c
+    return None
 
 
 def create_session(api_key, account, settings):
@@ -37,23 +60,28 @@ def create_session(api_key, account, settings):
     try:
         data = r.json()
     except Exception:
-        raise SteelError(f"Steel HTTP {r.status_code} bukan JSON")
+        raise SteelError(f"Steel HTTP {r.status_code} bukan JSON", r.status_code)
     if r.status_code >= 400 or not data.get("websocketUrl"):
         # Pesan error Steel tidak memuat API key; potong pendek saja.
         pesan = str(data.get("message") or data.get("error")
-                    or r.status_code)[:160]
-        raise SteelError(f"Steel buat session gagal: {pesan}")
+                    or data.get("code") or r.status_code)[:160]
+        raise SteelError(f"Steel buat session gagal: {pesan}", r.status_code)
     return data
 
 
 def release_session(api_key, session_id):
+    """Release + ambil creditsUsed dari respons kalau Steel memberi."""
     if not session_id:
-        return
+        return None
     try:
-        requests.post(f"{STEEL_BASE}/v1/sessions/{session_id}/release",
-                      headers={"Steel-Api-Key": api_key}, timeout=30)
+        r = requests.post(f"{STEEL_BASE}/v1/sessions/{session_id}/release",
+                          headers={"Steel-Api-Key": api_key}, timeout=30)
+        try:
+            return _credits(r.json())
+        except Exception:
+            return None
     except Exception:
-        pass  # timeout 15 menit Steel jadi pengaman terakhir
+        return None  # timeout 15 menit Steel jadi pengaman terakhir
 
 
 def _inject_cookies(context, account):
@@ -129,6 +157,10 @@ def _jalankan(api_key, account, settings, url, aksi=None):
     """Buka url di Steel; aksi None = health check saja.
     Return {status, info, profile_id}."""
     session = None
+    mulai = time.time()
+    kotak = []
+    def selesai(d):
+        kotak.append(d); return d
     try:
         session = create_session(api_key, account, settings)
         profile_id = session.get("profileId") or account.get(
@@ -146,48 +178,57 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                 _dismiss_dialogs(page)
                 status = classify_page(_page_text(page), page.url)
                 if status != "ok":
-                    return {"status": status,
+                    return selesai({"status": status,
                             "info": f"halaman IG: {status} di {page.url[:80]}",
-                            "profile_id": profile_id}
+                            "profile_id": profile_id})
                 if aksi is None:
-                    return {"status": "ok", "info": "halaman IG bersih",
-                            "profile_id": profile_id}
+                    return selesai({"status": "ok", "info": "halaman IG bersih",
+                            "profile_id": profile_id})
                 hasil = _klik_follow(page) if aksi == "follow" \
                     else _klik_like(page)
                 if not hasil:
                     status = classify_page(_page_text(page), page.url)
                     if status != "ok":
-                        return {"status": status,
+                        return selesai({"status": status,
                                 "info": f"sesudah buka target: {status}",
-                                "profile_id": profile_id}
-                    return {"status": "macet",
+                                "profile_id": profile_id})
+                    return selesai({"status": "macet",
                             "info": f"tombol {aksi} tidak ketemu di halaman "
                                     "(target hilang/private?)",
-                            "profile_id": profile_id}
+                            "profile_id": profile_id})
                 page.wait_for_timeout(random.randint(2500, 4000))
                 _dismiss_dialogs(page)
                 status = classify_page(_page_text(page), page.url)
                 if status != "ok":
-                    return {"status": status,
+                    return selesai({"status": status,
                             "info": f"sesudah {hasil}: {status}",
-                            "profile_id": profile_id}
-                return {"status": "ok", "info": hasil,
-                        "profile_id": profile_id}
+                            "profile_id": profile_id})
+                return selesai({"status": "ok", "info": hasil,
+                        "profile_id": profile_id})
             finally:
                 try:
                     browser.close()
                 except Exception:
                     pass
     except SteelError as e:
-        return {"status": "macet", "info": str(e), "profile_id": ""}
+        return selesai({"status": "macet", "info": str(e), "profile_id": "",
+                        "steel_create_failed": True,
+                        "key_error": e.key_error})
     except Exception as e:
         teks = f"{type(e).__name__}: {e}"
         status = classify_page(teks)
-        return {"status": status if status != "ok" else "macet",
-                "info": teks[:200], "profile_id": ""}
+        return selesai({"status": status if status != "ok" else "macet",
+                "info": teks[:200], "profile_id": ""})
     finally:
-        if session:
-            release_session(api_key, session.get("id"))
+        credits = release_session(api_key, session.get("id")) if session else None
+        if kotak:
+            d = kotak[0]
+            d["session_id"] = (session or {}).get("id") or ""
+            d["credits_used"] = credits
+            durasi = max(0.0, time.time() - mulai)
+            d["cost_usd"] = round(credits, 4) if credits is not None else (
+                round(durasi / 3600 * 0.10, 4) if session else 0.0)
+            d["cost_estimasi"] = credits is None
 
 
 def do_action(api_key, account, settings, action, target):

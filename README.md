@@ -153,3 +153,37 @@ STOP/macet/sesi mati). Di Panel Steel: Setting > pilih file (nama
 file + jumlah akun langsung tampil), lalu IMPORT FILE ITU — ada
 progress kirim dan error jelas kalau gagal. API key Steel, password
 proxy, dan profile Steel lama dipertahankan.
+
+## Layout mock Yus + Biaya Steel + rotasi API key (v3)
+
+Dashboard layout profesional mock Yus Jas: sidebar Ringkasan / Akun /
+Feedback / Suspend / **Biaya Steel** / Log WD / Riwayat (filter
+kategori) / Setting, hero saldo + rem keamanan P0, KPI, banner risiko,
+card akun, command bar bawah.
+
+**Stok + rotasi API key Steel:** tab **Biaya Steel > Tambah stok API
+key** — tempel 1 key per baris, boleh 3, 4, 10, atau lebih sekaligus
+(Egi isi sendiri, hidden; key hanya tampil tersamar `••••1234`).
+Urutan pakai = urutan stok. Kalau buat session Steel gagal karena
+kredit habis / `insufficient_funds` / `budget_exceeded` / key invalid,
+key itu ditandai **habis**; kalau rate-limit / 429 / concurrency,
+key **cooldown 15 menit**; panel otomatis lanjut ke key berikutnya
+tanpa menghentikan akun. Tombol **Reset sehat** / **Hapus** per key
+ada di tabel stok. Key lama 1 biji dari Setting versi sebelumnya
+otomatis dimigrasi jadi Key utama. Stok key tidak ikut export dan
+dipertahankan saat import.
+
+**Biaya Steel:** `creditsUsed` tiap session dicatat per key/akun
+(kalau Steel tidak memberi angka, biaya diestimasi dari durasi
+session). Tab Biaya menampilkan usage hari ini/30 hari, session,
+biaya per tugas sukses, usage per key, dan estimasi sisa kredit =
+saldo Wallet terakhir (sync manual dari Wallet Steel) dikurang usage
+sesudah sync, lengkap burn rate + alert sisa menipis.
+
+**P0:** circuit breaker (≥3 suspend/feedback/429 dalam 1 jam → fleet
+ditahan 6 jam, manual 1 akun = canary), attempt budget fleet/jam,
+stagger restart 20 detik/akun, hard cap paralel 10 (default 3),
+lock anti-dobel akun di `/tmp/prsocial-account-locks` (panel lama
+belum membaca lock ini), login dashboard rate-limit + audit,
+header keamanan. HTTPS tetap lewat reverse proxy/Tailscale/SSH
+tunnel — HTTP publik tidak terenkripsi.
