@@ -309,6 +309,9 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   <div><label>Cap per jam</label><input id="s_jam" type="number" value="${s.max_jam}"></div>
   <div><label>Cap per 24 jam</label><input id="s_hari" type="number" value="${s.max_hari}"></div>
   <div><label>Attempt budget fleet/jam</label><input id="s_fleet" type="number" value="${s.fleet_attempt_jam}"></div></div>
+  <label>Custom User-Agent Steel (kosong = default Android Chrome)</label>
+  <textarea id="s_user_agent" rows="3" placeholder="Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36">${esc(s.user_agent)}</textarea>
+  <p>Dipakai di setiap session Steel baru, bukan UA bawaan Steel.</p>
   <label><input type="checkbox" id="s_wd" style="width:auto" ${s.wd_auto?"checked":""}> Auto WD &gt; $0.10</label><br><br>
   <button class="btn primary" onclick="simpanSetting()">SIMPAN SETTING</button>
   <button class="btn" onclick="tab='biaya';gambar()">Stok API Key (${data.biaya.keys.length})</button></article>
@@ -352,7 +355,8 @@ async function keyAksi(action,id){await api("/api/keys",{action,id});muat();}
 async function syncWallet(){await api("/api/wallet",{wallet_balance_usd:+$("w_saldo").value,cost_alert_usd:+$("w_alert").value});muat();}
 function settingBody(){return{paralel:+$("s_paralel").value,max_jam:+$("s_jam").value,
  max_hari:+$("s_hari").value,jeda_menit:+$("s_jeda").value,fleet_attempt_jam:+$("s_fleet").value,
- wd_auto:$("s_wd").checked,proxy_on:$("s_proxy_on").checked,proxy_host:$("s_proxy_host").value,
+ wd_auto:$("s_wd").checked,user_agent:$("s_user_agent").value,
+ proxy_on:$("s_proxy_on").checked,proxy_host:$("s_proxy_host").value,
  proxy_port:+$("s_proxy_port").value,proxy_user:$("s_proxy_user").value,proxy_pass:$("s_proxy_pass").value};}
 async function simpanSetting(){await api("/api/setting",settingBody());muat();}
 async function tesProxy(){await api("/api/proxy-save-test",settingBody());muat();}
@@ -414,6 +418,8 @@ def apply_setting(body):
     if str(body.get("proxy_pass") or "").strip():
         s["proxy_pass"] = str(body["proxy_pass"]).strip()
     s["proxy_on"] = bool(body.get("proxy_on")); s["wd_auto"] = bool(body.get("wd_auto"))
+    if "user_agent" in body:
+        s["user_agent"] = eng.clean_user_agent(body.get("user_agent"))
     s["proxy_host"] = str(body.get("proxy_host") or "").strip()
     s["proxy_user"] = str(body.get("proxy_user") or "").strip()
     for k, lo, hi in (("proxy_port",1,65535),("max_jam",1,100),("max_hari",1,1000),

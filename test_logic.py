@@ -147,6 +147,8 @@ class TestProxyDanSteel(unittest.TestCase):
         self.assertEqual(body["timeout"], 900000)       # 15 menit ms
         self.assertNotIn("profileId", body)             # session pertama
         self.assertTrue(body["proxyUrl"].startswith("http://"))
+        # Default = UA Android Chrome Egi, bukan bawaan Steel.
+        self.assertEqual(body["userAgent"], eng.DEFAULT_USER_AGENT)
         akun["steel_profile_id"] = "uuid-profile"; akun["steel_profiles"]={"k1":"uuid-profile"}; akun["_steel_key_id"]="k1"
         body = eng.steel_payload(akun, self.SETTING)
         self.assertEqual(body["profileId"], "uuid-profile")
@@ -155,6 +157,43 @@ class TestProxyDanSteel(unittest.TestCase):
             eng.steel_payload(akun, {"proxy_on": False})
         with self.assertRaises(eng.ProxyError):
             eng.steel_payload(akun, dict(self.SETTING, proxy_pass=""))
+
+    def test_custom_user_agent_setting(self):
+        akun = {"nama": "AkunSatu", "steel_profile_id": "",
+                "proxy_salt": 0}
+        custom = "Mozilla/5.0 (Linux; Android 13) Custom/1.0"
+        body = eng.steel_payload(
+            akun, dict(self.SETTING, user_agent="  " + custom + "  "))
+        self.assertEqual(body["userAgent"], custom)
+        # Kosong / karakter kontrol saja -> balik default.
+        for kosong in ("", "   ", "\r\n\x00"):
+            body = eng.steel_payload(
+                akun, dict(self.SETTING, user_agent=kosong))
+            self.assertEqual(body["userAgent"],
+                             eng.DEFAULT_USER_AGENT)
+        # Setting lama tanpa user_agent + public_settings.
+        self.assertEqual(
+            eng.public_settings({})["user_agent"],
+            eng.DEFAULT_USER_AGENT)
+        self.assertEqual(
+            eng.public_settings({"user_agent": custom})["user_agent"],
+            custom)
+        # State lama user_agent kosong dinormalkan saat Store dibuka.
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "state.json"), "w") as f:
+                json.dump({"settings": {"user_agent": ""},
+                           "accounts": []}, f)
+            st = eng.Store(d)
+            self.assertEqual(st.settings["user_agent"],
+                             eng.DEFAULT_USER_AGENT)
+        # Dashboard: field Setting + ikut settingBody.
+        with open(os.path.join(os.path.dirname(__file__),
+                               "dashboard.py")) as f:
+            dash = f.read()
+        self.assertIn('id="s_user_agent"', dash)
+        self.assertIn('user_agent:$("s_user_agent").value', dash)
+        self.assertIn('eng.clean_user_agent(body.get("user_agent"))',
+                      dash)
 
     def _engine_proxy(self, d):
         st = eng.Store(d)

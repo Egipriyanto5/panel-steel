@@ -115,7 +115,12 @@ yang sama + sessionid baru, parkirnya bersih otomatis.
 - **Suspend** — akun suspend/checkpoint, recheck tiap 1 jam
   (worker harus jalan) atau RESET PARKIR manual.
 - **Log WD** — catatan withdraw otomatis.
-- **Setting** — API key Steel, proxy, Auto WD, cap, jeda.
+- **Setting** — API key Steel, proxy, Auto WD, cap, jeda, dan
+  **Custom User-Agent Steel**. Default-nya UA Android Chrome
+  `Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36
+  (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36`
+  (bukan UA bawaan Steel); kosongkan lalu SIMPAN SETTING untuk
+  balik ke default. UA dipakai di setiap session Steel baru.
 
 ## Keamanan
 

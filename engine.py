@@ -33,8 +33,10 @@ BASE = "https://pr.social"
 STEEL_BASE = "https://api.steel.dev"
 STEEL_APP_BASE = "https://app.steel.dev"
 STEEL_TIMEOUT_MS = 15 * 60 * 1000  # timeout session Steel: 15 menit
-UA = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
-      "(KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36")
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36")
+UA = DEFAULT_USER_AGENT
 DATA_DIR = os.environ.get("PANEL_DATA_DIR") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "data")
 
@@ -48,6 +50,7 @@ DEFAULT_SETTINGS = {
     "steel_api_keys": [],
     "wallet_balance_usd": 0, "wallet_sync_at": 0, "cost_alert_usd": 10,
     "fleet_attempt_jam": 9, "circuit_until": 0,
+    "user_agent": DEFAULT_USER_AGENT,
     "canary_nama": "", "canary_until": 0,
     "proxy_on": False, "proxy_host": "", "proxy_port": 823,
     "proxy_user": "", "proxy_pass": "",   # hidden, tidak dilog
@@ -123,6 +126,28 @@ class ProxyError(ValueError):
 
 def _clean(s):
     return re.sub(r"\s+", "", str(s or ""))
+
+
+def clean_user_agent(value):
+    """UA custom dari Setting: satu baris, tanpa karakter kontrol,
+    maks 512 char. Kosong/rusak -> default Android Chrome Egi,
+    bukan UA bawaan Steel."""
+    ua = re.sub(r"[\x00-\x1f\x7f]+", " ", str(value or ""))
+    ua = re.sub(r"\s+", " ", ua).strip()[:512].strip()
+    return ua or DEFAULT_USER_AGENT
+
+
+def user_agent_setting(settings):
+    return clean_user_agent((settings or {}).get("user_agent"))
+
+
+def normalize_user_agent(settings):
+    if not isinstance(settings, dict):
+        return False
+    ua = user_agent_setting(settings)
+    berubah = settings.get("user_agent") != ua
+    settings["user_agent"] = ua
+    return berubah
 
 
 def _proxy_host_port(settings):
@@ -677,7 +702,8 @@ def steel_payload(account, settings):
     membuat profile baru dan mengembalikan profileId-nya, kita simpan
     per akun. proxyUrl sticky per akun WAJIB ada: proxy mati/belum
     lengkap -> ProxyError, session tidak dibuat."""
-    body = {"persistProfile": True, "timeout": STEEL_TIMEOUT_MS}
+    body = {"persistProfile": True, "timeout": STEEL_TIMEOUT_MS,
+            "userAgent": user_agent_setting(settings)}
     kid = account.get("_steel_key_id") or ""
     profiles = account.get("steel_profiles") or {}
     pid = profiles.get(kid) if kid else ""
@@ -749,6 +775,7 @@ def public_settings(settings):
         "proxy_user": settings.get("proxy_user") or "",
         "proxy_pass_set": bool(settings.get("proxy_pass")),
         "wd_auto": bool(settings.get("wd_auto")),
+        "user_agent": user_agent_setting(settings),
     }
 
 
@@ -810,7 +837,9 @@ class Store:
         self.evaluasi_circuit()
         # Setting proxy lama (DataImpulse port 10000) dinormalkan ke
         # gw.dataimpulse.com:823 dan langsung disimpan.
-        if normalize_proxy_settings(self.settings):
+        berubah = normalize_proxy_settings(self.settings)
+        berubah = normalize_user_agent(self.settings) or berubah
+        if berubah:
             self.save()
         ensure_key_pool(self.settings)
 
@@ -1136,7 +1165,8 @@ class Engine:
             for k,lo,hi in (("max_jam",1,10),("max_hari",1,240),("jeda_menit",2,120),("fleet_attempt_jam",1,9),("proxy_port",1,65535)):
                 try: st[k]=max(lo,min(hi,int(st.get(k))))
                 except Exception: st[k]=DEFAULT_SETTINGS[k]
-            normalize_proxy_settings(st); ensure_key_pool(st)
+            normalize_proxy_settings(st); normalize_user_agent(st)
+            ensure_key_pool(st)
             for row in data["accounts"]:
                 if not isinstance(row,dict): continue
                 nama=str(row.get("nama") or "").strip().lstrip("@")

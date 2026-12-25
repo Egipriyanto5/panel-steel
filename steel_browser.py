@@ -3,7 +3,8 @@
 Alur per aksi:
 1. POST https://api.steel.dev/v1/sessions
    header Steel-Api-Key: <diisi Egi di Setting, tidak dilog>
-   body persistProfile=true, profileId per akun (kalau sudah ada),
+   body persistProfile=true, userAgent custom dari Setting
+   (default Android Chrome), profileId per akun (kalau sudah ada),
    proxyUrl sticky per akun WAJIB (proxy mati/belum lengkap =
    session tidak dibuat), timeout 900000 (15 mnt)
 2. Playwright connect_over_cdp(websocketUrl dari respons)
