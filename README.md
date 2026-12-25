@@ -218,3 +218,18 @@ Link mengarah ke `https://app.steel.dev/sessions/<session-id>` —
 replay video session itu di dashboard Steel (login Steel Egi).
 Gagal buat session (kredit habis dsb, belum ada session) tidak
 menimpa bukti terakhir.
+
+**Blocker Yus 1-8 + UA:** circuit/canary dicek terus di worker
+(bukan cuma start; canary atomik, tidak diperpanjang), health/recheck
+ikut semaphore global maks 3 + stagger 20 detik + attempt budget +
+lock akun, reservasi attempt lintas proses (file lock + reload state)
+dengan cap fleet jam/24 jam dan per akun jam/24 jam, pending task
+di-resume (claimed lanjut tanpa claim ulang; api_check/uncertain hanya
+api-check, tidak klik ulang; TTL 2 jam; SLOTS_TAKEN masuk blocked
+registry 1 jam), Feedback pulih lewat health bersih, generation token
+stop-and-wait untuk stop/repair/delete/import/reset (ganti IP ditolak
+saat jalan), verifikasi login/target/state sesudah klik di Steel
+(gagal verifikasi sesudah klik = uncertain, 0 reclick), klasifikasi
+challenge/login/feedback sebelum blank_render. UA divalidasi printable
+ASCII `Mozilla/...` 20-512 (rusak = default), dipin per akun/profile,
+snapshot per tugas, UA efektif dicatat di usage Steel.

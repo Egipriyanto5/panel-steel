@@ -16,6 +16,7 @@ Alur per aksi:
    (profile tersimpan saat release; profileId respons disimpan akun)
 """
 import random
+import re
 import time
 
 import requests
@@ -156,6 +157,31 @@ def _klik_like(page):
     return None
 
 
+def _hrefs(page):
+    try: return page.evaluate("() => [...document.querySelectorAll('a')].map(a=>a.getAttribute('href')||'')") or []
+    except Exception: return []
+def _verify_login_target(page,account,url,aksi):
+    """(ok,info): login = link profil sendiri; target follow di URL, like shortcode di URL."""
+    hrefs=[str(h).lower() for h in _hrefs(page)]; nama=str(account.get("nama") or "").lower()
+    if nama and not any(h.rstrip("/")=="/"+nama for h in hrefs):
+        return False,"login IG tidak terverifikasi (link profil sendiri tidak ada)"
+    u=(page.url or "").lower()
+    if aksi=="follow":
+        target=url.rstrip("/").split("/")[-1].lower()
+        if f"/{target}" not in u: return False,"target follow tidak cocok URL"
+    if aksi=="like":
+        code=url.rstrip("/").split("/")[-1].lower()
+        if code not in u: return False,"target like tidak cocok URL"
+    return True,""
+def _state_sesudah(page,aksi):
+    labels=("Following","Requested","Mengikuti","Diminta") if aksi=="follow" else ("Unlike","Batal Suka")
+    for teks in labels:
+        try:
+            if aksi=="follow" and page.get_by_role("button",name=teks,exact=True).count(): return True
+            if aksi=="like" and page.locator(f'svg[aria-label="{teks}"]').count(): return True
+        except Exception: pass
+    return False
+
 def _jalankan(api_key, account, settings, url, aksi=None):
     """Buka url di Steel; aksi None = health check saja.
     Return {status, info, profile_id}."""
@@ -176,6 +202,8 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                            else browser.new_context())
                 _inject_cookies(context, account)
                 page = context.pages[0] if context.pages else context.new_page()
+                if account.get("_stop_check") and not account["_stop_check"]():
+                    return selesai({"status":"macet","info":"dihentikan sebelum buka IG","profile_id":profile_id,"clicked":False})
                 try:
                     page.goto(url, wait_until="domcontentloaded",
                               timeout=60000)
@@ -199,15 +227,18 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                             "profile_id": profile_id})
                 _dismiss_dialogs(page)
                 teks_awal=_page_text(page)
-                if not teks_awal.strip():
-                    return selesai({"status":"blank_render","info":"halaman IG blank (render kosong) sebelum klik","profile_id":profile_id,"clicked":False})
                 status = classify_page(teks_awal, page.url)
+                if status=="ok" and not teks_awal.strip():
+                    return selesai({"status":"blank_render","info":"halaman IG blank (render kosong) sebelum klik","profile_id":profile_id,"clicked":False})
                 if status != "ok":
                     return selesai({"status": status,
                             "info": f"halaman IG: {status} di {page.url[:80]}",
                             "profile_id": profile_id})
+                okv,infov=_verify_login_target(page,account,url,aksi)
+                if not okv:
+                    return selesai({"status":"login" if "login" in infov else "macet","info":infov,"profile_id":profile_id,"clicked":False})
                 if aksi is None:
-                    return selesai({"status": "ok", "info": "halaman IG bersih",
+                    return selesai({"status": "ok", "info": "halaman IG bersih, login terverifikasi",
                             "profile_id": profile_id})
                 try:
                     hasil = _klik_follow(page) if aksi == "follow" else _klik_like(page)
@@ -228,9 +259,11 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                 status = classify_page(_page_text(page), page.url)
                 if status != "ok":
                     return selesai({"status": status,
-                            "info": f"sesudah {hasil}: {status}",
+                            "info": f"sesudah {hasil}: {status}","clicked":True,"uncertain":hasil.startswith("klik"),
                             "profile_id": profile_id})
-                return selesai({"status": "ok", "info": hasil,"clicked":True,
+                if hasil.startswith("klik") and not _state_sesudah(page,aksi):
+                    return selesai({"status":"uncertain","uncertain":True,"clicked":True,"info":"state sesudah klik tidak terverifikasi, tidak klik ulang","profile_id":profile_id})
+                return selesai({"status": "ok", "info": hasil,"clicked":hasil.startswith("klik"),
                         "profile_id": profile_id})
             finally:
                 try:
@@ -252,6 +285,8 @@ def _jalankan(api_key, account, settings, url, aksi=None):
             return selesai({"status": "macet", "proxy_failed": True,
                     "info": teks[:200], "profile_id": ""})
         status = classify_page(teks)
+        if aksi and session and status=="ok":
+            return selesai({"status":"uncertain","uncertain":True,"clicked":True,"info":f"exception fase tidak pasti, tidak retry: {teks[:140]}","profile_id":""})
         return selesai({"status": status if status != "ok" else "macet",
                 "info": teks[:200], "profile_id": "", "clicked": False})
     finally:

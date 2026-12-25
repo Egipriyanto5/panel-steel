@@ -2,6 +2,7 @@
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 
@@ -734,5 +735,59 @@ class TestP0Yus(unittest.TestCase):
             open(os.path.join(d,"state.json"),"w").write("{rusak")
             st=eng.Store(d); self.assertEqual(st.accounts,[])
             self.assertTrue(any("corrupt" in x for x in os.listdir(d)))
+
+
+class TestBlockerYus18(unittest.TestCase):
+    def _e(self,d):
+        st=eng.Store(d); e=eng.Engine.__new__(eng.Engine); e.store=st; e._ensure_runtime(); e.tambah_keys("steel-key-b1\nsteel-key-b2")
+        st.settings.update(proxy_on=True,proxy_host="gw.dataimpulse.com",proxy_port=823,proxy_user="u",proxy_pass="p",jeda_menit=2)
+        a=eng.new_account("akun1"); a.update(sessionid="s",cookie_token="t",cookie_kd="k"); st.accounts=[a]; st.save(); return e,st,a
+    def test_ua_valid_pin_snapshot(self):
+        self.assertEqual(eng.clean_user_agent("acak"),eng.DEFAULT_USER_AGENT)
+        self.assertEqual(eng.clean_user_agent(123),eng.DEFAULT_USER_AGENT)
+        self.assertEqual(eng.clean_user_agent("Mozilla/5.0 "+"é"*30),eng.DEFAULT_USER_AGENT)
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); a["user_agent"]="Mozilla/5.0 (Linux; Android 13) Pin/1.0"; st.settings["user_agent"]="Mozilla/5.0 (Linux; Android 14) Baru/2.0"
+            self.assertIn("Pin",eng.steel_payload(a,st.settings)["userAgent"])
+            e.test_proxy=lambda akun,attempts=2:(True,"1.2.3.4","")
+            h=e._jalankan_steel(a,"follow",lambda k:{"status":"ok","info":"ok","profile_id":"p","cost_usd":0})
+            self.assertIn("Pin",h["user_agent"]); self.assertIn("Pin",st.steel_usage[-1]["user_agent"])
+    def test_circuit_gate_worker_lama_canary_tidak_perpanjang(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); st.settings.update(circuit_until=time.time()+3600,canary_nama="akun1",canary_until=time.time()+100)
+            self.assertTrue(e._gate("akun1")); self.assertFalse(e._gate("akun2"))
+            until=st.settings["canary_until"]; e._worker=lambda *x,**k:None
+            self.assertIn("JALAN",e.start("akun1",manual=True)); self.assertEqual(st.settings["canary_until"],until)
+    def test_attempt_harian_dan_lintas_store(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); st.settings["fleet_attempt_hari"]=1; self.assertIsNotNone(e._reserve_attempt(a,bypass_jeda=True))
+            st2=eng.Store(d); e2=eng.Engine.__new__(eng.Engine); e2.store=st2; e2._ensure_runtime()
+            self.assertIsNone(e2._reserve_attempt(st2.accounts[0],bypass_jeda=True))
+    def test_pending_uncertain_tidak_klik_dan_feedback_pulih(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); a["pending_task"]={"id":9,"action":"follow","target":"x","claimed_at":time.time(),"state":"uncertain"}
+            called=[]; e._api_check=lambda *x,**k:called.append(1)
+            self.assertTrue(e._satu_tugas(a,threading.Event())); self.assertEqual(called,[1]); self.assertIsNone(a["pending_task"])
+            a.update(feedback_count=2,feedback_until=time.time()-1); e.test_proxy=lambda akun,attempts=2:(True,"1.2.3.4","")
+            # health lewat jalankan palsu: monkeypatch modul tidak perlu, langsung jalur recheck dengan fn health diganti via _jalankan_steel
+            orig=e._jalankan_steel; e._jalankan_steel=lambda *x,**k:{"status":"ok","info":"bersih","profile_id":"p"}
+            self.assertTrue(e._recheck_suspend(a,threading.Event())); self.assertEqual(a["feedback_count"],0)
+    def test_generation_stop(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); stop=threading.Event(); e.running["akun1"]=stop; e.generation["akun1"]=3
+            e.stop("akun1"); self.assertFalse(e._alive("akun1",stop,3))
+    def test_verify_target_login_state(self):
+        import steel_browser as sb
+        class Btn:
+            def __init__(s,n):s.n=n
+            def count(s):return s.n
+        class Page:
+            url="https://www.instagram.com/target/"
+            def evaluate(s,x):return ["/akun1/"]
+            def get_by_role(s,*a,**k):return Btn(1 if k.get("name")=="Following" else 0)
+            def locator(s,x):return Btn(0)
+        self.assertTrue(sb._verify_login_target(Page(),{"nama":"akun1"},"https://www.instagram.com/target/","follow")[0])
+        self.assertFalse(sb._verify_login_target(Page(),{"nama":"lain"},"https://www.instagram.com/target/","follow")[0])
+        self.assertTrue(sb._state_sesudah(Page(),"follow"))
 
 if __name__=="__main__": unittest.main(verbosity=1)
