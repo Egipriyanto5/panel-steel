@@ -1,0 +1,175 @@
+"""Unit test logika murni Panel Steel. Jalankan: python3 test_logic.py"""
+import json
+import os
+import tempfile
+import time
+import unittest
+
+import engine as eng
+
+NOW = 1_800_000_000.0
+
+
+class TestCap(unittest.TestCase):
+    def test_ok(self):
+        self.assertEqual(eng.cap_wait([], NOW), ("ok", 0))
+        self.assertEqual(eng.cap_wait([NOW - 60] * 9, NOW), ("ok", 0))
+
+    def test_cap_jam_rolling(self):
+        hist = [NOW - 1800] * 10
+        state, tunggu = eng.cap_wait(hist, NOW)
+        self.assertEqual(state, "jam")
+        self.assertEqual(tunggu, 1800)
+        # Lewat 1 jam dari yang tertua: boleh lagi.
+        self.assertEqual(eng.cap_wait(hist, NOW + 1801), ("ok", 0))
+
+    def test_cap_hari(self):
+        hist = [NOW - 7200] * 240
+        state, tunggu = eng.cap_wait(hist, NOW)
+        self.assertEqual(state, "hari")
+        self.assertGreater(tunggu, 0)
+
+    def test_jeda_6_menit(self):
+        self.assertEqual(eng.jeda_wait(NOW - 60, NOW, 6), 300)
+        self.assertEqual(eng.jeda_wait(NOW - 360, NOW, 6), 0)
+        self.assertEqual(eng.jeda_wait(0, NOW, 6), 0)
+
+
+class TestKlasifikasi(unittest.TestCase):
+    def test_feedback_bukan_suspend(self):
+        self.assertEqual(eng.classify_page(
+            "FeedbackRequired: Your account has been temporarily blocked"),
+            "feedback")
+        self.assertEqual(eng.classify_page(
+            "Action Blocked. Try again later."), "feedback")
+        self.assertEqual(eng.classify_page("growth_friction_dialog"),
+                         "feedback")
+
+    def test_suspend(self):
+        self.assertEqual(eng.classify_page("We suspended your account"),
+                         "suspend")
+        self.assertEqual(eng.classify_page(
+            "", "https://www.instagram.com/challenge/123/"), "suspend")
+        self.assertEqual(eng.classify_page("Akun kamu ditangguhkan"),
+                         "suspend")
+
+    def test_429_bukan_suspend(self):
+        self.assertEqual(eng.classify_page("429 Too Many Requests"),
+                         "rate_limit")
+
+    def test_login_dan_ok(self):
+        self.assertEqual(eng.classify_page(
+            "", "https://www.instagram.com/accounts/login/"), "login")
+        self.assertEqual(eng.classify_page("Follow 1,234 followers"), "ok")
+
+    def test_feedback_cooldown(self):
+        self.assertEqual(eng.feedback_cooldown(1, "try again in 2 days"),
+                         2 * 86400)
+        self.assertEqual(eng.feedback_cooldown(1, ""), 24 * 3600)
+        self.assertEqual(eng.feedback_cooldown(3, ""), 72 * 3600)
+        self.assertEqual(eng.feedback_cooldown(99, ""), 7 * 86400)
+
+
+class TestProxyDanSteel(unittest.TestCase):
+    SETTING = {"proxy_on": True, "proxy_host": "1.2.3.4", "proxy_port": 823,
+               "proxy_user": "user__cr.it,tw", "proxy_pass": "rahasia"}
+
+    def test_sticky_per_akun(self):
+        a = eng.proxy_url(self.SETTING, "AkunSatu")
+        b = eng.proxy_url(self.SETTING, "AkunDua")
+        self.assertIn(";sessid.", a)
+        self.assertIn(";sessttl.60", a)
+        self.assertNotEqual(a, b)                       # beda akun beda IP
+        self.assertEqual(a, eng.proxy_url(self.SETTING, "akunsatu"))  # stabil
+        self.assertNotEqual(a, eng.proxy_url(self.SETTING, "AkunSatu", salt=1))
+
+    def test_proxy_mati_atau_belum_lengkap(self):
+        self.assertIsNone(eng.proxy_url({"proxy_on": False}, "x"))
+        s = dict(self.SETTING, proxy_pass="")
+        self.assertIsNone(eng.proxy_url(s, "x"))
+        self.assertTrue(eng.proxy_missing(s))
+
+    def test_steel_payload(self):
+        akun = {"nama": "AkunSatu", "steel_profile_id": "", "proxy_salt": 0}
+        body = eng.steel_payload(akun, self.SETTING)
+        self.assertTrue(body["persistProfile"])
+        self.assertEqual(body["timeout"], 900000)       # 15 menit ms
+        self.assertNotIn("profileId", body)             # session pertama
+        self.assertTrue(body["proxyUrl"].startswith("http://"))
+        akun["steel_profile_id"] = "uuid-profile"
+        body = eng.steel_payload(akun, {"proxy_on": False})
+        self.assertEqual(body["profileId"], "uuid-profile")
+        self.assertNotIn("proxyUrl", body)
+
+
+class TestPrSocial(unittest.TestCase):
+    def test_parse_cookie(self):
+        c = eng.parse_pr_cookie(json.dumps(
+            [{"name": "token", "value": "T"}, {"name": "kd", "value": "K"},
+             {"name": "door", "value": "new"}]))
+        self.assertEqual((c["cookie_token"], c["cookie_kd"]), ("T", "K"))
+        c = eng.parse_pr_cookie("door=new; token=T2; kd=K2")
+        self.assertEqual((c["cookie_token"], c["cookie_kd"]), ("T2", "K2"))
+
+    def test_merge_dan_left(self):
+        tugas = eng.merge_tasks(
+            [{"id": 1, "action": "follow", "reward": 5, "left": 900,
+              "target": "target1"},
+             {"id": 2, "action": "comment", "reward": 99, "left": 900}],
+            [{"id": 1, "action": "like", "reward": 7, "left": 900},
+             {"id": 3, "action": "like", "reward": 9, "left": 900,
+              "target": "https://www.instagram.com/p/ABC123xyz/"}])
+        self.assertEqual([t["row"]["id"] for t in tugas], [3, 1])
+        self.assertFalse(eng.left_ok({"left": 500}))
+        self.assertTrue(eng.left_ok({"left": 501}))
+        self.assertFalse(eng.left_ok({}))
+
+    def test_like_target_username_bukan_shortcode(self):
+        self.assertIsNone(eng.parse_like_target({"target": "sevatattoo"}))
+        self.assertEqual(
+            eng.parse_like_target({"shortcode": "ABC123xyz"}),
+            "https://www.instagram.com/p/ABC123xyz/")
+        self.assertEqual(eng.follow_target({"target": "@target1"}), "target1")
+
+    def test_wd_amount(self):
+        self.assertIsNone(eng.wd_amount(0.10))
+        self.assertEqual(eng.wd_amount(0.109), 0.10)
+        self.assertEqual(eng.wd_amount(1.239), 1.23)
+
+    def test_ds_user_id(self):
+        self.assertEqual(eng.ds_user_id_from_sessionid("12345%3Aabc%3A1"),
+                         "12345")
+        self.assertEqual(eng.ds_user_id_from_sessionid("bukan"), "")
+
+
+class TestState(unittest.TestCase):
+    def test_public_tanpa_secret_dan_tab(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = eng.Store(d)
+            e = eng.Engine.__new__(eng.Engine)  # tanpa thread WD
+            e.store, e.running, e.status = store, {}, {}
+            a = eng.new_account("AkunSatu")
+            a.update(sessionid="SESI-RAHASIA", cookie_token="TOK",
+                     cookie_kd="KD", feedback_until=time.time() + 3600,
+                     feedback_count=1)
+            store.accounts.append(a)
+            store.settings["steel_api_key"] = "KEY-RAHASIA"
+            store.settings["proxy_pass"] = "PASS-RAHASIA"
+            store.save()
+            self.assertEqual(oct(os.stat(store.path).st_mode)[-3:], "600")
+            teks = json.dumps(e.public_status())
+            for rahasia in ("SESI-RAHASIA", "KEY-RAHASIA", "PASS-RAHASIA",
+                            "TOK", "KD"):
+                self.assertNotIn(rahasia, teks)
+            self.assertEqual(eng.account_tab(a), "feedback")
+            a["feedback_until"] = 0
+            a["suspend_recheck_at"] = time.time() + 3600
+            self.assertEqual(eng.account_tab(a), "suspend")
+            # Reload dari disk: secret tetap ada lokal, setting utuh.
+            store2 = eng.Store(d)
+            self.assertEqual(store2.settings["steel_api_key"], "KEY-RAHASIA")
+            self.assertEqual(store2.accounts[0]["nama"], "AkunSatu")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

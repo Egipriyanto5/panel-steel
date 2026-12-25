@@ -1,0 +1,1063 @@
+"""Panel Steel engine: pr.social claim + Steel cloud browser IG action.
+
+Pola pr.social dipakai ulang ringkas dari Panel Tugas (engine.py lama):
+- GET  /api/cabinet/tasks/list?sort=reward&p=N&net=instagram&action=follow|like
+- GET  /api/cabinet/profile            -> accounts[0].id = social_account_id
+- POST /api/tasks/{id}/start           {social_account_id}
+- POST /api/tasks/{id}/api-check
+- GET  /api/cabinet/wallet             -> balance + wallet usdt_bep20 terdaftar
+- POST /api/wallet/withdraw            {amount, method, wallet_address, key}
+Cookie pr.social: door/token/kd. Tugas hanya left>500, follow+like
+digabung reward tertinggi, jeda submit >=5 detik/akun.
+
+Aksi IG TIDAK lewat instagrapi: lewat Steel cloud browser
+(steel_browser.py). Cap Egi: 10/jam + 240/24 jam rolling, jeda 6 menit.
+Feedback berhenti total sampai cooldown habis lalu 1x recheck.
+Suspend berhenti total, recheck tiap 1 jam. 429 BUKAN suspend.
+API key Steel + password proxy: hanya di data/state.json (chmod 600),
+tidak pernah di status/log/export.
+"""
+import hashlib
+import json
+import math
+import os
+import re
+import threading
+import time
+import uuid
+from urllib.parse import quote, unquote
+
+import requests
+
+BASE = "https://pr.social"
+STEEL_BASE = "https://api.steel.dev"
+STEEL_TIMEOUT_MS = 15 * 60 * 1000  # timeout session Steel: 15 menit
+UA = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36")
+DATA_DIR = os.environ.get("PANEL_DATA_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "data")
+
+DEFAULT_SETTINGS = {
+    "max_jam": 10, "max_hari": 240, "jeda_menit": 6,
+    "steel_api_key": "",          # diisi Egi di Setting, hidden
+    "proxy_on": False, "proxy_host": "", "proxy_port": 823,
+    "proxy_user": "", "proxy_pass": "",   # hidden, tidak dilog
+    "wd_auto": True,
+}
+MIN_LEFT = 500
+MAX_TASK_PAGE = 9
+SUBMIT_GAP = 5.0
+WD_MIN = 0.10
+SUSPEND_RECHECK = 3600
+RATE_LIMIT_REST = 6 * 3600
+PLEASE_WAIT_REST = 3600
+
+
+# ---------- proxy sticky per akun (pola DataImpulse lama) ----------
+def _clean(s):
+    return re.sub(r"\s+", "", str(s or ""))
+
+
+def sessid_for(nama, salt=0):
+    kunci = (nama or "").lower()
+    if int(salt or 0):
+        kunci = f"{kunci}#{int(salt)}"
+    return hashlib.sha256(kunci.encode()).digest()[:5].hex()
+
+
+def sticky_user(base_user, nama, salt=0):
+    u = _clean(base_user)
+    u = re.sub(r"__sess(id|ttl)\.[^;_]*", "", u)
+    u = re.sub(r";sess(id|ttl)\.[^;_]*", "", u)
+    sid = sessid_for(nama, salt) if nama else "tes"
+    if "__cr." in u:
+        return f"{u};sessid.{sid};sessttl.60"
+    return f"{u}__sessid.{sid};sessttl.60"
+
+
+def proxy_url(settings, nama=None, salt=0):
+    """URL proxy sticky 1 akun, atau None kalau mati/belum lengkap.
+    Mengandung password: jangan pernah dilog/ditampilkan."""
+    if not settings.get("proxy_on"):
+        return None
+    host, user = _clean(settings.get("proxy_host")), _clean(
+        settings.get("proxy_user"))
+    pw = str(settings.get("proxy_pass") or "").strip()
+    try:
+        port = int(settings.get("proxy_port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    if not host or not user or not pw or not (0 < port < 65536):
+        return None
+    return (f"http://{quote(sticky_user(user, nama, salt), safe=';._-')}"
+            f":{quote(pw, safe='')}@{host}:{port}")
+
+
+def proxy_missing(settings):
+    if not settings.get("proxy_on"):
+        return []
+    kurang = []
+    if not _clean(settings.get("proxy_host")):
+        kurang.append("host proxy kosong")
+    if not _clean(settings.get("proxy_user")):
+        kurang.append("username proxy kosong")
+    if not str(settings.get("proxy_pass") or "").strip():
+        kurang.append("password proxy belum tersimpan")
+    return kurang
+
+
+# ---------- cap rolling ----------
+def cap_wait(history, now, max_jam=10, max_hari=240):
+    """('ok',0) boleh kerja; ('jam',detik) cap jam penuh;
+    ('hari',detik) cap 24 jam penuh."""
+    hari = [t for t in history or [] if now - t < 86400]
+    if len(hari) >= max_hari:
+        return "hari", max(1, int(min(hari) + 86400 - now))
+    jam = [t for t in hari if now - t < 3600]
+    if len(jam) < max_jam:
+        return "ok", 0
+    return "jam", max(1, int(min(jam) + 3600 - now))
+
+
+def jeda_wait(last_action, now, jeda_menit=6):
+    if not last_action:
+        return 0
+    return max(0, int(last_action + jeda_menit * 60 - now))
+
+
+# ---------- klasifikasi halaman IG ----------
+_SUSPEND = re.compile(
+    r"AccountSuspended|ChallengeRequired|challenge_required|checkpoint"
+    r"|account_disabled|disabled_account|suspended_account|user_suspended"
+    r"|account.{0,30}(?:suspend|disabled)|(?:suspend|disabled).{0,30}account"
+    r"|akun.{0,30}(?:ditangguhkan|dinonaktifkan|suspend)"
+    r"|(?:ditangguhkan|dinonaktifkan).{0,30}akun"
+    r"|we suspended your account|your account has been suspended"
+    r"|confirm it'?s you|verify your identity|unusual activity"
+    r"|aktivitas tidak biasa|konfirmasi bahwa ini kamu", re.I)
+_FEEDBACK = re.compile(
+    r"FeedbackRequired|feedback_required|growth_friction_dialog"
+    r"|action blocked|temporarily blocked|try again later"
+    r"|we restrict certain activity|activity.{0,30}restricted"
+    r"|tindakan diblokir|diblokir sementara|coba lagi nanti"
+    r"|kami membatasi aktivitas", re.I)
+_RATE = re.compile(r"Too Many Requests|\b429\b|rate.?limit", re.I)
+_PLEASE_WAIT = re.compile(r"PleaseWaitFewMinutes|please wait"
+                          r"|wait a few minutes|tunggu beberapa menit", re.I)
+_LOGIN = re.compile(r"login_required|LoginRequired|log in to instagram"
+                    r"|masuk ke instagram", re.I)
+
+
+def classify_page(text, url=""):
+    """Teks+URL halaman IG -> suspend|feedback|rate_limit|
+    please_wait|login|ok. Urutan penting: suspend eksplisit menang;
+    'temporarily blocked' = feedback BUKAN suspend; 429 bukan suspend."""
+    teks = f"{url or ''}\n{text or ''}"
+    if re.search(r"/challenge/|/accounts/suspended|checkpoint", url or "", re.I):
+        return "suspend"
+    if _SUSPEND.search(teks):
+        return "suspend"
+    if _FEEDBACK.search(teks):
+        return "feedback"
+    if _RATE.search(teks):
+        return "rate_limit"
+    if _PLEASE_WAIT.search(teks):
+        return "please_wait"
+    if re.search(r"/accounts/login", url or "") or _LOGIN.search(teks):
+        return "login"
+    return "ok"
+
+
+_FEEDBACK_WAIT = re.compile(
+    r"(\d+(?:[.,]\d+)?)\s*(detik|menit|jam|hari|seconds?|minutes?|mins?"
+    r"|hours?|hrs?|days?)\b", re.I)
+_UNIT = {"detik": 1, "second": 1, "seconds": 1, "menit": 60,
+         "minute": 60, "minutes": 60, "min": 60, "mins": 60,
+         "jam": 3600, "hour": 3600, "hours": 3600, "hr": 3600,
+         "hrs": 3600, "hari": 86400, "day": 86400, "days": 86400}
+
+
+def feedback_cooldown(count, message=""):
+    """Detik freeze feedback: waktu di pesan menang, else 24j x count
+    (cap 7 hari). Perkiraan, bukan dari doc IG."""
+    m = _FEEDBACK_WAIT.search(str(message or ""))
+    if m:
+        detik = float(m.group(1).replace(",", ".")) * _UNIT[m.group(2).lower()]
+        return int(min(7 * 86400, max(3600, detik)))
+    return min(7 * 86400, 24 * 3600 * max(1, int(count or 1)))
+
+
+# ---------- cookie / tugas pr.social ----------
+def parse_cookie(teks):
+    """Cookie-editor JSON, Netscape, atau header 'a=b; c=d'."""
+    cookies, teks = {}, str(teks or "").strip()
+    if not teks:
+        return cookies
+    try:
+        data = json.loads(teks)
+        if isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict) and item.get("name"):
+                    cookies[str(item["name"])] = str(item.get("value", ""))
+            if cookies:
+                return cookies
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items()}
+    except Exception:
+        pass
+    for baris in teks.splitlines():
+        kolom = baris.strip().split("\t")
+        if len(kolom) >= 7 and not baris.startswith("#"):
+            cookies[kolom[5]] = kolom[6]
+    if cookies:
+        return cookies
+    for pasangan in teks.replace("\n", ";").split(";"):
+        if "=" in pasangan:
+            k, v = pasangan.split("=", 1)
+            cookies[k.strip()] = v.strip()
+    return cookies
+
+
+def parse_pr_cookie(teks):
+    c = parse_cookie(teks)
+    return {"cookie_door": c.get("door") or "new",
+            "cookie_token": c.get("token") or "",
+            "cookie_kd": c.get("kd") or ""}
+
+
+def left_ok(row):
+    try:
+        return float(row.get("left")) > MIN_LEFT
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
+def merge_tasks(follow_rows, like_rows):
+    out, seen = [], set()
+    for rows, bawaan in ((follow_rows, "follow"), (like_rows, "like")):
+        for row in rows or []:
+            if not isinstance(row, dict):
+                continue
+            rid = row.get("id") or 0
+            if rid and rid in seen:
+                continue
+            if rid:
+                seen.add(rid)
+            act = row.get("action") or ""
+            if act and act not in ("follow", "like"):
+                continue
+            out.append({"row": row, "action": act or bawaan})
+    out.sort(key=lambda t: -(t["row"].get("reward") or 0))
+    return out
+
+
+_LIKE_URL = re.compile(r"instagram\.com/(?:p|reel|reels|tv)/([A-Za-z0-9_-]+)")
+_LIKE_FIELDS = ("target", "url", "link", "media_url", "post_url", "href")
+_LIKE_CODE_FIELDS = ("shortcode", "media_code", "code")
+
+
+def parse_like_target(row):
+    """URL postingan IG dari row like, atau None. Target username
+    polos TIDAK dianggap shortcode (pelajaran panel lama)."""
+    if not isinstance(row, dict):
+        return None
+    cands = []
+    for f in _LIKE_FIELDS + _LIKE_CODE_FIELDS:
+        v = row.get(f)
+        if isinstance(v, str) and v.strip():
+            cands.append((f, v.strip()))
+    for v in row.values():
+        if isinstance(v, dict):
+            for f in _LIKE_FIELDS + _LIKE_CODE_FIELDS:
+                if isinstance(v.get(f), str) and v[f].strip():
+                    cands.append((f, v[f].strip()))
+    for _f, c in cands:
+        m = _LIKE_URL.search(c)
+        if m:
+            return f"https://www.instagram.com/p/{m.group(1)}/"
+    for f, c in cands:
+        if f in _LIKE_CODE_FIELDS and re.match(r"^[A-Za-z0-9_-]{5,30}$", c):
+            return f"https://www.instagram.com/p/{c}/"
+    return None
+
+
+def follow_target(row):
+    t = str((row or {}).get("target") or "").strip().lstrip("@")
+    t = re.sub(r"^https?://(www\.)?instagram\.com/", "", t).strip("/")
+    return t if re.match(r"^[A-Za-z0-9._]{1,30}$", t) else ""
+
+
+def parse_cooldown_wait(r, default=360):
+    for k in ("wait_sec", "cooldown_sec", "retry_after_sec", "seconds",
+              "wait", "cooldown", "retry_after"):
+        try:
+            v = float((r or {}).get(k) or 0)
+        except (TypeError, ValueError):
+            continue
+        if v > 10000:
+            v = v / 1000
+        if v > 0:
+            return max(35, int(v) + 5)
+    return max(35, int(default) + 5)
+
+
+# ---------- auto WD ----------
+_WALLET_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+
+
+def wallet_valid(s):
+    return bool(_WALLET_RE.match(_clean(s)))
+
+
+def mask_wallet(s):
+    w = _clean(s)
+    return ("..." + w[-6:]) if len(w) >= 6 else ""
+
+
+def wd_amount(balance):
+    try:
+        bal = float(balance)
+    except (TypeError, ValueError):
+        return None
+    if bal <= WD_MIN:
+        return None
+    amount = math.floor((bal + 1e-9) * 100) / 100
+    return amount if amount >= WD_MIN else None
+
+
+def _parse_waktu(v):
+    if not v:
+        return 0
+    try:
+        import datetime
+        dt = datetime.datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return 0
+
+
+def cabinet_wallet_info(r, now=None):
+    now = time.time() if now is None else now
+    r = r if isinstance(r, dict) else {}
+    wd = r.get("withdraw") or {}
+    addr = ((wd.get("addresses") or {}).get("usdt_bep20") or {})
+    wallet = _clean(addr.get("address")
+                    or (wd.get("last") or {}).get("usdt_bep20"))
+    try:
+        bal = float(r.get("balance"))
+    except (TypeError, ValueError):
+        bal = None
+    blocked = ""
+    if r.get("restricted"):
+        blocked = "akun dibatasi (restricted)"
+    elif wd.get("paused"):
+        blocked = "withdraw lagi di-pause pr.social"
+    elif wd.get("problem"):
+        blocked = f"withdraw bermasalah: {str(wd['problem'])[:80]}"
+    elif _parse_waktu(wd.get("cooldown_until")) > now:
+        blocked = f"cooldown sampai {wd['cooldown_until']}"
+    else:
+        email = wd.get("email") or {}
+        if email.get("required") and not email.get("verified"):
+            blocked = "email belum terverifikasi"
+    return {"balance": bal, "wallet": wallet, "blocked": blocked}
+
+
+# ---------- Steel payload (murni, unit-tested) ----------
+def steel_payload(account, settings):
+    """Body POST /v1/sessions. profileId hanya kalau sudah ada:
+    session pertama persistProfile=true tanpa profileId -> Steel
+    membuat profile baru dan mengembalikan profileId-nya, kita simpan
+    per akun. proxyUrl sticky per akun kalau proxy nyala+lengkap."""
+    body = {"persistProfile": True, "timeout": STEEL_TIMEOUT_MS}
+    if account.get("steel_profile_id"):
+        body["profileId"] = account["steel_profile_id"]
+    url = proxy_url(settings, account.get("nama"),
+                    account.get("proxy_salt") or 0)
+    if url:
+        body["proxyUrl"] = url
+    return body
+
+
+def ds_user_id_from_sessionid(sessionid):
+    """sessionid IG format '<ds_user_id>%3A...' -> ds_user_id."""
+    awal = unquote(str(sessionid or "")).split(":")[0].strip()
+    return awal if awal.isdigit() else ""
+
+
+def account_tab(a, now=None):
+    now = time.time() if now is None else now
+    if (a.get("suspend_recheck_at") or 0) > 0:
+        return "suspend"
+    if (a.get("feedback_until") or 0) > now or a.get("feedback_count"):
+        # feedback_count>0 tapi cooldown habis = siap recheck, tetap
+        # di tab Feedback sampai 1 aksi sukses membersihkannya
+        if (a.get("feedback_until") or 0) > now:
+            return "feedback"
+    return "akun"
+
+
+def account_state(a):
+    if a.get("sesi_mati"):
+        return "SESI MATI"
+    if not a.get("sessionid"):
+        return "BELUM SESSIONID"
+    if not (a.get("cookie_kd") and a.get("cookie_token")):
+        return "BELUM COOKIE PR"
+    return "LENGKAP"
+
+
+def public_settings(settings):
+    return {
+        "max_jam": settings.get("max_jam"), "max_hari": settings.get("max_hari"),
+        "jeda_menit": settings.get("jeda_menit"),
+        "steel_api_key_set": bool(settings.get("steel_api_key")),
+        "proxy_on": bool(settings.get("proxy_on")),
+        "proxy_host": settings.get("proxy_host") or "",
+        "proxy_port": settings.get("proxy_port") or 823,
+        "proxy_user": settings.get("proxy_user") or "",
+        "proxy_pass_set": bool(settings.get("proxy_pass")),
+        "wd_auto": bool(settings.get("wd_auto")),
+    }
+
+
+# ---------- store ----------
+class Store:
+    def __init__(self, data_dir=None):
+        self.dir = data_dir or DATA_DIR
+        os.makedirs(self.dir, exist_ok=True)
+        self.path = os.path.join(self.dir, "state.json")
+        self.lock = threading.RLock()
+        self.settings = dict(DEFAULT_SETTINGS)
+        self.accounts = []
+        self.wd_log = []
+        self.events = []
+        self.load()
+
+    def load(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return
+        if isinstance(data.get("settings"), dict):
+            self.settings.update({k: v for k, v in data["settings"].items()
+                                  if k in DEFAULT_SETTINGS})
+        self.accounts = [a for a in data.get("accounts") or []
+                         if isinstance(a, dict) and a.get("nama")]
+        self.wd_log = list(data.get("wd_log") or [])[-500:]
+        self.events = list(data.get("events") or [])[-200:]
+
+    def save(self):
+        with self.lock:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"settings": self.settings,
+                           "accounts": self.accounts,
+                           "wd_log": self.wd_log[-500:],
+                           "events": self.events[-200:]}, f)
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, self.path)
+
+    def log(self, teks):
+        # Pemanggil wajib tidak memasukkan secret ke teks log.
+        with self.lock:
+            self.events.append({"time": int(time.time()),
+                                "text": str(teks)[:300]})
+            self.events = self.events[-200:]
+        print(teks, flush=True)
+
+    def find(self, nama):
+        for a in self.accounts:
+            if a["nama"] == nama:
+                return a
+        return None
+
+
+def new_account(nama):
+    return {"nama": nama, "sessionid": "", "cookie_door": "new",
+            "cookie_token": "", "cookie_kd": "", "account_id": 0,
+            "steel_profile_id": "", "proxy_salt": 0,
+            "history": [], "queue": [], "claimed": [],
+            "balance": -1, "balance_time": 0, "approved": -1,
+            "sesi_mati": False, "feedback_until": 0, "feedback_count": 0,
+            "feedback_info": "", "suspend_recheck_at": 0,
+            "suspend_info": "", "rest_until": 0, "rest_info": "",
+            "last_action": 0, "last_submit": 0, "wd_armed": True,
+            "wd_intent": None, "wd_error_time": 0}
+
+
+# ---------- klien pr.social ----------
+class PrClient:
+    def __init__(self, store):
+        self.store = store
+
+    def _headers(self, a, referer="/tasks"):
+        return {"accept": "*/*", "content-type": "application/json",
+                "origin": BASE, "referer": BASE + referer,
+                "user-agent": UA,
+                "cookie": f"door={a.get('cookie_door') or 'new'}; "
+                          f"token={a.get('cookie_token', '')}; "
+                          f"kd={a.get('cookie_kd', '')}"}
+
+    def _get(self, a, path, referer="/tasks"):
+        r = requests.get(BASE + path, headers=self._headers(a, referer),
+                         timeout=30)
+        try:
+            return r.json()
+        except Exception:
+            raise Exception(f"pr.social HTTP {r.status_code} bukan JSON")
+
+    def _post(self, a, path, body=None, referer="/tasks"):
+        r = requests.post(BASE + path, headers=self._headers(a, referer),
+                          json=body or {}, timeout=30)
+        try:
+            return r.json()
+        except Exception:
+            raise Exception(f"pr.social HTTP {r.status_code} bukan JSON")
+
+    def fetch_profile(self, a):
+        r = self._get(a, "/api/cabinet/profile")
+        accounts = r.get("accounts") or []
+        if not accounts:
+            raise Exception("profile pr.social kosong (cookie mati?)")
+        a["account_id"] = accounts[0].get("id") or 0
+        stats = r.get("stats") or {}
+        if "approved" in stats:
+            a["approved"] = stats["approved"]
+        return a["account_id"]
+
+    def fetch_tasks(self, a, terlarang):
+        follow, like, gagal = [], [], None
+        for page in range(1, MAX_TASK_PAGE + 1):
+            baru = 0
+            for action, acc in (("follow", follow), ("like", like)):
+                try:
+                    r = self._get(
+                        a, f"/api/cabinet/tasks/list?sort=reward&p={page}"
+                           f"&net=instagram&action={action}")
+                    rows = ((r.get("list") or {}).get("rows")) or []
+                    baru += len(rows)
+                    acc.extend(rows)
+                except Exception as e:
+                    gagal = gagal or e
+            bersih = []
+            for t in merge_tasks(follow, like):
+                row = t["row"]
+                if row.get("id") in terlarang or not left_ok(row):
+                    continue
+                if t["action"] == "like" and not parse_like_target(row):
+                    continue
+                if t["action"] == "follow" and not follow_target(row):
+                    continue
+                bersih.append(t)
+            if len(bersih) >= 5 or baru == 0:
+                if not bersih and gagal and not (follow or like):
+                    raise gagal
+                return bersih
+        return bersih
+
+    def fetch_wallet(self, a):
+        r = self._get(a, "/api/cabinet/wallet", referer="/wallet")
+        if not r.get("ok"):
+            raise Exception("cabinet/wallet ditolak: "
+                            + str(r.get("code") or r.get("error")
+                                  or "tidak ok")[:80])
+        info = cabinet_wallet_info(r)
+        if info["balance"] is not None:
+            a["balance"], a["balance_time"] = info["balance"], time.time()
+        return info
+
+
+# ---------- engine / worker ----------
+class Engine:
+    def __init__(self, store=None):
+        self.store = store or Store()
+        self.pr = PrClient(self.store)
+        self.lock = threading.Lock()
+        self.running = {}       # nama -> threading.Event (stop)
+        self.status = {}        # nama -> dict runtime
+        self.inflight = {}      # task id -> nama
+        threading.Thread(target=self._wd_loop, daemon=True).start()
+
+    # ----- kontrol -----
+    def start(self, nama):
+        a = self.store.find(nama)
+        if not a:
+            return f"Akun {nama} tidak ketemu."
+        if account_state(a) != "LENGKAP":
+            return f"[{nama}] belum lengkap: {account_state(a)}."
+        if not self.store.settings.get("steel_api_key"):
+            return "API key Steel belum diisi di Setting."
+        kurang = proxy_missing(self.store.settings)
+        if kurang:
+            return "Proxy nyala tapi belum lengkap: " + ", ".join(kurang)
+        with self.lock:
+            if nama in self.running:
+                return f"[{nama}] sudah jalan."
+            stop = threading.Event()
+            self.running[nama] = stop
+        threading.Thread(target=self._worker, args=(a, stop),
+                         daemon=True).start()
+        return f"[{nama}] JALAN."
+
+    def stop(self, nama):
+        with self.lock:
+            ev = self.running.pop(nama, None)
+        if ev:
+            ev.set()
+            self._set_status(nama, "berhenti", "STOP dari dashboard")
+            return f"[{nama}] STOP (session Steel aktif dilepas sesudah aksi ini)."
+        return f"[{nama}] memang tidak jalan."
+
+    def start_all(self):
+        hasil = [self.start(a["nama"]) for a in list(self.store.accounts)
+                 if account_tab(a) == "akun"]
+        return " | ".join(hasil) or "Tidak ada akun di tab Akun."
+
+    def stop_all(self):
+        for nama in list(self.running):
+            self.stop(nama)
+        return "Semua STOP."
+
+    def _set_status(self, nama, status, info="", target="-"):
+        with self.lock:
+            self.status[nama] = {"status": status, "info": str(info)[:200],
+                                 "target": target, "time": time.time()}
+
+    def _sleep(self, detik, stop):
+        return not stop.wait(max(0, detik))
+
+    # ----- tambah / perbaiki akun -----
+    def add_account(self, nama, pr_cookie_text, sessionid):
+        nama = str(nama or "").strip().lstrip("@")
+        if not re.match(r"^[A-Za-z0-9._]{1,30}$", nama):
+            raise ValueError("username IG tidak valid")
+        with self.store.lock:
+            a = self.store.find(nama)
+            baru = a is None
+            if baru:
+                a = new_account(nama)
+                self.store.accounts.append(a)
+            if str(pr_cookie_text or "").strip():
+                c = parse_pr_cookie(pr_cookie_text)
+                if not (c["cookie_token"] and c["cookie_kd"]):
+                    raise ValueError(
+                        "cookie pr.social tidak lengkap: token/kd tidak "
+                        "ketemu (export cookie-editor JSON dari pr.social)")
+                a.update(c)
+                a["account_id"] = 0
+            if str(sessionid or "").strip():
+                # Sessionid baru = sesi diperbaiki: parkir dibersihkan,
+                # profile Steel lama dipertahankan (cookie di-inject
+                # ulang tiap session, jadi sessionid baru yang menang).
+                a["sessionid"] = str(sessionid).strip()
+                a["sesi_mati"] = False
+                a["feedback_until"] = a["feedback_count"] = 0
+                a["feedback_info"] = ""
+                a["suspend_recheck_at"] = 0
+                a["suspend_info"] = ""
+                a["rest_until"] = 0
+            self.store.save()
+        self.store.log(f"[{nama}] akun {'ditambah' if baru else 'diperbarui'}"
+                       f" ({account_state(a)})")
+        return a
+
+    def delete_account(self, nama):
+        self.stop(nama)
+        with self.store.lock:
+            self.store.accounts = [a for a in self.store.accounts
+                                   if a["nama"] != nama]
+            self.store.save()
+        return f"[{nama}] dihapus dari panel (profile Steel tidak dihapus)."
+
+    def reset_parkir(self, nama):
+        a = self.store.find(nama)
+        if not a:
+            return "Akun tidak ketemu."
+        a.update(feedback_until=0, feedback_count=0, feedback_info="",
+                 suspend_recheck_at=0, suspend_info="", rest_until=0,
+                 rest_info="", sesi_mati=False)
+        self.store.save()
+        return f"[{nama}] parkir Feedback/Suspend dibersihkan manual."
+
+    # ----- auto WD -----
+    def maybe_auto_wd(self, a):
+        if not self.store.settings.get("wd_auto"):
+            return None
+        if wd_amount(a.get("balance")) is None and not a.get("wd_intent"):
+            if not a.get("wd_armed", True):
+                a["wd_armed"] = True
+                self.store.save()
+            return None
+        return self._withdraw(a)
+
+    def _wd_loop(self):
+        while True:
+            time.sleep(300)
+            try:
+                if not self.store.settings.get("wd_auto"):
+                    continue
+                for a in list(self.store.accounts):
+                    if account_state(a) != "LENGKAP":
+                        continue
+                    if wd_amount(a.get("balance")) or a.get("wd_intent"):
+                        self._withdraw(a)
+                    elif time.time() - (a.get("balance_time") or 0) > 900:
+                        try:
+                            self.pr.fetch_wallet(a)
+                            self.store.save()
+                            self.maybe_auto_wd(a)
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+
+    def _catat_wd(self, a, status, amount, wid, wallet, message, code=""):
+        with self.store.lock:
+            self.store.wd_log.append({
+                "time": int(time.time()), "account": a["nama"],
+                "amount": round(float(amount or 0), 2), "status": status,
+                "withdrawal_id": str(wid or ""),
+                "wallet_masked": mask_wallet(wallet),
+                "message": str(message or "")[:300], "code": str(code)[:80]})
+            self.store.save()
+        self.store.log(message)
+
+    def _withdraw(self, a):
+        nama = a["nama"]
+        if not self.store.settings.get("wd_auto"):
+            return {"status": "skip", "message": f"[{nama}] Auto WD mati."}
+        if time.time() - (a.get("wd_error_time") or 0) < 3600:
+            return {"status": "skip", "message": f"[{nama}] WD cooldown error."}
+        try:
+            info = self.pr.fetch_wallet(a)
+        except Exception as e:
+            a["wd_error_time"] = time.time()
+            self.store.save()
+            msg = f"[{nama}] WD gagal cek wallet: {type(e).__name__}"
+            self._catat_wd(a, "error", 0, "", "", msg, type(e).__name__)
+            return {"status": "error", "message": msg}
+        bal = info["balance"] if info["balance"] is not None else (a.get("balance") or 0)
+        intent = a.get("wd_intent") if isinstance(a.get("wd_intent"), dict) else None
+        if intent and bal < (intent.get("amount") or 0):
+            a["wd_intent"], a["wd_armed"], intent = None, True, None
+        amount = wd_amount(bal)
+        if info["blocked"] or not wallet_valid(info["wallet"]) or amount is None:
+            sebab = info["blocked"] or (
+                "wallet belum terdaftar/valid di pr.social"
+                if not wallet_valid(info["wallet"])
+                else f"balance ${bal:.4f} belum lewat $0.10")
+            self.store.save()
+            return {"status": "skip", "message": f"[{nama}] WD dilewati: {sebab}"}
+        if intent:
+            # POST lama ambigu: dedupe key server belum terbukti,
+            # jangan submit ulang. Rekonsiliasi balance saja.
+            msg = (f"[{nama}] WD status unknown, TIDAK submit ulang; "
+                   "cek riwayat WD pr.social.")
+            self._catat_wd(a, "unknown", intent.get("amount") or 0, "",
+                           info["wallet"], msg, "WD_UNKNOWN")
+            return {"status": "unknown", "message": msg}
+        if not a.get("wd_armed", True):
+            return {"status": "skip",
+                    "message": f"[{nama}] WD sudah submit, nunggu balance turun."}
+        intent = {"key": uuid.uuid4().hex, "amount": amount,
+                  "created_at": time.time()}
+        a["wd_intent"], a["wd_armed"] = intent, False
+        self.store.save()  # intent tersimpan SEBELUM POST
+        try:
+            r = self.pr._post(a, "/api/wallet/withdraw", {
+                "amount": amount, "method": "usdt_bep20",
+                "wallet_address": info["wallet"], "key": intent["key"]},
+                referer="/wallet")
+        except Exception as e:
+            a["wd_error_time"] = time.time()
+            self.store.save()
+            msg = (f"[{nama}] WD unknown: POST ambigu "
+                   f"({type(e).__name__}), tidak submit ulang.")
+            self._catat_wd(a, "unknown", amount, "", info["wallet"], msg,
+                           "WD_UNKNOWN")
+            return {"status": "unknown", "message": msg}
+        if r.get("ok"):
+            a["wd_intent"] = None
+            wid = r.get("withdrawalId") or ""
+            try:
+                self.pr.fetch_wallet(a)
+            except Exception:
+                a["balance"] = max(0.0, bal - amount)
+            if wd_amount(a.get("balance")) is None:
+                a["wd_armed"] = True
+            self.store.save()
+            msg = (f"[{nama}] WD terkirim ${amount:.2f} ke "
+                   f"{mask_wallet(info['wallet'])}"
+                   + (f" (ID {wid})" if wid else ""))
+            self._catat_wd(a, "repeated" if r.get("repeated") else "submitted",
+                           amount, wid, info["wallet"], msg)
+            return {"status": "ok", "message": msg}
+        code = str(r.get("code") or r.get("error") or "ditolak")[:80]
+        a["wd_intent"], a["wd_armed"] = None, True
+        a["wd_error_time"] = time.time()
+        self.store.save()
+        msg = f"[{nama}] WD ditolak pr.social: {code}"
+        self._catat_wd(a, "error", amount, "", info["wallet"], msg, code)
+        return {"status": "error", "message": msg}
+
+    # ----- worker -----
+    def _terlarang(self, a):
+        larang = set(a.get("queue") or []) | set(a.get("claimed") or [])
+        with self.lock:
+            larang |= {tid for tid, n in self.inflight.items() if n != a["nama"]}
+        for lain in self.store.accounts:
+            if lain["nama"] != a["nama"]:
+                larang |= set(lain.get("queue") or [])
+                larang |= set(lain.get("claimed") or [])
+        return larang
+
+    def _pace_submit(self, a, stop):
+        tunggu = (a.get("last_submit") or 0) + SUBMIT_GAP - time.time()
+        if tunggu > 0 and not self._sleep(tunggu, stop):
+            return False
+        a["last_submit"] = time.time()
+        return True
+
+    def _parkir(self, a, hasil, info):
+        now = time.time()
+        if hasil == "feedback":
+            a["feedback_count"] = int(a.get("feedback_count") or 0) + 1
+            cd = feedback_cooldown(a["feedback_count"], info)
+            a["feedback_until"] = now + cd
+            a["feedback_info"] = str(info)[:200]
+            self.store.log(f"[{a['nama']}] FEEDBACK, berhenti total "
+                           f"{cd // 3600} jam lalu recheck 1x. {info[:120]}")
+        elif hasil == "suspend":
+            a["suspend_recheck_at"] = now + SUSPEND_RECHECK
+            a["suspend_info"] = str(info)[:200]
+            self.store.log(f"[{a['nama']}] SUSPEND, berhenti total, "
+                           f"recheck 1 jam lagi. {info[:120]}")
+        elif hasil == "rate_limit":
+            a["rest_until"] = now + RATE_LIMIT_REST
+            a["rest_info"] = "429 Too Many Requests (bukan suspend)"
+            self.store.log(f"[{a['nama']}] 429, istirahat 6 jam (bukan suspend).")
+        elif hasil == "please_wait":
+            a["rest_until"] = now + PLEASE_WAIT_REST
+            a["rest_info"] = "Please wait a few minutes"
+        elif hasil == "login":
+            a["sesi_mati"] = True
+            self.store.log(f"[{a['nama']}] SESI MATI, perbaiki sessionid "
+                           "lewat Tambah/Perbaiki Akun.")
+        self.store.save()
+
+    def _worker(self, a, stop):
+        nama = a["nama"]
+        try:
+            while not stop.is_set():
+                s = self.store.settings
+                now = time.time()
+                # Parkir: berhenti total, tidak claim, tidak follow.
+                if a.get("suspend_recheck_at"):
+                    if now < a["suspend_recheck_at"]:
+                        self._set_status(nama, "SUSPEND",
+                                         a.get("suspend_info") or "")
+                        if not self._sleep(min(60, a["suspend_recheck_at"] - now), stop):
+                            break
+                        continue
+                    if not self._recheck_suspend(a, stop):
+                        continue
+                if (a.get("feedback_until") or 0) > now:
+                    self._set_status(nama, "FEEDBACK",
+                                     a.get("feedback_info") or "")
+                    if not self._sleep(min(60, a["feedback_until"] - now), stop):
+                        break
+                    continue
+                if (a.get("rest_until") or 0) > now:
+                    self._set_status(nama, "istirahat", a.get("rest_info") or "")
+                    if not self._sleep(min(60, a["rest_until"] - now), stop):
+                        break
+                    continue
+                if a.get("sesi_mati"):
+                    self._set_status(nama, "SESI MATI", "perbaiki sessionid")
+                    break
+                state, tunggu = cap_wait(a.get("history"), now,
+                                         s["max_jam"], s["max_hari"])
+                if state != "ok":
+                    self._set_status(nama, f"cap {state}",
+                                     f"{s['max_jam']}/jam {s['max_hari']}/hari penuh")
+                    if not self._sleep(min(300, tunggu), stop):
+                        break
+                    continue
+                jeda = jeda_wait(a.get("last_action") or 0, now, s["jeda_menit"])
+                if jeda > 0:
+                    self._set_status(nama, "jeda", f"jeda {s['jeda_menit']} menit")
+                    if not self._sleep(min(60, jeda), stop):
+                        break
+                    continue
+                if not self._satu_tugas(a, stop):
+                    if not self._sleep(60, stop):
+                        break
+        finally:
+            with self.lock:
+                if self.running.get(nama) is stop:
+                    del self.running[nama]
+            if (self.status.get(nama) or {}).get("status") not in (
+                    "FEEDBACK", "SUSPEND", "SESI MATI"):
+                self._set_status(nama, "berhenti", "")
+
+    def _recheck_suspend(self, a, stop):
+        """Recheck suspend tiap 1 jam: buka IG di Steel, klasifikasi.
+        True = bersih, boleh kerja. False = masih suspend/error."""
+        import steel_browser
+        self._set_status(a["nama"], "recheck suspend", "")
+        hasil = steel_browser.health_check(
+            self.store.settings.get("steel_api_key"), a,
+            self.store.settings)
+        if hasil.get("profile_id"):
+            a["steel_profile_id"] = hasil["profile_id"]
+        if hasil["status"] == "ok":
+            a["suspend_recheck_at"] = 0
+            a["suspend_info"] = ""
+            self.store.save()
+            self.store.log(f"[{a['nama']}] recheck suspend BERSIH, jalan lagi.")
+            return True
+        if hasil["status"] in ("suspend", "feedback", "login"):
+            self._parkir(a, hasil["status"], hasil.get("info") or "")
+        else:
+            a["suspend_recheck_at"] = time.time() + SUSPEND_RECHECK
+            self.store.save()
+            self.store.log(f"[{a['nama']}] recheck suspend belum bersih "
+                           f"({hasil['status']}), coba 1 jam lagi.")
+        return False
+
+    def _satu_tugas(self, a, stop):
+        """True = ada progres (lanjut loop), False = istirahat 60s."""
+        import steel_browser
+        nama = a["nama"]
+        try:
+            if not a.get("account_id"):
+                self.pr.fetch_profile(a)
+                self.store.save()
+            tugas_list = self.pr.fetch_tasks(a, self._terlarang(a))
+        except Exception as e:
+            self._set_status(nama, "macet", f"pr.social: {e}")
+            return False
+        if not tugas_list:
+            self._set_status(nama, "nunggu", "tidak ada tugas tersisa >500")
+            return False
+        for tugas in tugas_list:
+            if stop.is_set():
+                return True
+            row, tid = tugas["row"], tugas["row"].get("id")
+            target = (parse_like_target(row) if tugas["action"] == "like"
+                      else follow_target(row))
+            with self.lock:
+                if tid in self.inflight:
+                    continue
+                self.inflight[tid] = nama
+            try:
+                if not self._pace_submit(a, stop):
+                    return True
+                r = self.pr._post(a, f"/api/tasks/{tid}/start",
+                                  {"social_account_id": int(a["account_id"])})
+                if not r.get("ok"):
+                    kode = r.get("code") or ""
+                    if kode in ("SLOTS_TAKEN", "TASK_IN_PROGRESS"):
+                        continue
+                    if kode == "COOLDOWN":
+                        tunggu = parse_cooldown_wait(r)
+                        self._set_status(nama, "cooldown pr.social",
+                                         f"tunggu {tunggu}s")
+                        self._sleep(tunggu, stop)
+                        return True
+                    self._set_status(nama, "macet", f"start: {kode or r}")
+                    return False
+                if tid not in a.setdefault("claimed", []):
+                    a["claimed"].append(tid)
+                # Cap dihitung dari percobaan aksi IG, gagal pun dihitung.
+                a.setdefault("history", []).append(time.time())
+                a["history"] = [t for t in a["history"]
+                                if time.time() - t < 86400]
+                a["last_action"] = time.time()
+                self.store.save()
+                self._set_status(nama, tugas["action"], "", target)
+                hasil = steel_browser.do_action(
+                    self.store.settings.get("steel_api_key"), a,
+                    self.store.settings, tugas["action"], target)
+                if hasil.get("profile_id"):
+                    a["steel_profile_id"] = hasil["profile_id"]
+                if hasil["status"] != "ok":
+                    self._parkir(a, hasil["status"], hasil.get("info") or "")
+                    if hasil["status"] == "macet":
+                        self._set_status(nama, "macet", hasil.get("info") or "")
+                    return True
+                # Sukses: feedback lama bersih (recheck lolos).
+                a["feedback_until"] = a["feedback_count"] = 0
+                a["feedback_info"] = ""
+                self._api_check(a, tid, r, stop)
+                if tid not in a.setdefault("queue", []):
+                    a["queue"].append(tid)
+                self.store.save()
+                self.store.log(f"[{nama}] {tugas['action']} {target} OK, "
+                               f"tugas {tid} masuk antrean verifikasi.")
+                try:
+                    self.pr.fetch_wallet(a)
+                    self.store.save()
+                    self.maybe_auto_wd(a)
+                except Exception:
+                    pass
+                return True
+            except Exception as e:
+                self._set_status(nama, "macet", f"{type(e).__name__}: {e}")
+                return False
+            finally:
+                with self.lock:
+                    self.inflight.pop(tid, None)
+        self._set_status(nama, "nunggu", "semua tugas penuh, istirahat")
+        return False
+
+    def _api_check(self, a, tid, start_resp, stop):
+        self._sleep(min(30, (start_resp.get("submit_after_sec") or 5) + 2), stop)
+        for _ in range(start_resp.get("attempts_max") or 5):
+            if stop.is_set() or not self._pace_submit(a, stop):
+                return
+            try:
+                c = self.pr._post(a, f"/api/tasks/{tid}/api-check")
+            except Exception:
+                return
+            if c.get("found") or c.get("status") in ("approved", "done", "ok"):
+                return
+            if c.get("code") == "queued" or c.get("wait_min") \
+                    or c.get("status") == "pending_review":
+                return
+            if not self._sleep(min(30, (c.get("wait") or 3) + 2), stop):
+                return
+
+    # ----- status publik (tanpa secret) -----
+    def public_status(self):
+        now = time.time()
+        akun = []
+        for a in self.store.accounts:
+            rt = self.status.get(a["nama"]) or {}
+            akun.append({
+                "nama": a["nama"], "tab": account_tab(a, now),
+                "state": account_state(a),
+                "running": a["nama"] in self.running,
+                "status": rt.get("status") or account_state(a),
+                "info": rt.get("info") or a.get("feedback_info")
+                        or a.get("suspend_info") or "",
+                "target": rt.get("target") or "-",
+                "balance": a.get("balance"), "approved": a.get("approved"),
+                "queue": len(a.get("queue") or []),
+                "hari_ini": len([t for t in a.get("history") or []
+                                 if now - t < 86400]),
+                "jam_ini": len([t for t in a.get("history") or []
+                                if now - t < 3600]),
+                "feedback_until": a.get("feedback_until") or 0,
+                "suspend_recheck_at": a.get("suspend_recheck_at") or 0,
+                "profile_set": bool(a.get("steel_profile_id")),
+            })
+        return {"settings": public_settings(self.store.settings),
+                "accounts": akun,
+                "wd_log": list(reversed(self.store.wd_log[-100:])),
+                "events": list(reversed(self.store.events[-50:])),
+                "now": now}

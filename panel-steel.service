@@ -1,0 +1,10 @@
+[Unit]
+Description=Panel Steel
+After=network.target
+[Service]
+WorkingDirectory=/opt/panel-steel
+EnvironmentFile=/opt/panel-steel/.env
+ExecStart=/opt/panel-steel/venv/bin/python dashboard.py
+Restart=unless-stopped
+[Install]
+WantedBy=multi-user.target

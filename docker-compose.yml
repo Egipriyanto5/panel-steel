@@ -1,0 +1,12 @@
+services:
+  panel-steel:
+    build: .
+    container_name: panel-steel
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DASHBOARD_BIND: "0.0.0.0"
+    volumes:
+      - ./data:/app/data
+    ports:
+      - "${DASHBOARD_BIND:-0.0.0.0}:${DASHBOARD_PORT:-18082}:${DASHBOARD_PORT:-18082}"

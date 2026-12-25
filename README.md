@@ -1,0 +1,132 @@
+# Panel Steel
+
+Panel tugas pr.social (follow + like) model Kernel: aksi Instagram
+dijalankan di **Steel cloud browser**, bukan instagrapi dan bukan
+browser di VPS. Tiap akun punya profile Steel sendiri
+(`persistProfile` + `profileId` per akun), proxy sticky per akun
+(kalau proxy dinyalakan), session Steel timeout 15 menit dan selalu
+di-release sesudah aksi.
+
+Aturan main sama seperti Panel Tugas:
+
+- Cap **10/jam + 240/24 jam rolling** per akun, **jeda 6 menit**
+  antar aksi (bisa diubah di Setting).
+- Hanya claim tugas dengan sisa (`left`) **> 500**, follow+like
+  digabung reward tertinggi, jeda submit pr.social ≥ 5 detik.
+- **Feedback**: berhenti total sampai cooldown habis (perkiraan
+  24 jam × jumlah kejadian, atau waktu dari pesan IG), lalu
+  recheck 1x. Akun pindah ke tab Feedback.
+- **Suspend/checkpoint**: berhenti total, recheck tiap 1 jam.
+  Akun pindah ke tab Suspend. **429 bukan suspend** (istirahat 6 jam).
+- **Auto WD**: balance pr.social > $0.10 langsung withdraw USDT
+  BEP20 ke wallet yang terdaftar di akun pr.social itu. Catatan di
+  tab Log WD. WD yang statusnya tidak jelas tidak pernah di-submit
+  ulang (rekonsiliasi balance saja).
+
+## Cara pasang di VPS
+
+1. Upload `panel-steel.zip` ke VPS, extract, masuk foldernya:
+   ```bash
+   unzip panel-steel.zip && cd panel-steel
+   ```
+2. Jalankan installer (1 blok, langsung tempel):
+   ```bash
+   bash install.sh
+   ```
+3. Installer minta kamu **buat password dashboard** (input
+   tersembunyi, minimal 12 karakter). Tidak ada password bawaan.
+4. Buka dashboard yang ditampilkan installer, contoh
+   `http://IP-VPS:18082`, login pakai password tadi.
+   Kalau tidak kebuka, buka port TCP 18082 di firewall VPS.
+
+Docker dipakai otomatis kalau ada; kalau tidak, venv + systemd.
+Jalankan `bash install.sh` lagi untuk update — `data/` dan `.env`
+tidak dihapus.
+
+## ⭐ Langkah isi API key Steel (wajib, sekali saja)
+
+API key **tidak** ditulis di kode dan **jangan dikirim lewat chat**.
+Isi sendiri di dashboard:
+
+1. Ambil API key di dashboard **steel.dev → API Keys**.
+2. Di Panel Steel, buka menu **Setting**.
+3. Isi kotak bertanda:
+   ```
+   <<< ISI API KEY STEEL DI SINI >>>
+   ```
+4. Klik **SIMPAN SETTING**. Muncul pesan "API key Steel sudah terisi".
+5. Sesudah tersimpan, kotaknya kosong lagi — itu normal, key tidak
+   pernah ditampilkan ulang. Kosongkan saja kalau tidak diganti.
+
+Key tersimpan lokal di `data/state.json` di VPS ini saja
+(permission 600), tidak masuk log dan tidak masuk zip.
+
+## Setting proxy (opsional)
+
+Di menu Setting yang sama: centang **Proxy NYALA**, isi host, port,
+username, dan kotak:
+
+```
+<<< ISI PASSWORD PROXY DI SINI >>>
+```
+
+Tiap akun otomatis dapat username sticky sendiri
+(`;sessid.<hash>;sessttl.60`) dan dikirim ke Steel sebagai
+`proxyUrl`, jadi IP keluar per akun stabil ±60 menit dan beda
+antar akun. Kalau proxy nyala tapi belum lengkap, akun **tidak
+boleh jalan** (tidak diam-diam jalan tanpa proxy).
+
+## Tambah akun
+
+Tab **Akun → Tambah / Perbaiki Akun**, isi 3 kotak:
+
+1. **Username IG**
+2. **Cookie pr.social** — export cookie-editor JSON dari pr.social
+   (harus ada `token` dan `kd`)
+3. Kotak `<<< TEMPEL SESSIONID IG DI SINI >>>` — sessionid dari
+   Ig Hub / DB acc. Ini di-inject sebagai cookie ke Steel profile
+   akun itu tiap session dibuat.
+
+Lalu klik **SIMPAN AKUN**, kemudian **JALANKAN** per akun atau
+**JALANKAN SEMUA**. **STOP** per akun / semua juga ada.
+Session pertama membuat profile Steel baru; `profileId`-nya
+disimpan otomatis per akun dan dipakai lagi berikutnya.
+
+Perbaiki akun sesi mati / kena Feedback / Suspend: isi username
+yang sama + sessionid baru, parkirnya bersih otomatis.
+
+## Tab dashboard
+
+- **Akun** — akun sehat + form tambah akun + JALANKAN/STOP semua.
+- **Feedback** — akun kena feedback, berhenti total sampai
+  cooldown habis, lalu JALANKAN untuk recheck 1x.
+- **Suspend** — akun suspend/checkpoint, recheck tiap 1 jam
+  (worker harus jalan) atau RESET PARKIR manual.
+- **Log WD** — catatan withdraw otomatis.
+- **Setting** — API key Steel, proxy, Auto WD, cap, jeda.
+
+## Keamanan
+
+- Dashboard default HTTP publik (`0.0.0.0:18082`) = **tidak
+  terenkripsi**; password/cookie bisa disadap di jaringan. Lebih
+  aman: ubah `DASHBOARD_BIND=127.0.0.1` di `.env`, lalu akses lewat
+  HTTPS reverse proxy / SSH tunnel / Tailscale.
+- `data/` berisi cookie pr.social, sessionid IG, API key Steel,
+  dan password proxy. **Jangan kirim folder `data/` atau `.env`
+  ke siapa pun.** Zip rilis tidak mengandung keduanya.
+- Jangan jalankan akun yang sama bersamaan di Panel Steel dan
+  Panel Tugas / DB acc (dobel follow, cap jebol).
+
+## File
+
+| File | Isi |
+|---|---|
+| `engine.py` | Claim pr.social, cap/jeda, klasifikasi, Auto WD, store |
+| `steel_browser.py` | Session Steel + Playwright CDP + klik Follow/Like |
+| `dashboard.py` | Dashboard web (stdlib saja) |
+| `test_logic.py` | Unit test: `python3 test_logic.py` |
+| `install.sh` | Installer 1 perintah |
+| `docker-compose.yml` / `Dockerfile` | Jalan via Docker |
+
+Catatan: Playwright hanya `connect_over_cdp` ke browser Steel,
+jadi tidak perlu `playwright install` / download Chromium lokal.
