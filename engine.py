@@ -47,7 +47,7 @@ DEFAULT_SETTINGS = {
     # ditampilkan utuh / dilog / ikut export.
     "steel_api_keys": [],
     "wallet_balance_usd": 0, "wallet_sync_at": 0, "cost_alert_usd": 10,
-    "fleet_attempt_jam": 30, "circuit_until": 0,
+    "fleet_attempt_jam": 30, "circuit_until": 0,  # legacy, circuit MATI info saja
     "canary_nama": "", "canary_until": 0,
     "proxy_on": False, "proxy_host": "", "proxy_port": 823,
     "proxy_user": "", "proxy_pass": "",   # hidden, tidak dilog
@@ -629,7 +629,7 @@ def public_settings(settings):
         "wallet_sync_at": settings.get("wallet_sync_at") or 0,
         "cost_alert_usd": settings.get("cost_alert_usd") or 10,
         "fleet_attempt_jam": settings.get("fleet_attempt_jam") or 30,
-        "circuit_until": settings.get("circuit_until") or 0,
+        "circuit_until": 0,  # circuit breaker dimatikan total
         "proxy_on": bool(settings.get("proxy_on")),
         "proxy_host": settings.get("proxy_host") or "",
         "proxy_port": settings.get("proxy_port") or 823,
@@ -692,8 +692,13 @@ class Store:
         self.wd_log = []
         self.events = []
         self.steel_usage = []   # creditsUsed per session Steel
-        self.incidents = []     # suspend/feedback/429 buat circuit
+        self.incidents = []     # suspend/feedback/429, info saja (circuit mati)
         self.load()
+        # Circuit breaker dimatikan total: sisa circuit/canary lama
+        # dari versi sebelumnya dibersihkan, fleet jalan terus.
+        self.settings["circuit_until"] = 0
+        self.settings["canary_nama"] = ""
+        self.settings["canary_until"] = 0
         ensure_key_pool(self.settings)
 
     def load(self):
@@ -870,8 +875,9 @@ class Engine:
 
     # ----- kontrol -----
     def _circuit_aktif(self, now=None):
-        now = time.time() if now is None else now
-        return float(self.store.settings.get("circuit_until") or 0) > now
+        # Circuit breaker DIMATIKAN TOTAL atas perintah Egi: cluster
+        # suspend/feedback/429 cuma dicatat info, fleet tidak ditahan.
+        return False
 
     def start(self, nama, delay=0, manual=True):
         a = self.store.find(nama)
@@ -885,17 +891,7 @@ class Engine:
         kurang = proxy_missing(self.store.settings)
         if kurang:
             return "Proxy nyala tapi belum lengkap: " + ", ".join(kurang)
-        # P0 circuit: fleet ditahan, manual 1 akun = canary.
-        if self._circuit_aktif():
-            if not manual:
-                return f"[{nama}] ditahan circuit breaker fleet."
-            if self.running:
-                return ("Circuit aktif: canary cuma 1 akun. STOP dulu "
-                        "yang jalan, atau tunggu circuit selesai.")
-            self.store.settings["canary_nama"] = nama
-            self.store.settings["canary_until"] = time.time() + 86400
-            self.store.save()
-            self.store.log(f"[{nama}] canary manual saat circuit aktif.", "sistem")
+        # Circuit breaker mati: tidak ada canary/tahanan fleet.
         with self.lock:
             if nama in self.running:
                 return f"[{nama}] sudah jalan."
@@ -920,10 +916,6 @@ class Engine:
         return f"[{nama}] memang tidak jalan."
 
     def start_all(self):
-        if self._circuit_aktif():
-            return ("Circuit breaker aktif: JALANKAN SEMUA ditahan. "
-                    "Jalankan 1 akun sehat manual sebagai canary, atau "
-                    "tunggu circuit selesai.")
         akun = [a for a in list(self.store.accounts) if account_tab(a) == "akun"]
         # Stagger restart: jangan semua worker nembak bareng.
         hasil = [self.start(a["nama"], delay=i * 20, manual=False)
@@ -938,8 +930,6 @@ class Engine:
 
     def start_ulang(self):
         """JALANKAN ULANG: hanya akun tab Akun yang belum jalan."""
-        if self._circuit_aktif():
-            return "Circuit breaker aktif: JALANKAN ULANG ditahan (canary manual 1 akun saja)."
         belum=[a for a in list(self.store.accounts)
                if account_tab(a)=="akun" and a["nama"] not in self.running]
         hasil=[self.start(a["nama"], delay=i*20, manual=False)
@@ -1360,12 +1350,15 @@ class Engine:
                                     if now - i["time"] < 86400]
             cluster = [i for i in self.store.incidents
                        if now - i["time"] < 3600]
-            if len(cluster) >= 3 and not self._circuit_aktif(now):
-                self.store.settings["circuit_until"] = now + 6 * 3600
+            # Info saja, sekali saat cluster menyentuh 3: circuit mati,
+            # fleet TIDAK ditahan dan jalan terus.
+            if len(cluster) == 3:
                 self.store.log(
-                    f"CIRCUIT BREAKER aktif: {len(cluster)} suspend/feedback/429 "
-                    "dalam 1 jam. Fleet ditahan 6 jam, canary manual 1 akun saja.",
+                    f"INFO CIRCUIT: {len(cluster)} suspend/feedback/429 "
+                    "dalam 1 jam. Circuit breaker mati, fleet TIDAK "
+                    "ditahan, jalan terus.",
                     "sistem")
+            self.store.settings["circuit_until"] = 0
             self.store.save()
 
     def _parkir(self, a, hasil, info, steel_session_id=""):
@@ -1723,7 +1716,9 @@ class Engine:
                 "session_id": sid, "steel_session_url": steel_session_url(sid)})
         return {"settings": public_settings(self.store.settings),"stats":stats,
                 "accounts": akun, "biaya": biaya_summary(self.store, now),
-                "circuit_until": self.store.settings.get("circuit_until") or 0,
+                "circuit_until": 0, "circuit_info_1jam": sum(
+                    1 for i in self.store.incidents
+                    if now - float(i.get("time") or 0) < 3600),
                 "wd_log": list(reversed(self.store.wd_log[-100:])),
                 "events": events, "steel_sessions": steel_sessions,
                 "now": now}

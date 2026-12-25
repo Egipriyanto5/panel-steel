@@ -466,7 +466,7 @@ class TestRotasiApiKey(unittest.TestCase):
             self.assertEqual(len(st.settings["steel_api_keys"]), 3)
             self.assertNotIn("penyusup", json.dumps(st.settings["steel_api_keys"]))
 
-    def test_biaya_wallet_sync_dan_circuit(self):
+    def test_biaya_wallet_sync_dan_circuit_mati_info_saja(self):
         with tempfile.TemporaryDirectory() as d:
             e, st = self._engine(d, 1)
             st.settings["wallet_balance_usd"] = 10.0
@@ -476,11 +476,25 @@ class TestRotasiApiKey(unittest.TestCase):
             b = eng.biaya_summary(st)
             self.assertEqual(b["sisa_estimasi"], 7.5)
             self.assertTrue(b["alert"])  # di bawah $10
+            # Sisa circuit aktif dari versi lama tidak menahan apa pun.
+            st.settings["circuit_until"] = time.time() + 6 * 3600
             a = eng.new_account("akun1")
             for _ in range(3):
                 e._catat_incident(a, "suspend")
-            self.assertTrue(e._circuit_aktif())
-            self.assertIn("Circuit", e.start_all())
+            self.assertFalse(e._circuit_aktif())
+            self.assertEqual(st.settings["circuit_until"], 0)
+            self.assertNotIn("ditahan", e.start_all())
+            self.assertNotIn("ditahan", e.start_ulang())
+            info = [x for x in st.events if "INFO CIRCUIT" in x.get("text","")]
+            self.assertEqual(len(info), 1)
+            self.assertIn("TIDAK ditahan", info[0]["text"])
+            # Store baru membersihkan circuit/canary lama saat load.
+            st.settings["circuit_until"] = time.time() + 3600
+            st.settings["canary_nama"] = "akun1"
+            st.save()
+            st2 = eng.Store(d)
+            self.assertEqual(st2.settings["circuit_until"], 0)
+            self.assertEqual(st2.settings["canary_nama"], "")
 
 
 if __name__=="__main__": unittest.main(verbosity=1)

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Dashboard Panel Steel — layout mock profesional Yus Jas, mesin Steel.
 Sidebar Ringkasan/Akun/Feedback/Suspend/Biaya Steel/Log WD/Riwayat/
-Setting, stok+rotasi API key (masked), creditsUsed, circuit P0.
+Setting, stok+rotasi API key (masked), creditsUsed.
+Circuit breaker dimatikan total (info saja, fleet jalan terus).
 Secret tidak dikirim ke browser kecuali file export (reauth, tanpa
 API key/password proxy). Key Egi isi sendiri, hidden."""
 import hmac, json, os, secrets, threading, time
@@ -201,10 +202,10 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   <div class="mini"><span>Biaya Steel hari ini</span><b>${uang(b.hari_ini)}</b></div>
   <div class="mini"><span>Session Steel tercatat</span><b>${b.sessions}</b></div></div></article>
   <article class="panel safety"><div class="eyebrow">Rem keamanan P0</div>
-  <h3 style="margin:6px 0">${data.circuit_until>Date.now()/1000?"Circuit breaker AKTIF":"Fleet terkendali"}</h3>
+  <h3 style="margin:6px 0">${"Fleet jalan terus"}</h3>
   <div class="safety-list"><div><span>Paralel Steel (ikut setting)</span><b>${s.paralel}</b></div>
   <div><span>Attempt budget fleet/jam</span><b>${s.fleet_attempt_jam}</b></div>
-  <div><span>Circuit breaker</span><b>${data.circuit_until>Date.now()/1000?"aktif"+sisa(data.circuit_until):"tidak aktif"}</b></div>
+  <div><span>Circuit breaker</span><b>MATI (info saja${data.circuit_info_1jam?`, ${data.circuit_info_1jam} incident/jam`:""})</b></div>
   <div><span>Stok API key sehat</span><b>${b.keys_sehat}/${b.keys.length}</b></div></div></article></div>
   <div class="kpis">${[["Aktif",st.aktif,"Berjalan / antre","#2ee6a8","akun"],
    ["Jeda",st.jeda,"Istirahat antar tugas","#fbbf24","akun"],

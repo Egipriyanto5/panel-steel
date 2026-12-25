@@ -180,8 +180,10 @@ biaya per tugas sukses, usage per key, dan estimasi sisa kredit =
 saldo Wallet terakhir (sync manual dari Wallet Steel) dikurang usage
 sesudah sync, lengkap burn rate + alert sisa menipis.
 
-**P0:** circuit breaker (≥3 suspend/feedback/429 dalam 1 jam → fleet
-ditahan 6 jam, manual 1 akun = canary), attempt budget fleet/jam,
+**P0:** circuit breaker DIMATIKAN TOTAL (≥3 suspend/feedback/429
+dalam 1 jam cuma log INFO CIRCUIT, fleet tidak ditahan dan jalan
+terus; sisa circuit/canary versi lama dibersihkan saat start),
+attempt budget fleet/jam,
 stagger restart 20 detik/akun, paralel bebas ikut Setting
 (tanpa hard cap, default 3; isi sebesar jumlah akun biar semua
 akun jalan bareng),
