@@ -13,11 +13,10 @@ Aturan main sama seperti Panel Tugas:
   antar aksi (bisa diubah di Setting).
 - Hanya claim tugas dengan sisa (`left`) **> 500**, follow+like
   digabung reward tertinggi, jeda submit pr.social ≥ 5 detik.
-- **Feedback**: berhenti total sampai cooldown habis (perkiraan
-  24 jam × jumlah kejadian, atau waktu dari pesan IG), lalu
-  recheck 1x. Akun pindah ke tab Feedback.
-- **Suspend/checkpoint**: berhenti total, recheck tiap 1 jam.
-  Akun pindah ke tab Suspend. **429 bukan suspend** (istirahat 6 jam).
+- **Feedback**: berhenti total sampai cooldown habis, lalu
+  recheck manual 1x (tidak auto massal). Tab Feedback.
+- **Suspend/checkpoint**: berhenti total 48 jam, manual-only.
+  Tab Suspend. **429 bukan suspend** (istirahat 6 jam).
 - **Auto WD**: balance pr.social > $0.10 langsung withdraw USDT
   BEP20 ke wallet yang terdaftar di akun pr.social itu (cek saldo
   fresh dulu, floor ke sen). Dicek 10 detik sesudah panel nyala,
@@ -190,18 +189,20 @@ biaya per tugas sukses, usage per key, dan estimasi sisa kredit =
 saldo Wallet terakhir (sync manual dari Wallet Steel) dikurang usage
 sesudah sync, lengkap burn rate + alert sisa menipis.
 
-**P0:** circuit breaker DIMATIKAN TOTAL (≥3 suspend/feedback/429
-dalam 1 jam cuma log INFO CIRCUIT, fleet tidak ditahan dan jalan
-terus; sisa circuit/canary versi lama dibersihkan saat start),
-attempt budget fleet/jam,
-tanpa jeda start (JALANKAN SEMUA = semua akun jalan bareng
-seketika), paralel bebas ikut Setting
-(tanpa hard cap, default 3; isi sebesar jumlah akun biar semua
-akun jalan bareng),
-lock anti-dobel akun di `/tmp/prsocial-account-locks` (panel lama
-belum membaca lock ini), login dashboard rate-limit + audit,
-header keamanan. HTTPS tetap lewat reverse proxy/Tailscale/SSH
-tunnel — HTTP publik tidak terenkripsi.
+**P0 Yus:** circuit breaker aktif (≥3 suspend/feedback/429/jam =
+fleet ditahan 6 jam, hanya 1 canary manual observasi 24 jam),
+stagger start 20 detik/akun, paralel hard cap 3, reservasi attempt
+atomik sebelum claim (fleet maks 9/jam, per akun maks 3/jam),
+pending task persisten, Feedback/Suspend manual, blank_render /
+proxy-failed maks 1 retry sebelum klik dan 0 retry sesudah klik
+tidak pasti, profile Steel terikat per API key/project, import
+tidak menghidupkan akun terparkir dan setting divalidasi/clamp,
+reset parkir wajib reauth password, XSS nama/label di-escape,
+state korup dikarantina + save fsync, lock anti-dobel atomik
+fail-closed di `/tmp/prsocial-account-locks` (panel lama belum
+membaca lock ini), login rate-limit + audit, header keamanan.
+HTTPS lewat reverse proxy/Tailscale/SSH tunnel — HTTP publik
+tidak terenkripsi.
 
 **Bukti video Steel:** session ID tiap tugas/health/recheck disimpan
 (sukses maupun error: Feedback/Suspend/429/sesi mati/macet). Card

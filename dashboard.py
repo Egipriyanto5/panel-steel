@@ -2,7 +2,7 @@
 """Dashboard Panel Steel — layout mock profesional Yus Jas, mesin Steel.
 Sidebar Ringkasan/Akun/Feedback/Suspend/Biaya Steel/Log WD/Riwayat/
 Setting, stok+rotasi API key (masked), creditsUsed.
-Circuit breaker dimatikan total (info saja, fleet jalan terus).
+Circuit/canary/stagger/hard-cap 3 aktif (P0 Yus).
 Secret tidak dikirim ke browser kecuali file export (reauth, tanpa
 API key/password proxy). Key Egi isi sendiri, hidden."""
 import hmac, json, os, secrets, threading, time
@@ -134,7 +134,7 @@ label{font-size:13px;color:var(--muted);font-weight:650}.kecil{font-size:12px;co
 let csrf="",data=null,tab="dashboard",cari="",filter="semua",urut="status",wdFilter="semua",histCat="semua";
 let impFile=null,impStatus="",impErr=false,impBusy=false,impPct=-1;
 const $=id=>document.getElementById(id);
-const esc=s=>String(s??"").replace(/[&<>\"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const esc=s=>String(s??"").replace(/[&<>\"'`]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;","`":"&#96;"}[c]));
 const uang=v=>"$"+Number(v||0).toFixed(4);
 const bukti=(url,id,label)=>url?`<a class="bukti" href="${esc(url)}" target="_blank" rel="noopener">🎬 ${label||"Bukti video Steel"}${id?" "+esc(String(id).slice(0,8)):""}</a>`:"";
 async function api(path,body){const r=await fetch(path,{method:body?"POST":"GET",
@@ -168,7 +168,7 @@ function kartu(a){const[cc,bc]=kelas(a),max=data.settings.max_hari||240;
  <div class="actions">${a.running?`<button class="btn danger small" onclick="aksi('stop','${esc(a.nama)}')">■ Stop akun</button>`
   :`<button class="btn primary small" onclick="aksi('start','${esc(a.nama)}')">${a.tab==="akun"?"▶ Jalankan":"↻ Coba lagi"}</button>`}
  <button class="btn small" onclick="aksi('ganti_ip','${esc(a.nama)}')">Ganti IP</button>
- <button class="btn small" onclick="aksi('reset','${esc(a.nama)}')">Reset parkir</button>
+ <button class="btn small" onclick="resetParkir('${esc(a.nama)}')">Reset parkir</button>
  <button class="btn small" onclick="if(confirm('Hapus ${esc(a.nama)}?'))aksi('hapus','${esc(a.nama)}')">Hapus</button></div></article>`;}
 function navGambar(){const st=data.stats,b=data.biaya;
  const tabs=[["dashboard","⌂","Ringkasan",""],["akun","◎","Akun",st.aktif],
@@ -202,10 +202,10 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   <div class="mini"><span>Biaya Steel hari ini</span><b>${uang(b.hari_ini)}</b></div>
   <div class="mini"><span>Session Steel tercatat</span><b>${b.sessions}</b></div></div></article>
   <article class="panel safety"><div class="eyebrow">Rem keamanan P0</div>
-  <h3 style="margin:6px 0">${"Fleet jalan terus"}</h3>
-  <div class="safety-list"><div><span>Paralel Steel (ikut setting)</span><b>${s.paralel}</b></div>
+  <h3 style="margin:6px 0">${data.circuit_until&&data.circuit_until>Date.now()/1000?"Circuit breaker AKTIF":"Fleet terkendali"}</h3>
+  <div class="safety-list"><div><span>Paralel Steel (hard cap 3)</span><b>${s.paralel}</b></div>
   <div><span>Attempt budget fleet/jam</span><b>${s.fleet_attempt_jam}</b></div>
-  <div><span>Circuit breaker</span><b>MATI (info saja${data.circuit_info_1jam?`, ${data.circuit_info_1jam} incident/jam`:""})</b></div>
+  <div><span>Circuit breaker</span><b>${data.circuit_until&&data.circuit_until>Date.now()/1000?"AKTIF"+sisa(data.circuit_until):"tidak aktif"}${data.canary_nama?" · canary "+esc(data.canary_nama):""}</b></div>
   <div><span>Stok API key sehat</span><b>${b.keys_sehat}/${b.keys.length}</b></div></div></article></div>
   <div class="kpis">${[["Aktif",st.aktif,"Berjalan / antre","#2ee6a8","akun"],
    ["Jeda",st.jeda,"Istirahat antar tugas","#fbbf24","akun"],
@@ -303,8 +303,8 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   <label>3) Sessionid IG (Ig Hub)</label><input id="f_sessionid" type="password" placeholder="<<< TEMPEL SESSIONID IG DI SINI >>>">
   <button class="btn primary" onclick="tambah()">SIMPAN AKUN</button></article>
   <article class="panel form-card"><h3>Mesin Steel & ritme tugas</h3>
-  <p>Stok API key dikelola di tab Biaya Steel (rotasi otomatis). Paralel bebas ikut setting: isi sebesar jumlah akun biar semua jalan bareng.</p>
-  <div class="two"><div><label>Paralel akun</label><input id="s_paralel" type="number" min="1" value="${s.paralel}"></div>
+  <p>Stok API key dikelola di tab Biaya Steel (rotasi otomatis). Paralel hard cap 3 + stagger 20 detik/akun + circuit/canary.</p>
+  <div class="two"><div><label>Paralel akun</label><input id="s_paralel" type="number" min="1" max="3" value="${s.paralel}"></div>
   <div><label>Jeda antar aksi (menit)</label><input id="s_jeda" type="number" value="${s.jeda_menit}"></div>
   <div><label>Cap per jam</label><input id="s_jam" type="number" value="${s.max_jam}"></div>
   <div><label>Cap per 24 jam</label><input id="s_hari" type="number" value="${s.max_hari}"></div>
@@ -344,6 +344,7 @@ function gambarDaftar(){let list=data.accounts.filter(a=>a.tab==="akun"&&a.nama.
  if(urut==="status")list.sort((x,y)=>(y.running-x.running)||x.nama.localeCompare(y.nama));
  $("daftar").innerHTML=`<div class="grid">${list.map(kartu).join("")||'<div class="panel empty">Tidak ada akun.</div>'}</div>`;}
 async function aksi(cmd,nama){await api("/api/aksi",{cmd,nama:nama||""});muat();}
+async function resetParkir(nama){const pw=prompt("Password dashboard buat reset parkir:");if(pw)await api("/api/aksi",{cmd:"reset",nama,reauth_password:pw});muat();}
 async function tambah(){await api("/api/tambah",{nama:$("f_nama").value,cookie:$("f_cookie").value,sessionid:$("f_sessionid").value});muat();}
 async function tambahKeys(){const j=await api("/api/keys",{action:"add",teks:$("k_teks").value,label:$("k_label").value});
  if(j.pesan)$("k_teks").value="";muat();}
@@ -416,12 +417,11 @@ def apply_setting(body):
     s["proxy_host"] = str(body.get("proxy_host") or "").strip()
     s["proxy_user"] = str(body.get("proxy_user") or "").strip()
     for k, lo, hi in (("proxy_port",1,65535),("max_jam",1,100),("max_hari",1,1000),
-                      ("jeda_menit",0,120),
-                      ("fleet_attempt_jam",1,500)):
+                      ("jeda_menit",2,120),
+                      ("fleet_attempt_jam",1,9)):
         try: s[k] = max(lo, min(hi, int(body.get(k))))
         except (TypeError, ValueError): pass
-    # Paralel bebas tanpa hard cap: ikut angka Egi apa adanya.
-    try: s["paralel"] = max(1, int(body.get("paralel")))
+    try: s["paralel"] = max(1, min(eng.PARALEL_HARD_CAP, int(body.get("paralel"))))
     except (TypeError, ValueError): pass
     # DataImpulse port 10000 -> 823 (sticky sessid), host dibersihkan.
     eng.normalize_proxy_settings(s)
@@ -537,7 +537,7 @@ class Handler(BaseHTTPRequestHandler):
                 pesan = {"start":lambda:ENGINE.start(nama),"stop":lambda:ENGINE.stop(nama),
                          "start_all":ENGINE.start_all,"start_ulang":ENGINE.start_ulang,
                          "stop_all":ENGINE.stop_all,"hapus":lambda:ENGINE.delete_account(nama),
-                         "reset":lambda:ENGINE.reset_parkir(nama),
+                         "reset":lambda:ENGINE.reset_parkir(nama, reauth=reauth),
                          "ganti_ip":lambda:ENGINE.ganti_ip(nama),"cek":ENGINE.cek,
                          }.get(cmd, lambda:"perintah tidak dikenal")()
             elif path == "/api/setting":

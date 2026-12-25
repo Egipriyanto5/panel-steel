@@ -197,7 +197,10 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                                     f"(halaman error browser {page.url[:60]})",
                             "profile_id": profile_id})
                 _dismiss_dialogs(page)
-                status = classify_page(_page_text(page), page.url)
+                teks_awal=_page_text(page)
+                if not teks_awal.strip():
+                    return selesai({"status":"blank_render","info":"halaman IG blank (render kosong) sebelum klik","profile_id":profile_id,"clicked":False})
+                status = classify_page(teks_awal, page.url)
                 if status != "ok":
                     return selesai({"status": status,
                             "info": f"halaman IG: {status} di {page.url[:80]}",
@@ -205,8 +208,10 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                 if aksi is None:
                     return selesai({"status": "ok", "info": "halaman IG bersih",
                             "profile_id": profile_id})
-                hasil = _klik_follow(page) if aksi == "follow" \
-                    else _klik_like(page)
+                try:
+                    hasil = _klik_follow(page) if aksi == "follow" else _klik_like(page)
+                except Exception as e:
+                    return selesai({"status":"uncertain","uncertain":True,"clicked":True,"info":f"exception saat/sesudah klik, tidak retry: {type(e).__name__}","profile_id":profile_id})
                 if not hasil:
                     status = classify_page(_page_text(page), page.url)
                     if status != "ok":
@@ -224,7 +229,7 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                     return selesai({"status": status,
                             "info": f"sesudah {hasil}: {status}",
                             "profile_id": profile_id})
-                return selesai({"status": "ok", "info": hasil,
+                return selesai({"status": "ok", "info": hasil,"clicked":True,
                         "profile_id": profile_id})
             finally:
                 try:
@@ -247,7 +252,7 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                     "info": teks[:200], "profile_id": ""})
         status = classify_page(teks)
         return selesai({"status": status if status != "ok" else "macet",
-                "info": teks[:200], "profile_id": ""})
+                "info": teks[:200], "profile_id": "", "clicked": False})
     finally:
         credits = release_session(api_key, session.get("id")) if session else None
         if kotak:
