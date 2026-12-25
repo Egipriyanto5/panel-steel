@@ -493,7 +493,7 @@ def new_account(nama):
             "cookie_token": "", "cookie_kd": "", "account_id": 0,
             "steel_profile_id": "", "proxy_salt": 0, "proxy_ip": "", "proxy_ip_time": 0, "proxy_ip_salt": 0,
             "history": [], "queue": [], "claimed": [],
-            "balance": -1, "balance_time": 0, "approved": -1,
+            "balance": -1, "balance_time": 0, "approved": -1, "review": -1,
             "sesi_mati": False, "feedback_until": 0, "feedback_count": 0,
             "feedback_info": "", "suspend_recheck_at": 0,
             "suspend_info": "", "rest_until": 0, "rest_info": "",
@@ -684,7 +684,10 @@ class Engine:
                 if not isinstance(row,dict) or not row.get("nama"): continue
                 a=new_account(str(row["nama"])); a.update({k:v for k,v in row.items() if k in a})
                 old=self.store.find(a["nama"])
-                if old: self.store.accounts[self.store.accounts.index(old)]=a; ganti+=1
+                if old:
+                    if not a.get("steel_profile_id"):
+                        a["steel_profile_id"]=old.get("steel_profile_id") or ""
+                    self.store.accounts[self.store.accounts.index(old)]=a; ganti+=1
                 else: self.store.accounts.append(a); baru+=1
             if isinstance(data.get("wd_log"),list): self.store.wd_log=data["wd_log"][-500:]
             self.store.save()
@@ -1113,6 +1116,12 @@ class Engine:
                 return
 
     # ----- status publik (tanpa secret) -----
+    def cek(self):
+        st=self.public_status()["stats"]
+        return (f"CEK: {st['total']} akun, {st['aktif']} aktif, "
+                f"{st['feedback']} Feedback, {st['suspend']} Suspend, "
+                f"saldo ${st['saldo']:.4f}.")
+
     def public_status(self):
         now = time.time()
         akun = []
@@ -1127,6 +1136,10 @@ class Engine:
                         or a.get("suspend_info") or "",
                 "target": rt.get("target") or "-",
                 "balance": a.get("balance"), "approved": a.get("approved"),
+                "review": a.get("review", -1),
+                "enabled": True,
+                "jeda_sisa": max(0, int((a.get("feedback_until") or a.get("suspend_recheck_at") or a.get("rest_until") or 0)-now)),
+                "siap_wd": bool((a.get("balance") or 0) > 0.10),
                 "queue": len(a.get("queue") or []),
                 "hari_ini": len([t for t in a.get("history") or []
                                  if now - t < 86400]),
@@ -1143,6 +1156,11 @@ class Engine:
         stats={"total":len(akun),"aktif":sum(1 for x in akun if x["running"]),
                "feedback":sum(1 for x in akun if x["tab"]=="feedback"),
                "suspend":sum(1 for x in akun if x["tab"]=="suspend"),
+               "jeda":sum(1 for x in akun if x["running"] and "jeda" in str(x["status"]).lower()),
+               "stop":sum(1 for x in akun if not x["running"] and x["tab"]=="akun"),
+               "macet":sum(1 for x in akun if x["status"]=="macet"),
+               "siap_wd":sum(1 for x in akun if x["siap_wd"]),
+               "running":bool(self.running),
                "saldo":round(sum(x["balance"] for x in akun if (x["balance"] or 0)>0),4)}
         return {"settings": public_settings(self.store.settings),"stats":stats,
                 "accounts": akun,

@@ -139,3 +139,12 @@ import/export backup (reauth password; API key Steel & password proxy
 tidak ikut export dan dipertahankan saat import), setting paralel akun,
 SIMPAN + TES PROXY, export log WD. Mesin follow/like tetap Steel profile.
 Update via install.sh mempertahankan data/ + .env + API key + akun lama.
+
+## UI Panel Tugas + import akun aktif
+UI dashboard sama seperti Panel Tugas (header, total saldo, banner
+Feedback/Suspend, statistik Aktif/Jeda/STOP/Macet/Siap WD, tab,
+card akun 2 kolom, bottom bar JALANKAN SEMUA/ULANG/CEK/STOP).
+Di Panel Tugas lama: Setting > Backup > EXPORT AKUN AKTIF KE PANEL
+STEEL (reauth password; hanya akun aktif, tanpa Feedback/Suspend/
+STOP/macet/sesi mati). Di Panel Steel: Setting > Import file itu.
+API key Steel, password proxy, dan profile Steel lama dipertahankan.

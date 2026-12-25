@@ -192,4 +192,30 @@ class TestPanelTugasFeatures(unittest.TestCase):
     def test_paralel_default(self):
         self.assertEqual(eng.DEFAULT_SETTINGS["paralel"],10)
 
+class TestImportAktifPanelTugas(unittest.TestCase):
+    def test_import_file_aktif(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            st=eng.Store(d); st.settings["steel_api_key"]="LAMA"
+            lama=eng.new_account("aktif1"); lama["steel_profile_id"]="prof-lama"
+            st.accounts=[lama]; st.save()
+            e=eng.Engine.__new__(eng.Engine); e.store=st; e.running={}; e.status={}
+            teks=json.dumps({"app":"panel-steel","version":2,
+              "kind":"akun-aktif-dari-panel-tugas",
+              "settings":{"paralel":5,"proxy_pass":"JANGAN"},
+              "accounts":[{"nama":"aktif1","sessionid":"s1","cookie_token":"t",
+                           "cookie_kd":"k","balance":0.05,"approved":10,"review":2},
+                          {"nama":"aktif2","sessionid":"s2","cookie_token":"t",
+                           "cookie_kd":"k"}]})
+            baru,ganti=e.import_data(teks)
+            self.assertEqual((baru,ganti),(1,1))
+            a=st.find("aktif1")
+            self.assertEqual(a["steel_profile_id"],"prof-lama")
+            self.assertEqual(a["review"],2)
+            self.assertEqual(eng.account_tab(a),"akun")
+            self.assertEqual(st.settings["steel_api_key"],"LAMA")
+            self.assertNotEqual(st.settings.get("proxy_pass"),"JANGAN")
+            ps=e.public_status()
+            self.assertIn("siap_wd",ps["stats"]); self.assertIn("jeda",ps["stats"])
+
 if __name__=="__main__": unittest.main(verbosity=1)
