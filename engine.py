@@ -38,7 +38,7 @@ DATA_DIR = os.environ.get("PANEL_DATA_DIR") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "data")
 
 DEFAULT_SETTINGS = {
-    "max_jam": 10, "max_hari": 240, "jeda_menit": 6,
+    "max_jam": 10, "max_hari": 240, "jeda_menit": 6, "paralel": 10,
     "steel_api_key": "",          # diisi Egi di Setting, hidden
     "proxy_on": False, "proxy_host": "", "proxy_port": 823,
     "proxy_user": "", "proxy_pass": "",   # hidden, tidak dilog
@@ -412,7 +412,7 @@ def account_state(a):
 def public_settings(settings):
     return {
         "max_jam": settings.get("max_jam"), "max_hari": settings.get("max_hari"),
-        "jeda_menit": settings.get("jeda_menit"),
+        "jeda_menit": settings.get("jeda_menit"), "paralel": settings.get("paralel") or 10,
         "steel_api_key_set": bool(settings.get("steel_api_key")),
         "proxy_on": bool(settings.get("proxy_on")),
         "proxy_host": settings.get("proxy_host") or "",
@@ -422,6 +422,18 @@ def public_settings(settings):
         "wd_auto": bool(settings.get("wd_auto")),
     }
 
+
+def valid_ip(v):
+    import ipaddress
+    try: return str(ipaddress.ip_address(str(v or "").strip()))
+    except Exception: return ""
+
+def proxy_ip_cache(a, now=None):
+    now=time.time() if now is None else now
+    ip=valid_ip(a.get("proxy_ip"))
+    if not ip or int(a.get("proxy_ip_salt") or 0)!=int(a.get("proxy_salt") or 0): return ""
+    if now-float(a.get("proxy_ip_time") or 0)>50*60: return ""
+    return ip
 
 # ---------- store ----------
 class Store:
@@ -479,7 +491,7 @@ class Store:
 def new_account(nama):
     return {"nama": nama, "sessionid": "", "cookie_door": "new",
             "cookie_token": "", "cookie_kd": "", "account_id": 0,
-            "steel_profile_id": "", "proxy_salt": 0,
+            "steel_profile_id": "", "proxy_salt": 0, "proxy_ip": "", "proxy_ip_time": 0, "proxy_ip_salt": 0,
             "history": [], "queue": [], "claimed": [],
             "balance": -1, "balance_time": 0, "approved": -1,
             "sesi_mati": False, "feedback_until": 0, "feedback_count": 0,
@@ -580,6 +592,7 @@ class Engine:
         self.running = {}       # nama -> threading.Event (stop)
         self.status = {}        # nama -> dict runtime
         self.inflight = {}      # task id -> nama
+        self.active_actions=0
         threading.Thread(target=self._wd_loop, daemon=True).start()
 
     # ----- kontrol -----
@@ -621,6 +634,62 @@ class Engine:
         for nama in list(self.running):
             self.stop(nama)
         return "Semua STOP."
+
+    def start_ulang(self):
+        """JALANKAN ULANG: hanya akun tab Akun yang belum jalan."""
+        hasil=[self.start(a["nama"]) for a in list(self.store.accounts)
+               if account_tab(a)=="akun" and a["nama"] not in self.running]
+        return " | ".join(hasil) or "Tidak ada akun belum jalan."
+
+    def ganti_ip(self,nama):
+        a=self.store.find(nama)
+        if not a: return "Akun tidak ketemu."
+        a["proxy_salt"]=int(a.get("proxy_salt") or 0)+1
+        a["proxy_ip"]=""; a["proxy_ip_time"]=0
+        self.store.save(); self.store.log(f"[{nama}] GANTI IP proxy (salt baru).")
+        return f"[{nama}] IP proxy diganti, berlaku aksi berikutnya."
+
+    def refresh_proxy_ip(self,a):
+        if proxy_ip_cache(a): return proxy_ip_cache(a)
+        url=proxy_url(self.store.settings,a.get("nama"),a.get("proxy_salt") or 0)
+        if not url: return ""
+        try:
+            r=requests.get("https://api.ipify.org",proxies={"http":url,"https":url},timeout=15)
+            ip=valid_ip(r.text)
+            if ip:
+                a["proxy_ip"]=ip; a["proxy_ip_time"]=time.time()
+                a["proxy_ip_salt"]=int(a.get("proxy_salt") or 0); self.store.save()
+            return ip
+        except Exception:
+            return ""
+
+    def export_data(self):
+        # File = akses login akun. API key Steel & password proxy TIDAK ikut.
+        s={k:v for k,v in self.store.settings.items() if k not in ("steel_api_key","proxy_pass")}
+        return {"app":"panel-steel","version":2,"settings":s,
+                "accounts":self.store.accounts,"wd_log":self.store.wd_log}
+
+    def import_data(self,text):
+        try: data=json.loads(text)
+        except Exception: raise ValueError("file import bukan JSON valid")
+        if not isinstance(data,dict) or not isinstance(data.get("accounts"),list):
+            raise ValueError("format import tidak dikenal (butuh accounts)")
+        baru=ganti=0
+        with self.store.lock:
+            # API key + password proxy lama dipertahankan selalu.
+            for k,v in (data.get("settings") or {}).items():
+                if k in DEFAULT_SETTINGS and k not in ("steel_api_key","proxy_pass"):
+                    self.store.settings[k]=v
+            for row in data["accounts"]:
+                if not isinstance(row,dict) or not row.get("nama"): continue
+                a=new_account(str(row["nama"])); a.update({k:v for k,v in row.items() if k in a})
+                old=self.store.find(a["nama"])
+                if old: self.store.accounts[self.store.accounts.index(old)]=a; ganti+=1
+                else: self.store.accounts.append(a); baru+=1
+            if isinstance(data.get("wd_log"),list): self.store.wd_log=data["wd_log"][-500:]
+            self.store.save()
+        self.store.log(f"Import selesai: {baru} baru, {ganti} diganti.")
+        return baru,ganti
 
     def _set_status(self, nama, status, info="", target="-"):
         with self.lock:
@@ -980,9 +1049,20 @@ class Engine:
                 a["last_action"] = time.time()
                 self.store.save()
                 self._set_status(nama, tugas["action"], "", target)
-                hasil = steel_browser.do_action(
-                    self.store.settings.get("steel_api_key"), a,
-                    self.store.settings, tugas["action"], target)
+                self.refresh_proxy_ip(a)
+                # Gate paralel: maks N aksi Steel bareng (Setting).
+                while True:
+                    with self.lock:
+                        if self.active_actions < max(1,int(self.store.settings.get("paralel") or 10)):
+                            self.active_actions+=1; break
+                    if stop.is_set(): return True
+                    self._sleep(2,stop)
+                try:
+                    hasil = steel_browser.do_action(
+                        self.store.settings.get("steel_api_key"), a,
+                        self.store.settings, tugas["action"], target)
+                finally:
+                    with self.lock: self.active_actions-=1
                 if hasil.get("profile_id"):
                     a["steel_profile_id"] = hasil["profile_id"]
                 if hasil["status"] != "ok":
@@ -1055,8 +1135,16 @@ class Engine:
                 "feedback_until": a.get("feedback_until") or 0,
                 "suspend_recheck_at": a.get("suspend_recheck_at") or 0,
                 "profile_set": bool(a.get("steel_profile_id")),
+                "proxy_ip": proxy_ip_cache(a,now),
+                "proxy_on": bool(self.store.settings.get("proxy_on")),
+                "feedback_count": a.get("feedback_count") or 0,
+                "rest_until": a.get("rest_until") or 0,
             })
-        return {"settings": public_settings(self.store.settings),
+        stats={"total":len(akun),"aktif":sum(1 for x in akun if x["running"]),
+               "feedback":sum(1 for x in akun if x["tab"]=="feedback"),
+               "suspend":sum(1 for x in akun if x["tab"]=="suspend"),
+               "saldo":round(sum(x["balance"] for x in akun if (x["balance"] or 0)>0),4)}
+        return {"settings": public_settings(self.store.settings),"stats":stats,
                 "accounts": akun,
                 "wd_log": list(reversed(self.store.wd_log[-100:])),
                 "events": list(reversed(self.store.events[-50:])),

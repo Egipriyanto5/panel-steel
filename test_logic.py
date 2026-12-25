@@ -171,5 +171,25 @@ class TestState(unittest.TestCase):
             self.assertEqual(store2.accounts[0]["nama"], "AkunSatu")
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
+
+class TestPanelTugasFeatures(unittest.TestCase):
+    def test_ip_cache_dan_ganti(self):
+        a = eng.new_account("x"); a["proxy_ip"]="1.2.3.4"; a["proxy_ip_time"]=NOW
+        self.assertEqual(eng.proxy_ip_cache(a,NOW),"1.2.3.4")
+        a["proxy_salt"]=1; self.assertEqual(eng.proxy_ip_cache(a,NOW),"")
+        self.assertEqual(eng.valid_ip("bukan"),"")
+    def test_import_pertahankan_api_key(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            st=eng.Store(d); st.settings["steel_api_key"]="LAMA"; st.settings["proxy_pass"]="LAMA"
+            e=eng.Engine.__new__(eng.Engine); e.store=st
+            baru,ganti=e.import_data(json.dumps({"settings":{"steel_api_key":"BARU","paralel":7},
+                "accounts":[{"nama":"akun1","sessionid":"s"}]}))
+            self.assertEqual((baru,ganti),(1,0))
+            self.assertEqual(st.settings["steel_api_key"],"LAMA")
+            self.assertEqual(st.settings["paralel"],7)
+            ex=e.export_data(); self.assertNotIn("steel_api_key",ex["settings"])
+    def test_paralel_default(self):
+        self.assertEqual(eng.DEFAULT_SETTINGS["paralel"],10)
+
+if __name__=="__main__": unittest.main(verbosity=1)

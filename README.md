@@ -130,3 +130,12 @@ yang sama + sessionid baru, parkirnya bersih otomatis.
 
 Catatan: Playwright hanya `connect_over_cdp` ke browser Steel,
 jadi tidak perlu `playwright install` / download Chromium lokal.
+
+## UI Panel Tugas (v2)
+Dashboard gaya Panel Tugas: statistik saldo/akun/aktif/Feedback/Suspend,
+tab Akun/Feedback/Suspend/Log WD/Riwayat/Setting, card akun + IP proxy,
+JALANKAN SEMUA / JALANKAN ULANG / STOP SEMUA, COBA LAGI, GANTI IP,
+import/export backup (reauth password; API key Steel & password proxy
+tidak ikut export dan dipertahankan saat import), setting paralel akun,
+SIMPAN + TES PROXY, export log WD. Mesin follow/like tetap Steel profile.
+Update via install.sh mempertahankan data/ + .env + API key + akun lama.
