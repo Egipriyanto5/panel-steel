@@ -189,9 +189,19 @@ class TestPanelTugasFeatures(unittest.TestCase):
             self.assertEqual(st.settings["steel_api_key"],"LAMA")
             self.assertEqual(st.settings["paralel"],7)
             ex=e.export_data(); self.assertNotIn("steel_api_key",ex["settings"])
-    def test_paralel_default(self):
-        self.assertEqual(eng.DEFAULT_SETTINGS["paralel"],3)  # P0 hard cap
-        self.assertEqual(eng.PARALEL_HARD_CAP,10)
+    def test_paralel_bebas_tanpa_hard_cap(self):
+        self.assertEqual(eng.DEFAULT_SETTINGS["paralel"],3)
+        self.assertFalse(hasattr(eng,"PARALEL_HARD_CAP"))
+        # Ikut setting Egi apa adanya: 31/100 akun jalan semua.
+        self.assertEqual(eng.paralel_setting({"paralel":31}),31)
+        self.assertEqual(eng.paralel_setting({"paralel":100}),100)
+        self.assertEqual(eng.paralel_setting({"paralel":"100"}),100)
+        self.assertEqual(eng.paralel_setting({"paralel":0}),1)
+        self.assertEqual(eng.paralel_setting({}),3)
+        self.assertEqual(eng.paralel_setting({"paralel":"rusak"}),3)
+        pub=eng.public_settings({"paralel":100})
+        self.assertEqual(pub["paralel"],100)
+        self.assertNotIn("paralel_hard_cap",pub)
 
 class TestImportAktifPanelTugas(unittest.TestCase):
     def test_import_file_aktif(self):

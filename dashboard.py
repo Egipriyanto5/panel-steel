@@ -202,7 +202,7 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   <div class="mini"><span>Session Steel tercatat</span><b>${b.sessions}</b></div></div></article>
   <article class="panel safety"><div class="eyebrow">Rem keamanan P0</div>
   <h3 style="margin:6px 0">${data.circuit_until>Date.now()/1000?"Circuit breaker AKTIF":"Fleet terkendali"}</h3>
-  <div class="safety-list"><div><span>Paralel Steel (hard cap ${s.paralel_hard_cap})</span><b>${Math.min(s.paralel,s.paralel_hard_cap)}</b></div>
+  <div class="safety-list"><div><span>Paralel Steel (ikut setting)</span><b>${s.paralel}</b></div>
   <div><span>Attempt budget fleet/jam</span><b>${s.fleet_attempt_jam}</b></div>
   <div><span>Circuit breaker</span><b>${data.circuit_until>Date.now()/1000?"aktif"+sisa(data.circuit_until):"tidak aktif"}</b></div>
   <div><span>Stok API key sehat</span><b>${b.keys_sehat}/${b.keys.length}</b></div></div></article></div>
@@ -302,8 +302,8 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   <label>3) Sessionid IG (Ig Hub)</label><input id="f_sessionid" type="password" placeholder="<<< TEMPEL SESSIONID IG DI SINI >>>">
   <button class="btn primary" onclick="tambah()">SIMPAN AKUN</button></article>
   <article class="panel form-card"><h3>Mesin Steel & ritme tugas</h3>
-  <p>Stok API key dikelola di tab Biaya Steel (rotasi otomatis). Paralel hard cap ${s.paralel_hard_cap} demi keamanan.</p>
-  <div class="two"><div><label>Paralel akun</label><input id="s_paralel" type="number" min="1" max="${s.paralel_hard_cap}" value="${Math.min(s.paralel,s.paralel_hard_cap)}"></div>
+  <p>Stok API key dikelola di tab Biaya Steel (rotasi otomatis). Paralel bebas ikut setting: isi sebesar jumlah akun biar semua jalan bareng.</p>
+  <div class="two"><div><label>Paralel akun</label><input id="s_paralel" type="number" min="1" value="${s.paralel}"></div>
   <div><label>Jeda antar aksi (menit)</label><input id="s_jeda" type="number" value="${s.jeda_menit}"></div>
   <div><label>Cap per jam</label><input id="s_jam" type="number" value="${s.max_jam}"></div>
   <div><label>Cap per 24 jam</label><input id="s_hari" type="number" value="${s.max_hari}"></div>
@@ -415,10 +415,13 @@ def apply_setting(body):
     s["proxy_host"] = str(body.get("proxy_host") or "").strip()
     s["proxy_user"] = str(body.get("proxy_user") or "").strip()
     for k, lo, hi in (("proxy_port",1,65535),("max_jam",1,100),("max_hari",1,1000),
-                      ("jeda_menit",0,120),("paralel",1,eng.PARALEL_HARD_CAP),
+                      ("jeda_menit",0,120),
                       ("fleet_attempt_jam",1,500)):
         try: s[k] = max(lo, min(hi, int(body.get(k))))
         except (TypeError, ValueError): pass
+    # Paralel bebas tanpa hard cap: ikut angka Egi apa adanya.
+    try: s["paralel"] = max(1, int(body.get("paralel")))
+    except (TypeError, ValueError): pass
     eng.ensure_key_pool(s); ENGINE.store.save()
     n = len(s.get("steel_api_keys") or [])
     return f"Setting tersimpan. Stok API key Steel: {n} key (rotasi otomatis)."

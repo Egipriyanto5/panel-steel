@@ -53,7 +53,6 @@ DEFAULT_SETTINGS = {
     "proxy_user": "", "proxy_pass": "",   # hidden, tidak dilog
     "wd_auto": True,
 }
-PARALEL_HARD_CAP = 10
 KEY_COOLDOWN = 15 * 60
 MIN_LEFT = 500
 MAX_TASK_PAGE = 9
@@ -608,10 +607,22 @@ def account_state(a):
     return "LENGKAP"
 
 
+def paralel_setting(settings):
+    """Paralel bebas ikut setting Egi, tanpa hard cap.
+
+    Isi >= jumlah akun biar semua akun bisa jalan bareng. Nilai
+    kosong/rusak jatuh ke default 3, nilai di bawah 1 dinaikkan ke 1."""
+    try:
+        return max(1, int(settings.get("paralel")))
+    except (TypeError, ValueError):
+        return 3
+
+
 def public_settings(settings):
     return {
         "max_jam": settings.get("max_jam"), "max_hari": settings.get("max_hari"),
-        "jeda_menit": settings.get("jeda_menit"), "paralel": settings.get("paralel") or 10,
+        "jeda_menit": settings.get("jeda_menit"),
+        "paralel": paralel_setting(settings),
         "steel_api_key_set": bool(ensure_key_pool(settings)),
         "steel_keys_total": len(settings.get("steel_api_keys") or []),
         "wallet_balance_usd": settings.get("wallet_balance_usd") or 0,
@@ -619,7 +630,6 @@ def public_settings(settings):
         "cost_alert_usd": settings.get("cost_alert_usd") or 10,
         "fleet_attempt_jam": settings.get("fleet_attempt_jam") or 30,
         "circuit_until": settings.get("circuit_until") or 0,
-        "paralel_hard_cap": PARALEL_HARD_CAP,
         "proxy_on": bool(settings.get("proxy_on")),
         "proxy_host": settings.get("proxy_host") or "",
         "proxy_port": settings.get("proxy_port") or 823,
@@ -1543,9 +1553,10 @@ class Engine:
                 self.store.save()
                 self._set_status(nama, tugas["action"], "", target)
                 self.refresh_proxy_ip(a)
-                # Gate paralel: maks N aksi Steel bareng (Setting).
+                # Gate paralel: maks N aksi Steel bareng, N bebas
+                # ikut Setting Egi (tanpa hard cap).
                 # P0: attempt budget fleet (termasuk gagal, history
-                # dicatat sebelum aksi) + hard cap paralel.
+                # dicatat sebelum aksi).
                 fleet_jam = sum(1 for x in self.store.accounts
                                 for t in x.get("history") or []
                                 if time.time() - t < 3600)
@@ -1553,8 +1564,7 @@ class Engine:
                     self._set_status(nama, "attempt budget fleet",
                                      f"{fleet_jam} attempt/jam, istirahat")
                     return False
-                paralel = max(1, min(PARALEL_HARD_CAP,
-                    int(self.store.settings.get("paralel") or 3)))
+                paralel = paralel_setting(self.store.settings)
                 while True:
                     with self.lock:
                         if self.active_actions < paralel:

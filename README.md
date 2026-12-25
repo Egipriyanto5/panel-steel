@@ -182,7 +182,9 @@ sesudah sync, lengkap burn rate + alert sisa menipis.
 
 **P0:** circuit breaker (≥3 suspend/feedback/429 dalam 1 jam → fleet
 ditahan 6 jam, manual 1 akun = canary), attempt budget fleet/jam,
-stagger restart 20 detik/akun, hard cap paralel 10 (default 3),
+stagger restart 20 detik/akun, paralel bebas ikut Setting
+(tanpa hard cap, default 3; isi sebesar jumlah akun biar semua
+akun jalan bareng),
 lock anti-dobel akun di `/tmp/prsocial-account-locks` (panel lama
 belum membaca lock ini), login dashboard rate-limit + audit,
 header keamanan. HTTPS tetap lewat reverse proxy/Tailscale/SSH
