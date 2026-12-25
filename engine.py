@@ -53,6 +53,43 @@ RATE_LIMIT_REST = 6 * 3600
 PLEASE_WAIT_REST = 3600
 
 
+def parse_multipart_form(raw, content_type):
+    """Parse multipart/form-data sederhana (stdlib saja, tanpa cgi).
+
+    Return {nama_field: (filename_atau_None, bytes)}. Raise ValueError
+    dengan pesan jelas kalau boundary/formatnya rusak, supaya dashboard
+    bisa menampilkan error import yang bisa dimengerti, bukan diam."""
+    m = re.search(r'boundary=(?:"([^"]+)"|([^;]+))', content_type or "")
+    if not m:
+        raise ValueError("upload bukan multipart (boundary tidak ketemu)")
+    boundary = (m.group(1) or m.group(2)).strip().encode()
+    if not boundary:
+        raise ValueError("upload bukan multipart (boundary kosong)")
+    fields = {}
+    for part in raw.split(b"--" + boundary):
+        if part in (b"", b"--", b"--\r\n", b"\r\n"):
+            continue
+        if part.startswith(b"\r\n"):
+            part = part[2:]
+        if part.endswith(b"\r\n"):
+            part = part[:-2]
+        head, sep, body = part.partition(b"\r\n\r\n")
+        if not sep:
+            continue
+        disp = ""
+        for line in head.decode("utf-8", "ignore").split("\r\n"):
+            if line.lower().startswith("content-disposition:"):
+                disp = line
+        nm = re.search(r'name="([^"]*)"', disp)
+        if not nm:
+            continue
+        fn = re.search(r'filename="([^"]*)"', disp)
+        fields[nm.group(1)] = (fn.group(1) if fn else None, body)
+    if not fields:
+        raise ValueError("file upload tidak terbaca (form kosong)")
+    return fields
+
+
 # ---------- proxy sticky per akun (pola DataImpulse lama) ----------
 def _clean(s):
     return re.sub(r"\s+", "", str(s or ""))
@@ -593,6 +630,7 @@ class Engine:
         self.status = {}        # nama -> dict runtime
         self.inflight = {}      # task id -> nama
         self.active_actions=0
+        self.wd_lock = threading.Lock()  # anti dobel submit WD
         threading.Thread(target=self._wd_loop, daemon=True).start()
 
     # ----- kontrol -----
@@ -628,6 +666,7 @@ class Engine:
     def start_all(self):
         hasil = [self.start(a["nama"]) for a in list(self.store.accounts)
                  if account_tab(a) == "akun"]
+        self.wd_sweep_async()  # saldo >$0.10 langsung submit, tidak nunggu loop
         return " | ".join(hasil) or "Tidak ada akun di tab Akun."
 
     def stop_all(self):
@@ -692,6 +731,9 @@ class Engine:
             if isinstance(data.get("wd_log"),list): self.store.wd_log=data["wd_log"][-500:]
             self.store.save()
         self.store.log(f"Import selesai: {baru} baru, {ganti} diganti.")
+        if any(wd_amount(a.get("balance")) or a.get("wd_intent")
+               for a in self.store.accounts):
+            self.wd_sweep_async()
         return baru,ganti
 
     def _set_status(self, nama, status, info="", target="-"):
@@ -766,26 +808,41 @@ class Engine:
             return None
         return self._withdraw(a)
 
+    def wd_sweep(self):
+        """Satu putaran cek Auto WD semua akun lengkap. Saldo fresh
+        dicek ke pr.social sebelum submit (di _withdraw), jadi saldo
+        lokal basi tidak bikin WD dobel/salah jumlah."""
+        if not self.store.settings.get("wd_auto"):
+            return
+        for a in list(self.store.accounts):
+            if account_state(a) != "LENGKAP":
+                continue
+            if wd_amount(a.get("balance")) or a.get("wd_intent"):
+                self._withdraw(a)
+            elif time.time() - (a.get("balance_time") or 0) > 900:
+                try:
+                    self.pr.fetch_wallet(a)
+                    self.store.save()
+                    self.maybe_auto_wd(a)
+                except Exception:
+                    pass
+
+    def wd_sweep_async(self):
+        threading.Thread(target=self._wd_sweep_aman, daemon=True).start()
+
+    def _wd_sweep_aman(self):
+        try:
+            self.wd_sweep()
+        except Exception:
+            pass
+
     def _wd_loop(self):
+        # Cek pertama 10 detik sesudah panel nyala (bukan 5 menit),
+        # lalu tiap 60 detik: saldo lewat $0.10 langsung ke-submit.
+        time.sleep(10)
         while True:
-            time.sleep(300)
-            try:
-                if not self.store.settings.get("wd_auto"):
-                    continue
-                for a in list(self.store.accounts):
-                    if account_state(a) != "LENGKAP":
-                        continue
-                    if wd_amount(a.get("balance")) or a.get("wd_intent"):
-                        self._withdraw(a)
-                    elif time.time() - (a.get("balance_time") or 0) > 900:
-                        try:
-                            self.pr.fetch_wallet(a)
-                            self.store.save()
-                            self.maybe_auto_wd(a)
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+            self._wd_sweep_aman()
+            time.sleep(60)
 
     def _catat_wd(self, a, status, amount, wid, wallet, message, code=""):
         with self.store.lock:
@@ -799,6 +856,15 @@ class Engine:
         self.store.log(message)
 
     def _withdraw(self, a):
+        # Satu WD dalam satu waktu di seluruh panel: worker + wd_loop +
+        # sweep sesudah import tidak bisa submit barengan (anti dobel).
+        lock = getattr(self, "wd_lock", None)
+        if lock is None:
+            lock = self.wd_lock = threading.Lock()
+        with lock:
+            return self._withdraw_locked(a)
+
+    def _withdraw_locked(self, a):
         nama = a["nama"]
         if not self.store.settings.get("wd_auto"):
             return {"status": "skip", "message": f"[{nama}] Auto WD mati."}
@@ -829,8 +895,11 @@ class Engine:
             # jangan submit ulang. Rekonsiliasi balance saja.
             msg = (f"[{nama}] WD status unknown, TIDAK submit ulang; "
                    "cek riwayat WD pr.social.")
-            self._catat_wd(a, "unknown", intent.get("amount") or 0, "",
-                           info["wallet"], msg, "WD_UNKNOWN")
+            if not intent.get("logged"):  # jangan spam Log WD tiap sweep
+                intent["logged"] = True
+                self.store.save()
+                self._catat_wd(a, "unknown", intent.get("amount") or 0, "",
+                               info["wallet"], msg, "WD_UNKNOWN")
             return {"status": "unknown", "message": msg}
         if not a.get("wd_armed", True):
             return {"status": "skip",

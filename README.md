@@ -19,9 +19,12 @@ Aturan main sama seperti Panel Tugas:
 - **Suspend/checkpoint**: berhenti total, recheck tiap 1 jam.
   Akun pindah ke tab Suspend. **429 bukan suspend** (istirahat 6 jam).
 - **Auto WD**: balance pr.social > $0.10 langsung withdraw USDT
-  BEP20 ke wallet yang terdaftar di akun pr.social itu. Catatan di
-  tab Log WD. WD yang statusnya tidak jelas tidak pernah di-submit
-  ulang (rekonsiliasi balance saja).
+  BEP20 ke wallet yang terdaftar di akun pr.social itu (cek saldo
+  fresh dulu, floor ke sen). Dicek 10 detik sesudah panel nyala,
+  tiap 60 detik, sesudah tugas sukses, sesudah import, dan sesudah
+  JALANKAN SEMUA. Anti dobel: satu WD dalam satu waktu (lock),
+  intent tersimpan sebelum POST, status tidak jelas tidak pernah
+  di-submit ulang. Catatan terpisah di tab Log WD (wallet tersamar).
 
 ## Cara pasang di VPS
 
@@ -146,5 +149,7 @@ Feedback/Suspend, statistik Aktif/Jeda/STOP/Macet/Siap WD, tab,
 card akun 2 kolom, bottom bar JALANKAN SEMUA/ULANG/CEK/STOP).
 Di Panel Tugas lama: Setting > Backup > EXPORT AKUN AKTIF KE PANEL
 STEEL (reauth password; hanya akun aktif, tanpa Feedback/Suspend/
-STOP/macet/sesi mati). Di Panel Steel: Setting > Import file itu.
-API key Steel, password proxy, dan profile Steel lama dipertahankan.
+STOP/macet/sesi mati). Di Panel Steel: Setting > pilih file (nama
+file + jumlah akun langsung tampil), lalu IMPORT FILE ITU — ada
+progress kirim dan error jelas kalau gagal. API key Steel, password
+proxy, dan profile Steel lama dipertahankan.

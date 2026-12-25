@@ -218,4 +218,102 @@ class TestImportAktifPanelTugas(unittest.TestCase):
             ps=e.public_status()
             self.assertIn("siap_wd",ps["stats"]); self.assertIn("jeda",ps["stats"])
 
+class TestImportMultipartDanBesar(unittest.TestCase):
+    def test_parse_multipart(self):
+        isi = json.dumps({"accounts": [{"nama": "a1"}]}).encode()
+        raw = (b"--Batas123\r\nContent-Disposition: form-data; "
+               b'name="reauth_password"\r\n\r\nrahasia\r\n'
+               b"--Batas123\r\nContent-Disposition: form-data; "
+               b'name="file"; filename="panel-steel-akun-aktif.json"\r\n'
+               b"Content-Type: application/json\r\n\r\n" + isi +
+               b"\r\n--Batas123--\r\n")
+        f = eng.parse_multipart_form(
+            raw, "multipart/form-data; boundary=Batas123")
+        self.assertEqual(f["reauth_password"][1], b"rahasia")
+        self.assertEqual(f["file"][0], "panel-steel-akun-aktif.json")
+        self.assertEqual(json.loads(f["file"][1])["accounts"][0]["nama"], "a1")
+        with self.assertRaises(ValueError):
+            eng.parse_multipart_form(b"acak", "multipart/form-data")
+
+    def test_import_file_besar(self):
+        with tempfile.TemporaryDirectory() as d:
+            st = eng.Store(d)
+            e = eng.Engine.__new__(eng.Engine); e.store = st
+            akun = [{"nama": f"akun{i}", "sessionid": "s" * 200,
+                     "cookie_token": "t" * 100, "cookie_kd": "k" * 100}
+                    for i in range(1500)]
+            teks = json.dumps({"app": "panel-steel", "accounts": akun})
+            self.assertGreater(len(teks), 500_000)
+            self.assertEqual(e.import_data(teks), (1500, 0))
+            self.assertEqual(len(eng.Store(d).accounts), 1500)
+
+
+class _PrPalsu:
+    """pr.social palsu buat test Auto WD: saldo turun sesudah POST."""
+    WALLET = "0x" + "a" * 40
+    def __init__(self, balance):
+        self.balance = balance; self.posts = []
+    def fetch_wallet(self, a):
+        a["balance"], a["balance_time"] = self.balance, time.time()
+        return {"balance": self.balance, "wallet": self.WALLET, "blocked": ""}
+    def _post(self, a, path, body=None, referer="/tasks"):
+        import time as _t; _t.sleep(0.05)  # buka celah race antar thread
+        self.posts.append((path, body))
+        self.balance = round(self.balance - body["amount"], 4)
+        return {"ok": True, "withdrawalId": "WD1"}
+
+
+class TestAutoWd(unittest.TestCase):
+    def _engine(self, d, balance):
+        st = eng.Store(d); st.settings["wd_auto"] = True
+        a = eng.new_account("akunwd"); a["balance"] = balance
+        st.accounts = [a]; st.save()
+        e = eng.Engine.__new__(eng.Engine); e.store = st
+        e.pr = _PrPalsu(balance)
+        return e, a
+
+    def test_saldo_lewat_010_submit_dan_log_terpisah(self):
+        with tempfile.TemporaryDirectory() as d:
+            e, a = self._engine(d, 0.259)
+            r = e.maybe_auto_wd(a)
+            self.assertEqual(r["status"], "ok")
+            self.assertEqual(len(e.pr.posts), 1)
+            path, body = e.pr.posts[0]
+            self.assertEqual(path, "/api/wallet/withdraw")
+            self.assertEqual(body["amount"], 0.25)  # floor ke sen
+            self.assertEqual(body["wallet_address"], _PrPalsu.WALLET)
+            self.assertEqual(len(e.store.wd_log), 1)
+            self.assertEqual(e.store.wd_log[0]["status"], "submitted")
+            self.assertNotIn(_PrPalsu.WALLET, json.dumps(e.store.wd_log))
+
+    def test_saldo_pas_010_tidak_submit(self):
+        with tempfile.TemporaryDirectory() as d:
+            e, a = self._engine(d, 0.10)
+            self.assertIsNone(e.maybe_auto_wd(a))
+            self.assertEqual(e.pr.posts, [])
+
+    def test_anti_dobel_bersamaan(self):
+        import threading
+        with tempfile.TemporaryDirectory() as d:
+            e, a = self._engine(d, 1.50)
+            ts = [threading.Thread(target=e.maybe_auto_wd, args=(a,))
+                  for _ in range(5)]
+            [t.start() for t in ts]; [t.join() for t in ts]
+            self.assertEqual(len(e.pr.posts), 1)
+            self.assertEqual(
+                len([w for w in e.store.wd_log
+                     if w["status"] == "submitted"]), 1)
+
+    def test_intent_unknown_tidak_submit_ulang(self):
+        with tempfile.TemporaryDirectory() as d:
+            e, a = self._engine(d, 0.50)
+            a["wd_intent"] = {"key": "lama", "amount": 0.50,
+                              "created_at": time.time()}
+            a["wd_armed"] = False
+            self.assertEqual(e.maybe_auto_wd(a)["status"], "unknown")
+            self.assertEqual(e.maybe_auto_wd(a)["status"], "unknown")
+            self.assertEqual(e.pr.posts, [])
+            self.assertEqual(len(e.store.wd_log), 1)  # log tidak spam
+
+
 if __name__=="__main__": unittest.main(verbosity=1)

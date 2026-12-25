@@ -77,6 +77,11 @@ label{font-size:13px;color:var(--mut)}.kecil{font-size:12px;color:var(--mut)}.wa
 .controls-inner{max-width:1100px;margin:auto;display:flex;gap:8px;align-items:center;padding:10px 14px;flex-wrap:wrap}
 .controls .state{color:var(--mut);font-size:13px;margin-right:auto}
 .controls button{padding:12px 16px}
+#imp_status{font-size:13px;margin:8px 0;min-height:18px;color:var(--grn2);word-break:break-all}
+#imp_status.err{color:#fecdd3}
+#imp_bar_wrap{display:none;background:var(--panel2);border:1px solid var(--line);border-radius:99px;height:12px;overflow:hidden;margin:6px 0 10px}
+#imp_bar{height:100%;width:0;background:var(--grn);transition:width .2s}
+button:disabled{opacity:.5}
 </style></head><body>
 <div class="head"><div class="logo">▦</div><div>
 <h1>Panel Steel</h1><div class="sub">Kelola &amp; pantau semua akun</div>
@@ -94,6 +99,10 @@ label{font-size:13px;color:var(--mut)}.kecil{font-size:12px;color:var(--mut)}.wa
 </div></div>
 <script>
 let csrf="",data=null,tab="akun",cari="",filter="semua",urut="status",wdFilter="semua";
+/* File import disimpan di variabel, BUKAN cuma di input: polling dashboard
+   me-render ulang #isi tiap 5 detik dan pilihan file di input ikut hilang
+   (bug: file dipilih tapi tidak pernah muncul/terbaca). */
+let impFile=null,impStatus="",impErr=false,impBusy=false,impPct=-1;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>\"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 async function api(path,body){const r=await fetch(path,{method:body?"POST":"GET",
@@ -195,8 +204,11 @@ function gambar(){
   <div class="panel"><h2>Backup / Pindah Akun</h2>
   <p class="warn">File export = akses login semua akun, jangan kirim ke siapa pun. API key Steel &amp; password proxy tidak ikut.</p>
   <button onclick="exportAkun()">EXPORT SEMUA AKUN</button>
-  <label>Import file backup / EXPORT AKUN AKTIF dari Panel Tugas<input id="imp_file" type="file" accept=".json"></label>
-  <button class="primary" onclick="importAkun()">IMPORT FILE ITU</button></div>
+  <label>Import file backup / EXPORT AKUN AKTIF dari Panel Tugas</label>
+  <input id="imp_file" type="file" onchange="pilihFile(this)">
+  <div id="imp_status" class="${impErr?"err":""}">${esc(impStatus)||"Belum ada file dipilih."}</div>
+  <div id="imp_bar_wrap" style="display:${impPct>=0?"block":"none"}"><div id="imp_bar" style="width:${Math.max(0,impPct)}%"></div></div>
+  <button class="primary" id="imp_btn" ${impBusy?"disabled":""} onclick="importAkun()">${impBusy?"MENGIMPORT…":"IMPORT FILE ITU"}</button></div>
   <div class="panel"><h2>Setting</h2>
   <label>API key Steel ${s.steel_api_key_set?"(sudah tersimpan, kosongkan kalau tidak diganti)":"(BELUM diisi)"}</label>
   <input id="s_steel" type="password" placeholder="<<< ISI API KEY STEEL DI SINI >>>">
@@ -243,10 +255,46 @@ async function unduh(path,nama,pw){const r=await fetch(path,{method:"POST",
  a.download=nama;a.click();}
 async function exportAkun(){const pw=prompt("Password dashboard buat export:");if(pw)unduh("/api/export","panel-steel-backup.json",pw);}
 async function exportWd(){unduh("/api/wd-log/export","panel-steel-wd-log.json","");}
-async function importAkun(){const f=$("imp_file").files[0];if(!f)return alert("Pilih file dulu");
- const pw=prompt("Password dashboard buat import:");if(!pw)return;
- await api("/api/import",{text:await f.text(),reauth_password:pw});muat();}
-muat();setInterval(()=>{if(!document.querySelector("textarea:focus,input:focus,select:focus"))muat();},5000);
+function ukuran(n){return n>=1048576?(n/1048576).toFixed(2)+" MB":Math.max(1,Math.round(n/1024))+" KB";}
+function setImpStatus(teks,err){impStatus=teks;impErr=!!err;
+ const el=$("imp_status");if(el){el.textContent=teks;el.className=err?"err":"";}}
+function setImpPct(p){impPct=p;const w=$("imp_bar_wrap"),b=$("imp_bar");
+ if(w)w.style.display=p>=0?"block":"none";if(b)b.style.width=Math.max(0,p)+"%";}
+async function pilihFile(input){const f=input.files&&input.files[0];
+ if(!f){setImpStatus("Belum ada file dipilih.",true);return;}
+ impFile=f;setImpPct(-1);
+ setImpStatus("File kepilih: "+f.name+" ("+ukuran(f.size)+"), lagi dicek…");
+ try{const j=JSON.parse(await f.text());
+  if(!j||!Array.isArray(j.accounts))throw new Error("tidak ada daftar accounts");
+  setImpStatus("✅ File siap: "+f.name+" ("+ukuran(f.size)+"), "+j.accounts.length+
+   " akun. Tap IMPORT FILE ITU.");
+ }catch(e){impFile=null;
+  setImpStatus("❌ File "+f.name+" tidak bisa diimport: bukan JSON export Panel Tugas/Steel ("+e.message+"). Pilih file lain.",true);}}
+function importAkun(){const f=impFile||($("imp_file")&&$("imp_file").files[0]);
+ if(!f){setImpStatus("❌ Pilih file dulu, baru tap IMPORT.",true);return alert("Pilih file dulu");}
+ if(impBusy)return;
+ const pw=prompt("Password dashboard buat import:");if(!pw){setImpStatus("Import dibatalkan, file "+f.name+" tetap kepilih.");return;}
+ impBusy=true;const btn=$("imp_btn");if(btn){btn.disabled=true;btn.textContent="MENGIMPORT…";}
+ setImpPct(0);setImpStatus("Mengirim "+f.name+" ("+ukuran(f.size)+")… 0%");
+ const fd=new FormData();fd.append("file",f,f.name);fd.append("reauth_password",pw);
+ const xhr=new XMLHttpRequest();xhr.open("POST","/api/import");xhr.timeout=120000;
+ xhr.setRequestHeader("X-CSRF",csrf);
+ xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);
+  setImpPct(p);setImpStatus("Mengirim "+f.name+"… "+p+"%"+(p>=100?" (server lagi proses)":""));}};
+ const selesai=(teks,err)=>{impBusy=false;setImpPct(err?-1:100);setImpStatus(teks,err);
+  const b=$("imp_btn");if(b){b.disabled=false;b.textContent="IMPORT FILE ITU";}};
+ xhr.onload=()=>{let j={};try{j=JSON.parse(xhr.responseText);}catch(e){}
+  if(xhr.status>=200&&xhr.status<300){impFile=null;const inp=$("imp_file");if(inp)inp.value="";
+   selesai("✅ "+(j.pesan||"Import OK."));$("msg").textContent=j.pesan||"Import OK.";muat();}
+  else selesai("❌ Import gagal ("+xhr.status+"): "+(j.pesan||"server tidak menjawab jelas")+
+   " File tetap kepilih, perbaiki lalu tap IMPORT lagi.",true);};
+ xhr.onerror=()=>selesai("❌ Import gagal: koneksi ke panel putus. File tetap kepilih, coba lagi.",true);
+ xhr.ontimeout=()=>selesai("❌ Import timeout 2 menit. Cek tab Akun dulu sebelum import ulang (mungkin sudah masuk).",true);
+ xhr.send(fd);}
+/* Polling JANGAN render ulang tab Setting: form + pilihan file ke-reset.
+   Tab lain tetap update tiap 5 detik seperti biasa. */
+muat();setInterval(()=>{if(tab==="setting"||impBusy)return;
+ if(!document.querySelector("textarea:focus,input:focus,select:focus"))muat();},5000);
 </script></body></html>"""
 
 LOGIN = """<!doctype html><html lang="id"><meta charset="utf-8">
@@ -302,8 +350,10 @@ class Handler(BaseHTTPRequestHandler):
         return self._kirim(200, HTML, "text/html; charset=utf-8")
     def do_POST(self):
         path = urlparse(self.path).path
-        panjang = int(self.headers.get("Content-Length") or 0)
-        if panjang > 32*1024*1024: return self._kirim(413, json.dumps({"pesan":"terlalu besar"}))
+        try: panjang = int(self.headers.get("Content-Length") or 0)
+        except ValueError: panjang = 0
+        if panjang > 32*1024*1024:
+            return self._kirim(413, json.dumps({"pesan":"file terlalu besar (maks 32 MB)"}))
         raw = self.rfile.read(panjang) if panjang else b""
         if path == "/login":
             pw = (parse_qs(raw.decode(errors="ignore")).get("password") or [""])[0]
@@ -317,8 +367,23 @@ class Handler(BaseHTTPRequestHandler):
         token, sess = self._session()
         if not sess or not hmac.compare_digest(self.headers.get("X-CSRF") or "", sess["csrf"]):
             return self._kirim(401, json.dumps({"pesan":"sesi/CSRF tidak valid"}))
-        try: body = json.loads(raw or b"{}")
-        except Exception: return self._kirim(400, json.dumps({"pesan":"JSON tidak valid"}))
+        ctype = self.headers.get("Content-Type") or ""
+        if ctype.startswith("multipart/form-data"):
+            try:
+                fields = eng.parse_multipart_form(raw, ctype)
+                nama_file, isi = fields.get("file") or (None, b"")
+                body = {"reauth_password": (fields.get("reauth_password") or (None, b""))[1]
+                        .decode("utf-8", "ignore"),
+                        "filename": nama_file or "",
+                        "text": isi.decode("utf-8")}
+            except UnicodeDecodeError:
+                return self._kirim(400, json.dumps(
+                    {"pesan": "file bukan teks JSON (encoding tidak valid)"}))
+            except ValueError as e:
+                return self._kirim(400, json.dumps({"pesan": str(e)}))
+        else:
+            try: body = json.loads(raw or b"{}")
+            except Exception: return self._kirim(400, json.dumps({"pesan":"JSON tidak valid"}))
         reauth = bool(PASSWORD) and hmac.compare_digest(
             str(body.get("reauth_password") or ""), PASSWORD)
         try:
@@ -358,8 +423,16 @@ class Handler(BaseHTTPRequestHandler):
                 return self._kirim(200, json.dumps(list(reversed(ENGINE.store.wd_log)), indent=1),
                     headers={"Content-Disposition":"attachment; filename=panel-steel-wd-log.json"})
             elif path == "/api/import":
-                if not reauth: return self._kirim(403, json.dumps({"pesan":"password salah"}))
-                baru, ganti = ENGINE.import_data(body.get("text") or "")
+                if not reauth:
+                    return self._kirim(403, json.dumps(
+                        {"pesan": "password dashboard salah"}))
+                if not str(body.get("text") or "").strip():
+                    return self._kirim(400, json.dumps(
+                        {"pesan": "file kosong / tidak terbaca, pilih file export lagi"}))
+                try:
+                    baru, ganti = ENGINE.import_data(body.get("text") or "")
+                except ValueError as e:
+                    return self._kirim(400, json.dumps({"pesan": str(e)}))
                 pesan = f"Import OK: {baru} akun baru, {ganti} diganti. API key lama dipertahankan."
             else:
                 return self._kirim(404, json.dumps({"pesan":"tidak ketemu"}))
