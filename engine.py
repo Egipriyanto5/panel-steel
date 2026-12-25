@@ -100,9 +100,61 @@ def parse_multipart_form(raw, content_type):
     return fields
 
 
-# ---------- proxy sticky per akun (pola DataImpulse lama) ----------
+# ---------- proxy sticky per akun (DataImpulse) ----------
+# DataImpulse HTTP(S) = gw.dataimpulse.com:823. Sticky per akun lewat
+# parameter username ;sessid.<id>;sessttl.60 di port 823 itu.
+# Port 10000-20000 adalah mode sticky-per-port yang TIDAK dicampur
+# sessid panel ini (kombinasi lama itu yang bikin "Proxy failed" di
+# Steel), jadi host DataImpulse selalu dinormalkan ke port 823.
+DATAIMPULSE_HOST = "gw.dataimpulse.com"
+DATAIMPULSE_PORT = 823
+
+
+class ProxyError(ValueError):
+    """Proxy wajib tapi mati/belum lengkap/gagal — session Steel
+    tidak boleh dibuat tanpa proxy."""
+
+
 def _clean(s):
     return re.sub(r"\s+", "", str(s or ""))
+
+
+def _proxy_host_port(settings):
+    """(host, port) efektif sesudah normalisasi, tanpa mengubah dict.
+    Host boleh ditempel sebagai URL / host:port; skema+path dibuang."""
+    host = _clean(settings.get("proxy_host")).lower()
+    host = re.sub(r"^[a-z][a-z0-9+.-]*://", "", host).split("/")[0]
+    host = host.rsplit("@", 1)[-1]
+    try:
+        port = int(settings.get("proxy_port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    m = re.match(r"^(.+):(\d{1,5})$", host)
+    if m and not host.startswith("["):
+        host = m.group(1)
+        if not port:
+            port = int(m.group(2))
+    if "dataimpulse" in host:
+        # Host/port DataImpulse yang benar untuk sticky sessid panel.
+        return DATAIMPULSE_HOST, DATAIMPULSE_PORT
+    return host, port
+
+
+def normalize_proxy_settings(settings):
+    """Tulis balik host/port ternormalkan (DataImpulse -> gw:823).
+    Return True kalau ada yang berubah. Dipanggil saat load store,
+    simpan Setting, dan import — setting lama port 10000 sembuh
+    sendiri tanpa Egi mengubah apa pun."""
+    if not isinstance(settings, dict):
+        return False
+    host, port = _proxy_host_port(settings)
+    berubah = (settings.get("proxy_host") != host
+               or settings.get("proxy_port") != port)
+    if host:
+        settings["proxy_host"] = host
+    if port:
+        settings["proxy_port"] = port
+    return berubah
 
 
 def sessid_for(nama, salt=0):
@@ -113,44 +165,93 @@ def sessid_for(nama, salt=0):
 
 
 def sticky_user(base_user, nama, salt=0):
-    u = _clean(base_user)
-    u = re.sub(r"__sess(id|ttl)\.[^;_]*", "", u)
-    u = re.sub(r";sess(id|ttl)\.[^;_]*", "", u)
+    """Username sticky DataImpulse yang benar:
+    - login polos        -> login__sessid.<id>;sessttl.60
+    - login__cr.it,tw    -> login__cr.it,tw;sessid.<id>;sessttl.60
+    - sessid/sessttl lama di username dibuang dan diganti punya panel
+      (targeting __cr./;city. dll dipertahankan)."""
+    u = _clean(base_user).strip(";")
+    # Buang parameter sessid/sessttl lama di mana pun posisinya.
+    u = re.sub(r"(?:__|[;])sess(?:id|ttl)\.[^;]*", "", u)
+    u = u.strip(";")
     sid = sessid_for(nama, salt) if nama else "tes"
-    if "__cr." in u:
+    if "__" in u:
+        # Sudah ada blok parameter: sessid nempel pakai ';'.
+        return f"{u};sessid.{sid};sessttl.60"
+    if ";" in u:
+        # Parameter tanpa '__' di depan tidak dibaca DataImpulse:
+        # ';' pertama jadi pembuka blok parameter '__'.
+        u = u.replace(";", "__", 1)
         return f"{u};sessid.{sid};sessttl.60"
     return f"{u}__sessid.{sid};sessttl.60"
 
 
 def proxy_url(settings, nama=None, salt=0):
     """URL proxy sticky 1 akun, atau None kalau mati/belum lengkap.
-    Mengandung password: jangan pernah dilog/ditampilkan."""
+    Mengandung password: jangan pernah dilog/ditampilkan.
+    Koma (targeting __cr.it,tw) dan ';' parameter TIDAK di-encode:
+    DataImpulse membaca username apa adanya."""
     if not settings.get("proxy_on"):
         return None
-    host, user = _clean(settings.get("proxy_host")), _clean(
-        settings.get("proxy_user"))
+    host, port = _proxy_host_port(settings)
+    user = _clean(settings.get("proxy_user"))
     pw = str(settings.get("proxy_pass") or "").strip()
-    try:
-        port = int(settings.get("proxy_port") or 0)
-    except (TypeError, ValueError):
-        port = 0
     if not host or not user or not pw or not (0 < port < 65536):
         return None
-    return (f"http://{quote(sticky_user(user, nama, salt), safe=';._-')}"
+    return (f"http://{quote(sticky_user(user, nama, salt), safe=';._-,')}"
             f":{quote(pw, safe='')}@{host}:{port}")
 
 
 def proxy_missing(settings):
-    if not settings.get("proxy_on"):
-        return []
+    """Proxy WAJIB: mati pun dianggap kurang (akun tidak boleh jalan
+    tanpa proxy)."""
     kurang = []
-    if not _clean(settings.get("proxy_host")):
+    if not settings.get("proxy_on"):
+        kurang.append("proxy belum dinyalakan (Proxy NYALA wajib)")
+    host, port = _proxy_host_port(settings)
+    if not host:
         kurang.append("host proxy kosong")
+    if not (0 < port < 65536):
+        kurang.append("port proxy tidak valid")
     if not _clean(settings.get("proxy_user")):
         kurang.append("username proxy kosong")
     if not str(settings.get("proxy_pass") or "").strip():
         kurang.append("password proxy belum tersimpan")
     return kurang
+
+
+_PROXY_ERROR = re.compile(
+    r"proxy.{0,30}(fail|error|connection|refused|timeout)"
+    r"|err_(proxy|tunnel)|chrome-error|tunnel.{0,20}fail"
+    r"|407 proxy|proxy authentication", re.I)
+
+
+def is_proxy_error(text):
+    """Teks error browser/Steel -> kegagalan proxy (bukan IG)."""
+    return bool(_PROXY_ERROR.search(str(text or "")))
+
+
+def test_proxy_url(url, timeout=15):
+    """Tes 1 URL proxy: (ok, ip_keluar, info_aman_tanpa_secret).
+    407 = username/password salah (ganti IP tidak menolong)."""
+    if not url:
+        return False, "", "proxy mati/belum lengkap"
+    try:
+        r = requests.get("https://api.ipify.org",
+                         proxies={"http": url, "https": url},
+                         timeout=timeout)
+    except Exception as e:
+        # Teks exception requests bisa memuat URL proxy+password:
+        # yang dilaporkan hanya nama jenis errornya.
+        return False, "", f"proxy tidak nyambung ({type(e).__name__})"
+    if r.status_code == 407:
+        return False, "", "proxy ditolak 407 (username/password proxy salah)"
+    if r.status_code != 200:
+        return False, "", f"proxy balas HTTP {r.status_code}"
+    ip = valid_ip(r.text)
+    if not ip:
+        return False, "", "proxy balas bukan IP"
+    return True, ip, ""
 
 
 # ---------- pool + rotasi API key Steel ----------
@@ -568,14 +669,20 @@ def steel_payload(account, settings):
     """Body POST /v1/sessions. profileId hanya kalau sudah ada:
     session pertama persistProfile=true tanpa profileId -> Steel
     membuat profile baru dan mengembalikan profileId-nya, kita simpan
-    per akun. proxyUrl sticky per akun kalau proxy nyala+lengkap."""
+    per akun. proxyUrl sticky per akun WAJIB ada: proxy mati/belum
+    lengkap -> ProxyError, session tidak dibuat."""
     body = {"persistProfile": True, "timeout": STEEL_TIMEOUT_MS}
     if account.get("steel_profile_id"):
         body["profileId"] = account["steel_profile_id"]
     url = proxy_url(settings, account.get("nama"),
                     account.get("proxy_salt") or 0)
-    if url:
-        body["proxyUrl"] = url
+    if not url:
+        # Fail-closed total: jangan pernah buat session Steel tanpa
+        # proxy (IP Steel polos = akun gampang kena checkpoint).
+        raise ProxyError(
+            "proxy wajib tapi mati/belum lengkap: "
+            + ", ".join(proxy_missing(settings)))
+    body["proxyUrl"] = url
     return body
 
 
@@ -619,6 +726,7 @@ def paralel_setting(settings):
 
 
 def public_settings(settings):
+    _phost, _pport = _proxy_host_port(settings)
     return {
         "max_jam": settings.get("max_jam"), "max_hari": settings.get("max_hari"),
         "jeda_menit": settings.get("jeda_menit"),
@@ -631,8 +739,8 @@ def public_settings(settings):
         "fleet_attempt_jam": settings.get("fleet_attempt_jam") or 30,
         "circuit_until": 0,  # circuit breaker dimatikan total
         "proxy_on": bool(settings.get("proxy_on")),
-        "proxy_host": settings.get("proxy_host") or "",
-        "proxy_port": settings.get("proxy_port") or 823,
+        "proxy_host": _phost,
+        "proxy_port": _pport or DATAIMPULSE_PORT,
         "proxy_user": settings.get("proxy_user") or "",
         "proxy_pass_set": bool(settings.get("proxy_pass")),
         "wd_auto": bool(settings.get("wd_auto")),
@@ -699,6 +807,10 @@ class Store:
         self.settings["circuit_until"] = 0
         self.settings["canary_nama"] = ""
         self.settings["canary_until"] = 0
+        # Setting proxy lama (DataImpulse port 10000) dinormalkan ke
+        # gw.dataimpulse.com:823 dan langsung disimpan.
+        if normalize_proxy_settings(self.settings):
+            self.save()
         ensure_key_pool(self.settings)
 
     def load(self):
@@ -879,7 +991,7 @@ class Engine:
         # suspend/feedback/429 cuma dicatat info, fleet tidak ditahan.
         return False
 
-    def start(self, nama, delay=0, manual=True):
+    def start(self, nama, manual=True):
         a = self.store.find(nama)
         if not a:
             return f"Akun {nama} tidak ketemu."
@@ -890,21 +1002,19 @@ class Engine:
                     "baru di Setting > Stok API Key Steel.")
         kurang = proxy_missing(self.store.settings)
         if kurang:
-            return "Proxy nyala tapi belum lengkap: " + ", ".join(kurang)
+            return ("Proxy WAJIB, akun tidak jalan tanpa proxy: "
+                    + ", ".join(kurang)
+                    + ". Isi di Setting > Proxy sticky per akun.")
         # Circuit breaker mati: tidak ada canary/tahanan fleet.
+        # Tanpa jeda start: semua akun jalan bareng seketika.
         with self.lock:
             if nama in self.running:
                 return f"[{nama}] sudah jalan."
             stop = threading.Event()
             self.running[nama] = stop
-        def jalan():
-            if delay and stop.wait(delay):
-                with self.lock:
-                    self.running.pop(nama, None)
-                return
-            self._worker(a, stop)
-        threading.Thread(target=jalan, daemon=True).start()
-        return f"[{nama}] JALAN." + (f" (stagger {int(delay)} detik)" if delay else "")
+        threading.Thread(target=self._worker, args=(a, stop),
+                         daemon=True).start()
+        return f"[{nama}] JALAN."
 
     def stop(self, nama):
         with self.lock:
@@ -917,9 +1027,7 @@ class Engine:
 
     def start_all(self):
         akun = [a for a in list(self.store.accounts) if account_tab(a) == "akun"]
-        # Stagger restart: jangan semua worker nembak bareng.
-        hasil = [self.start(a["nama"], delay=i * 20, manual=False)
-                 for i, a in enumerate(akun)]
+        hasil = [self.start(a["nama"], manual=False) for a in akun]
         self.wd_sweep_async()
         return " | ".join(hasil) or "Tidak ada akun di tab Akun."
 
@@ -932,35 +1040,57 @@ class Engine:
         """JALANKAN ULANG: hanya akun tab Akun yang belum jalan."""
         belum=[a for a in list(self.store.accounts)
                if account_tab(a)=="akun" and a["nama"] not in self.running]
-        hasil=[self.start(a["nama"], delay=i*20, manual=False)
-               for i,a in enumerate(belum)]
+        hasil=[self.start(a["nama"], manual=False) for a in belum]
         return " | ".join(hasil) or "Tidak ada akun belum jalan."
+
+    def _bump_proxy_salt(self, a):
+        a["proxy_salt"] = int(a.get("proxy_salt") or 0) + 1
+        a["proxy_ip"] = ""; a["proxy_ip_time"] = 0
 
     def ganti_ip(self,nama):
         a=self.store.find(nama)
         if not a: return "Akun tidak ketemu."
-        a["proxy_salt"]=int(a.get("proxy_salt") or 0)+1
-        a["proxy_ip"]=""; a["proxy_ip_time"]=0
+        self._bump_proxy_salt(a)
         self.store.save(); self.store.log(f"[{nama}] GANTI IP proxy (salt baru).")
         return f"[{nama}] IP proxy diganti, berlaku aksi berikutnya."
 
+    def test_proxy(self, a, attempts=3):
+        """Tes proxy akun ini SEBELUM session Steel dibuat.
+        Return (ok, ip_keluar, info). Gagal -> ganti IP (salt baru,
+        sessid baru) lalu tes lagi, maks `attempts` kali. 407
+        (password salah) tidak di-retry. Proxy mati/belum lengkap
+        langsung gagal: session tidak boleh dibuat tanpa proxy."""
+        kurang = proxy_missing(self.store.settings)
+        if kurang:
+            return False, "", "proxy wajib tapi " + ", ".join(kurang)
+        info = ""
+        for percobaan in range(max(1, attempts)):
+            url = proxy_url(self.store.settings, a.get("nama"),
+                            a.get("proxy_salt") or 0)
+            ok, ip, info = test_proxy_url(url)
+            if ok:
+                a["proxy_ip"] = ip; a["proxy_ip_time"] = time.time()
+                a["proxy_ip_salt"] = int(a.get("proxy_salt") or 0)
+                self.store.save()
+                return True, ip, ""
+            if "407" in info:
+                break
+            if percobaan < attempts - 1:
+                self._bump_proxy_salt(a)
+                self.store.save()
+                self.store.log(
+                    f"[{a['nama']}] tes proxy gagal ({info}), "
+                    "ganti IP lalu tes lagi.", "error", account=a["nama"])
+        return False, "", info or "proxy gagal"
+
     def refresh_proxy_ip(self,a):
-        if proxy_ip_cache(a): return proxy_ip_cache(a)
-        url=proxy_url(self.store.settings,a.get("nama"),a.get("proxy_salt") or 0)
-        if not url: return ""
-        try:
-            r=requests.get("https://api.ipify.org",proxies={"http":url,"https":url},timeout=15)
-            ip=valid_ip(r.text)
-            if ip:
-                a["proxy_ip"]=ip; a["proxy_ip_time"]=time.time()
-                a["proxy_ip_salt"]=int(a.get("proxy_salt") or 0); self.store.save()
-            return ip
-        except Exception:
-            return ""
+        ok, ip, _info = self.test_proxy(a, attempts=1)
+        return ip if ok else ""
 
     def export_data(self):
         # File = akses login akun. API key Steel & password proxy TIDAK ikut.
         s={k:v for k,v in self.store.settings.items() if k not in ("steel_api_key","steel_api_keys","proxy_pass")}
+        normalize_proxy_settings(s)
         return {"app":"panel-steel","version":2,"settings":s,
                 "accounts":self.store.accounts,"wd_log":self.store.wd_log}
 
@@ -975,6 +1105,8 @@ class Engine:
             for k,v in (data.get("settings") or {}).items():
                 if k in DEFAULT_SETTINGS and k not in ("steel_api_key","steel_api_keys","proxy_pass"):
                     self.store.settings[k]=v
+            # Backup lama bisa bawa DataImpulse port 10000: sembuhkan.
+            normalize_proxy_settings(self.store.settings)
             for row in data["accounts"]:
                 if not isinstance(row,dict) or not row.get("nama"): continue
                 a=new_account(str(row["nama"])); a.update({k:v for k,v in row.items() if k in a})
@@ -1339,6 +1471,34 @@ class Engine:
                 f"{'HABIS' if kind != 'cooldown' else 'rate-limit, cooldown 15 menit'}; "
                 f"rotasi ke key berikutnya (stok sehat tersisa {sisa}).", "biaya")
 
+    def _jalankan_steel(self, a, action, fn, proxy_sudah_dites=False):
+        """Tes proxy -> session Steel. Kalau di dalam session proxy
+        failed (halaman chrome-error/ERR_PROXY sebelum aksi IG),
+        ganti IP (salt baru), tes proxy lagi, lalu ulangi aksi yang
+        sama maks 3 session. Proxy tidak lolos tes = session TIDAK
+        dibuat, hasil macet proxy_failed."""
+        hasil = None
+        for percobaan in range(3):
+            if not (proxy_sudah_dites and percobaan == 0):
+                ok, _ip, info = self.test_proxy(a)
+                if not ok:
+                    return {"status": "macet", "profile_id": "",
+                            "proxy_failed": True,
+                            "info": f"proxy gagal sebelum session: {info}"}
+            hasil = self._steel_rotasi(a, action, fn)
+            if not hasil.get("proxy_failed"):
+                return hasil
+            if percobaan < 2:
+                self._bump_proxy_salt(a)
+                self.store.save()
+                self.store.log(
+                    f"[{a['nama']}] proxy failed di session Steel "
+                    f"({str(hasil.get('info') or '')[:100]}), ganti IP "
+                    "lalu ulangi.", "error",
+                    steel_session_id=hasil.get("session_id") or "",
+                    account=a["nama"])
+        return hasil
+
     def _catat_incident(self, a, hasil):
         if hasil not in ("suspend", "feedback", "rate_limit"):
             return
@@ -1470,7 +1630,7 @@ class Engine:
         True = bersih, boleh kerja. False = masih suspend/error."""
         import steel_browser
         self._set_status(a["nama"], "recheck suspend", "")
-        hasil = self._steel_rotasi(a, "health", lambda k:
+        hasil = self._jalankan_steel(a, "health", lambda k:
             steel_browser.health_check(k, a, self.store.settings))
         if hasil.get("profile_id"):
             a["steel_profile_id"] = hasil["profile_id"]
@@ -1486,10 +1646,13 @@ class Engine:
             self._parkir(a, hasil["status"], hasil.get("info") or "",
                          hasil.get("session_id") or "")
         else:
-            a["suspend_recheck_at"] = time.time() + SUSPEND_RECHECK
+            # Gagal proxy bukan IG: coba lagi 10 menit, bukan 1 jam.
+            tunggu = 600 if hasil.get("proxy_failed") else SUSPEND_RECHECK
+            a["suspend_recheck_at"] = time.time() + tunggu
             self.store.save()
             self.store.log(f"[{a['nama']}] recheck suspend belum bersih "
-                           f"({hasil['status']}), coba 1 jam lagi.",
+                           f"({hasil['status']}), coba "
+                           f"{'10 menit' if tunggu == 600 else '1 jam'} lagi.",
                            steel_session_id=hasil.get("session_id") or "",
                            account=a["nama"])
         return False
@@ -1498,6 +1661,20 @@ class Engine:
         """True = ada progres (lanjut loop), False = istirahat 60s."""
         import steel_browser
         nama = a["nama"]
+        # Tes proxy SEBELUM claim tugas: proxy gagal tidak membakar
+        # tugas/cap, dan session Steel tidak dibuat tanpa proxy.
+        ok, _ip, info = self.test_proxy(a)
+        if not ok:
+            a["rest_until"] = time.time() + 600
+            a["rest_info"] = f"proxy gagal: {info}"
+            self.store.save()
+            self._set_status(nama, "macet", f"proxy gagal: {info}")
+            self.store.log(
+                f"[{nama}] PROXY GAGAL sebelum claim ({info}), "
+                "istirahat 10 menit. Cek Setting proxy "
+                "(DataImpulse: gw.dataimpulse.com port 823).",
+                "error", account=nama)
+            return True
         try:
             if not a.get("account_id"):
                 self.pr.fetch_profile(a)
@@ -1545,7 +1722,6 @@ class Engine:
                 a["last_action"] = time.time()
                 self.store.save()
                 self._set_status(nama, tugas["action"], "", target)
-                self.refresh_proxy_ip(a)
                 # Gate paralel: maks N aksi Steel bareng, N bebas
                 # ikut Setting Egi (tanpa hard cap).
                 # P0: attempt budget fleet (termasuk gagal, history
@@ -1571,9 +1747,11 @@ class Engine:
                         "akun lagi jalan di panel lain (lock anti-dobel)")
                     return False
                 try:
-                    hasil = self._steel_rotasi(a, tugas["action"], lambda k:
+                    hasil = self._jalankan_steel(
+                        a, tugas["action"], lambda k:
                         steel_browser.do_action(k, a, self.store.settings,
-                                                tugas["action"], target))
+                                                tugas["action"], target),
+                        proxy_sudah_dites=True)
                 finally:
                     self._lepas_lock_akun(lock_path)
                     with self.lock: self.active_actions-=1
@@ -1583,6 +1761,12 @@ class Engine:
                     self._parkir(a, hasil["status"], hasil.get("info") or "",
                                  hasil.get("session_id") or "")
                     if hasil["status"] == "macet":
+                        if hasil.get("proxy_failed"):
+                            # Sudah ganti IP + retry 3 session: istirahat
+                            # 10 menit, jangan claim tugas berikutnya.
+                            a["rest_until"] = time.time() + 600
+                            a["rest_info"] = "proxy failed berulang"
+                            self.store.save()
                         self._set_status(nama, "macet", hasil.get("info") or "")
                         self.store.log(
                             f"[{nama}] {tugas['action']} {target} MACET: "

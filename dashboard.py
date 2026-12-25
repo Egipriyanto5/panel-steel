@@ -312,12 +312,12 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   <label><input type="checkbox" id="s_wd" style="width:auto" ${s.wd_auto?"checked":""}> Auto WD &gt; $0.10</label><br><br>
   <button class="btn primary" onclick="simpanSetting()">SIMPAN SETTING</button>
   <button class="btn" onclick="tab='biaya';gambar()">Stok API Key (${data.biaya.keys.length})</button></article>
-  <article class="panel form-card"><h3>Proxy sticky per akun</h3>
-  <p>Proxy nyala tapi tidak lengkap = akun tidak jalan (fail-closed).</p>
-  <label><input type="checkbox" id="s_proxy_on" style="width:auto" ${s.proxy_on?"checked":""}> Proxy NYALA</label>
-  <label>Host proxy</label><input id="s_proxy_host" value="${esc(s.proxy_host)}">
-  <label>Port proxy</label><input id="s_proxy_port" type="number" value="${s.proxy_port}">
-  <label>Username proxy</label><input id="s_proxy_user" value="${esc(s.proxy_user)}">
+  <article class="panel form-card"><h3>Proxy sticky per akun (WAJIB)</h3>
+  <p>Akun tidak jalan tanpa proxy. DataImpulse: host <b>gw.dataimpulse.com</b> port <b>823</b> (port 10000 otomatis dibetulkan ke 823). Username isi login dasar saja, panel yang menambah <b>;sessid.…;sessttl.60</b> per akun. Proxy dites sebelum tiap session Steel; gagal = ganti IP + coba lagi.</p>
+  <label><input type="checkbox" id="s_proxy_on" style="width:auto" ${s.proxy_on?"checked":""}> Proxy NYALA (wajib)</label>
+  <label>Host proxy</label><input id="s_proxy_host" value="${esc(s.proxy_host)}" placeholder="gw.dataimpulse.com">
+  <label>Port proxy (DataImpulse = 823)</label><input id="s_proxy_port" type="number" value="${s.proxy_port}">
+  <label>Username proxy (login dasar / login__cr.id)</label><input id="s_proxy_user" value="${esc(s.proxy_user)}">
   <label>Password proxy ${s.proxy_pass_set?"(sudah tersimpan)":""}</label>
   <input id="s_proxy_pass" type="password" placeholder="<<< ISI PASSWORD PROXY DI SINI >>>">
   <button class="btn" onclick="tesProxy()">SIMPAN + TES PROXY</button></article>
@@ -423,6 +423,8 @@ def apply_setting(body):
     # Paralel bebas tanpa hard cap: ikut angka Egi apa adanya.
     try: s["paralel"] = max(1, int(body.get("paralel")))
     except (TypeError, ValueError): pass
+    # DataImpulse port 10000 -> 823 (sticky sessid), host dibersihkan.
+    eng.normalize_proxy_settings(s)
     eng.ensure_key_pool(s); ENGINE.store.save()
     n = len(s.get("steel_api_keys") or [])
     return f"Setting tersimpan. Stok API key Steel: {n} key (rotasi otomatis)."
@@ -542,15 +544,17 @@ class Handler(BaseHTTPRequestHandler):
                 pesan = apply_setting(body)
             elif path == "/api/proxy-save-test":
                 apply_setting(body)
-                import requests
-                url = eng.proxy_url(ENGINE.store.settings, "tes")
-                if not url: pesan = "Proxy mati/belum lengkap, tes dilewati."
+                s = ENGINE.store.settings
+                kurang = eng.proxy_missing(s)
+                if kurang:
+                    pesan = ("Proxy WAJIB tapi belum lengkap: "
+                             + ", ".join(kurang))
                 else:
-                    try:
-                        r = requests.get("https://api.ipify.org",
-                            proxies={"http":url,"https":url}, timeout=20)
-                        pesan = f"Tes proxy OK, IP keluar {eng.valid_ip(r.text) or r.text[:40]}"
-                    except Exception as e: pesan = f"Tes proxy GAGAL: {type(e).__name__}"
+                    url = eng.proxy_url(s, "tes")
+                    ok, ip, info = eng.test_proxy_url(url, timeout=20)
+                    pesan = (f"Tes proxy OK ({s['proxy_host']}:"
+                             f"{s['proxy_port']}), IP keluar {ip}"
+                             if ok else f"Tes proxy GAGAL: {info}")
             elif path == "/api/export":
                 if not reauth: return self._kirim(403, json.dumps({"pesan":"password salah"}))
                 ENGINE.store.log("Export semua akun dari dashboard.", "sistem")

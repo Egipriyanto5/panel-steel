@@ -4,7 +4,7 @@ Panel tugas pr.social (follow + like) model Kernel: aksi Instagram
 dijalankan di **Steel cloud browser**, bukan instagrapi dan bukan
 browser di VPS. Tiap akun punya profile Steel sendiri
 (`persistProfile` + `profileId` per akun), proxy sticky per akun
-(kalau proxy dinyalakan), session Steel timeout 15 menit dan selalu
+(wajib, akun tidak jalan tanpa proxy), session Steel timeout 15 menit dan selalu
 di-release sesudah aksi.
 
 Aturan main sama seperti Panel Tugas:
@@ -64,7 +64,7 @@ Isi sendiri di dashboard:
 Key tersimpan lokal di `data/state.json` di VPS ini saja
 (permission 600), tidak masuk log dan tidak masuk zip.
 
-## Setting proxy (opsional)
+## Setting proxy (wajib)
 
 Di menu Setting yang sama: centang **Proxy NYALA**, isi host, port,
 username, dan kotak:
@@ -73,11 +73,21 @@ username, dan kotak:
 <<< ISI PASSWORD PROXY DI SINI >>>
 ```
 
-Tiap akun otomatis dapat username sticky sendiri
-(`;sessid.<hash>;sessttl.60`) dan dikirim ke Steel sebagai
-`proxyUrl`, jadi IP keluar per akun stabil ±60 menit dan beda
-antar akun. Kalau proxy nyala tapi belum lengkap, akun **tidak
-boleh jalan** (tidak diam-diam jalan tanpa proxy).
+DataImpulse: host **`gw.dataimpulse.com`**, port **`823`** — port
+10000 dari setting/backup lama otomatis dibetulkan ke 823 (sticky
+panel ini lewat `sessid` di port 823, bukan mode sticky-per-port
+10000-20000). Username isi login dasar saja (boleh
+`login__cr.id`); tiap akun otomatis dapat username sticky sendiri
+(`__sessid.<hash>;sessttl.60`, atau `;sessid.…` kalau sudah ada
+targeting `__cr.…`) dan dikirim ke Steel sebagai `proxyUrl`, jadi
+IP keluar per akun stabil ±60 menit dan beda antar akun.
+
+Proxy **dites sebelum tiap session Steel dibuat** (dan sebelum
+claim tugas). Tes gagal → panel ganti IP (sessid baru) dan tes
+lagi maks 3x; `Proxy failed` di dalam session Steel → ganti IP
+lalu ulangi aksi yang sama. Proxy mati/belum lengkap/gagal terus =
+akun **tidak jalan** dan session tidak dibuat (tidak diam-diam
+jalan tanpa proxy).
 
 ## Tambah akun
 
@@ -184,7 +194,8 @@ sesudah sync, lengkap burn rate + alert sisa menipis.
 dalam 1 jam cuma log INFO CIRCUIT, fleet tidak ditahan dan jalan
 terus; sisa circuit/canary versi lama dibersihkan saat start),
 attempt budget fleet/jam,
-stagger restart 20 detik/akun, paralel bebas ikut Setting
+tanpa jeda start (JALANKAN SEMUA = semua akun jalan bareng
+seketika), paralel bebas ikut Setting
 (tanpa hard cap, default 3; isi sebesar jumlah akun biar semua
 akun jalan bareng),
 lock anti-dobel akun di `/tmp/prsocial-account-locks` (panel lama

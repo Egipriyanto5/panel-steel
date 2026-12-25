@@ -4,7 +4,8 @@ Alur per aksi:
 1. POST https://api.steel.dev/v1/sessions
    header Steel-Api-Key: <diisi Egi di Setting, tidak dilog>
    body persistProfile=true, profileId per akun (kalau sudah ada),
-   proxyUrl sticky per akun (kalau proxy nyala), timeout 900000 (15 mnt)
+   proxyUrl sticky per akun WAJIB (proxy mati/belum lengkap =
+   session tidak dibuat), timeout 900000 (15 mnt)
 2. Playwright connect_over_cdp(websocketUrl dari respons)
 3. Inject cookie sessionid IG ke context (profile Steel menyimpan
    cookie sesudah release; inject ulang tiap session supaya
@@ -18,8 +19,9 @@ import time
 
 import requests
 
-from engine import STEEL_BASE, classify_key_error, classify_page, \
-    ds_user_id_from_sessionid, steel_payload
+from engine import STEEL_BASE, ProxyError, classify_key_error, \
+    classify_page, ds_user_id_from_sessionid, is_proxy_error, \
+    steel_payload
 
 
 class SteelError(Exception):
@@ -173,8 +175,27 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                            else browser.new_context())
                 _inject_cookies(context, account)
                 page = context.pages[0] if context.pages else context.new_page()
-                page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                try:
+                    page.goto(url, wait_until="domcontentloaded",
+                              timeout=60000)
+                except Exception as e:
+                    teks = f"{type(e).__name__}: {e}"
+                    if is_proxy_error(teks):
+                        # Aksi IG belum terjadi: aman ganti IP + ulangi.
+                        return selesai({"status": "macet",
+                                "proxy_failed": True,
+                                "info": f"proxy failed saat buka IG: "
+                                        f"{teks[:140]}",
+                                "profile_id": profile_id})
+                    raise
                 page.wait_for_timeout(random.randint(2500, 4500))
+                if "chrome-error" in (page.url or "") or \
+                        is_proxy_error(_page_text(page)):
+                    return selesai({"status": "macet",
+                            "proxy_failed": True,
+                            "info": "proxy failed di session Steel "
+                                    f"(halaman error browser {page.url[:60]})",
+                            "profile_id": profile_id})
                 _dismiss_dialogs(page)
                 status = classify_page(_page_text(page), page.url)
                 if status != "ok":
@@ -210,12 +231,20 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                     browser.close()
                 except Exception:
                     pass
+    except ProxyError as e:
+        # Proxy wajib tapi mati/belum lengkap: session tidak dibuat.
+        return selesai({"status": "macet", "info": str(e), "profile_id": "",
+                        "proxy_failed": True})
     except SteelError as e:
         return selesai({"status": "macet", "info": str(e), "profile_id": "",
                         "steel_create_failed": True,
+                        "proxy_failed": is_proxy_error(str(e)),
                         "key_error": e.key_error})
     except Exception as e:
         teks = f"{type(e).__name__}: {e}"
+        if is_proxy_error(teks):
+            return selesai({"status": "macet", "proxy_failed": True,
+                    "info": teks[:200], "profile_id": ""})
         status = classify_page(teks)
         return selesai({"status": status if status != "ok" else "macet",
                 "info": teks[:200], "profile_id": ""})

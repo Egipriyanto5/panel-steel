@@ -85,9 +85,60 @@ class TestProxyDanSteel(unittest.TestCase):
 
     def test_proxy_mati_atau_belum_lengkap(self):
         self.assertIsNone(eng.proxy_url({"proxy_on": False}, "x"))
+        # Proxy wajib: mati pun dianggap kurang, akun tidak jalan.
+        self.assertTrue(eng.proxy_missing({"proxy_on": False}))
         s = dict(self.SETTING, proxy_pass="")
         self.assertIsNone(eng.proxy_url(s, "x"))
         self.assertTrue(eng.proxy_missing(s))
+
+    def test_sticky_format_dataimpulse(self):
+        # Login polos: blok parameter dibuka '__'.
+        u = eng.sticky_user("login123", "AkunSatu")
+        self.assertTrue(u.startswith("login123__sessid."))
+        self.assertTrue(u.endswith(";sessttl.60"))
+        # Targeting dipertahankan, sessid nempel pakai ';'.
+        u = eng.sticky_user("login123__cr.it,tw", "AkunSatu")
+        self.assertTrue(u.startswith("login123__cr.it,tw;sessid."))
+        # Sessid/sessttl lama diganti punya panel, targeting tetap.
+        u = eng.sticky_user(
+            "login123__cr.id;city.jakarta;sessid.lama;sessttl.30",
+            "AkunSatu")
+        self.assertIn("__cr.id;city.jakarta;sessid.", u)
+        self.assertNotIn("lama", u)
+        self.assertEqual(u.count("sessid."), 1)
+        self.assertEqual(u.count("sessttl."), 1)
+        # Parameter tanpa '__' dibetulkan.
+        u = eng.sticky_user("login123;sessid.lama", "AkunSatu")
+        self.assertTrue(u.startswith("login123__sessid."))
+        # Koma targeting tidak di-encode di URL proxy.
+        url = eng.proxy_url(self.SETTING, "AkunSatu")
+        self.assertIn("__cr.it,tw;sessid.", url)
+        self.assertNotIn("%2C", url)
+        self.assertNotIn("%3B", url)
+
+    def test_dataimpulse_port_10000_dibetulkan_823(self):
+        s = dict(self.SETTING, proxy_host="gw.dataimpulse.com",
+                 proxy_port=10000, proxy_user="login123")
+        url = eng.proxy_url(s, "AkunSatu")
+        self.assertTrue(url.endswith("@gw.dataimpulse.com:823"))
+        self.assertTrue(eng.normalize_proxy_settings(s))
+        self.assertEqual((s["proxy_host"], s["proxy_port"]),
+                         ("gw.dataimpulse.com", 823))
+        # Host ditempel sebagai URL host:port juga dibersihkan.
+        s = dict(self.SETTING,
+                 proxy_host="http://gw.dataimpulse.com:10000",
+                 proxy_port=10000, proxy_user="login123")
+        eng.normalize_proxy_settings(s)
+        self.assertEqual((s["proxy_host"], s["proxy_port"]),
+                         ("gw.dataimpulse.com", 823))
+        # Host bukan DataImpulse: port pilihan sendiri dipertahankan.
+        s = dict(self.SETTING, proxy_host="proxy.example.com",
+                 proxy_port=10000)
+        eng.normalize_proxy_settings(s)
+        self.assertEqual(s["proxy_port"], 10000)
+        pub = eng.public_settings(dict(self.SETTING,
+            proxy_host="gw.dataimpulse.com", proxy_port=10000))
+        self.assertEqual(pub["proxy_port"], 823)
 
     def test_steel_payload(self):
         akun = {"nama": "AkunSatu", "steel_profile_id": "", "proxy_salt": 0}
@@ -97,9 +148,108 @@ class TestProxyDanSteel(unittest.TestCase):
         self.assertNotIn("profileId", body)             # session pertama
         self.assertTrue(body["proxyUrl"].startswith("http://"))
         akun["steel_profile_id"] = "uuid-profile"
-        body = eng.steel_payload(akun, {"proxy_on": False})
+        body = eng.steel_payload(akun, self.SETTING)
         self.assertEqual(body["profileId"], "uuid-profile")
-        self.assertNotIn("proxyUrl", body)
+        # Tanpa proxy session TIDAK dibuat (fail-closed total).
+        with self.assertRaises(eng.ProxyError):
+            eng.steel_payload(akun, {"proxy_on": False})
+        with self.assertRaises(eng.ProxyError):
+            eng.steel_payload(akun, dict(self.SETTING, proxy_pass=""))
+
+    def _engine_proxy(self, d):
+        st = eng.Store(d)
+        st.settings.update(self.SETTING)
+        st.settings["proxy_host"] = "gw.dataimpulse.com"
+        st.settings["proxy_port"] = 10000
+        e = eng.Engine.__new__(eng.Engine); e.store = st
+        import threading
+        e.lock = threading.Lock(); e.running = {}; e.status = {}
+        e.tambah_keys("steel-key-proxy-rahasia")
+        a = eng.new_account("akun1")
+        a.update(sessionid="s", cookie_token="t", cookie_kd="k")
+        st.accounts = [a]; st.save()
+        return e, st, a
+
+    def test_tes_proxy_gagal_ganti_ip_lalu_ok(self):
+        from unittest import mock
+        class Resp:
+            def __init__(self, code, text=""):
+                self.status_code, self.text = code, text
+        with tempfile.TemporaryDirectory() as d:
+            e, st, a = self._engine_proxy(d)
+            urls = []
+            def fake_get(url, proxies=None, timeout=None):
+                urls.append(proxies["https"])
+                if len(urls) < 3:
+                    raise ConnectionError("proxy gagal")
+                return Resp(200, "203.0.113.9")
+            with mock.patch.object(eng.requests, "get", fake_get):
+                ok, ip, info = e.test_proxy(a)
+            self.assertTrue(ok); self.assertEqual(ip, "203.0.113.9")
+            self.assertEqual(len(urls), 3)
+            self.assertEqual(a["proxy_salt"], 2)  # 2x ganti IP
+            self.assertTrue(all(u.endswith(":823") for u in urls))
+            self.assertEqual(len(set(urls)), 3)   # sessid beda tiap IP
+            self.assertNotIn("rahasia", json.dumps(st.events))
+            # 407 password salah: tidak retry ganti IP.
+            a["proxy_salt"] = 0; urls.clear()
+            with mock.patch.object(eng.requests, "get",
+                                   lambda *x, **k: Resp(407)):
+                ok, ip, info = e.test_proxy(a)
+            self.assertFalse(ok); self.assertIn("407", info)
+            self.assertEqual(a["proxy_salt"], 0)
+
+    def test_proxy_failed_di_session_ganti_ip_retry(self):
+        with tempfile.TemporaryDirectory() as d:
+            e, st, a = self._engine_proxy(d)
+            e.test_proxy = lambda akun, attempts=3: (True, "203.0.113.9", "")
+            panggilan = []
+            def fn(key):
+                panggilan.append(key)
+                if len(panggilan) == 1:
+                    return {"status": "macet", "proxy_failed": True,
+                            "info": "proxy failed di session Steel",
+                            "profile_id": "p1", "cost_usd": 0.01,
+                            "session_id": "sess-gagal"}
+                return {"status": "ok", "info": "klik follow",
+                        "profile_id": "p1", "cost_usd": 0.01,
+                        "session_id": "sess-ok"}
+            hasil = e._jalankan_steel(a, "follow", fn)
+            self.assertEqual(hasil["status"], "ok")
+            self.assertEqual(len(panggilan), 2)
+            self.assertEqual(a["proxy_salt"], 1)
+            # Proxy tidak lolos tes: fn/session tidak pernah dibuat.
+            e.test_proxy = lambda akun, attempts=3: (
+                False, "", "proxy tidak nyambung")
+            hasil = e._jalankan_steel(a, "follow", fn)
+            self.assertTrue(hasil["proxy_failed"])
+            self.assertEqual(len(panggilan), 2)
+
+    def test_start_tanpa_proxy_ditolak_dan_tanpa_jeda(self):
+        import threading
+        with tempfile.TemporaryDirectory() as d:
+            e, st, a = self._engine_proxy(d)
+            st.settings["proxy_on"] = False
+            pesan = e.start("akun1")
+            self.assertIn("tidak jalan tanpa proxy", pesan)
+            self.assertEqual(e.running, {})
+            # Proxy lengkap: semua akun jalan bareng seketika.
+            st.settings["proxy_on"] = True
+            for nama in ("akun2", "akun3"):
+                x = eng.new_account(nama)
+                x.update(sessionid="s", cookie_token="t", cookie_kd="k")
+                st.accounts.append(x)
+            mulai, selesai = [], threading.Event()
+            def worker_palsu(akun, stop):
+                mulai.append(akun["nama"])
+                if len(mulai) == 3:
+                    selesai.set()
+            e._worker = worker_palsu
+            pesan = e.start_all()
+            self.assertEqual(pesan.count("JALAN."), 3)
+            self.assertNotIn("detik", pesan)
+            self.assertTrue(selesai.wait(5))
+            self.assertEqual(sorted(mulai), ["akun1", "akun2", "akun3"])
 
 
 class TestPrSocial(unittest.TestCase):
@@ -213,7 +363,9 @@ class TestImportAktifPanelTugas(unittest.TestCase):
             e=eng.Engine.__new__(eng.Engine); e.store=st; e.running={}; e.status={}
             teks=json.dumps({"app":"panel-steel","version":2,
               "kind":"akun-aktif-dari-panel-tugas",
-              "settings":{"paralel":5,"proxy_pass":"JANGAN"},
+              "settings":{"paralel":5,"proxy_pass":"JANGAN",
+                          "proxy_host":"gw.dataimpulse.com",
+                          "proxy_port":10000},
               "accounts":[{"nama":"aktif1","sessionid":"s1","cookie_token":"t",
                            "cookie_kd":"k","balance":0.05,"approved":10,"review":2},
                           {"nama":"aktif2","sessionid":"s2","cookie_token":"t",
@@ -226,6 +378,8 @@ class TestImportAktifPanelTugas(unittest.TestCase):
             self.assertEqual(eng.account_tab(a),"akun")
             self.assertEqual(st.settings["steel_api_key"],"LAMA")
             self.assertNotEqual(st.settings.get("proxy_pass"),"JANGAN")
+            # Backup lama DataImpulse port 10000 sembuh ke 823.
+            self.assertEqual(st.settings["proxy_port"],823)
             ps=e.public_status()
             self.assertIn("siap_wd",ps["stats"]); self.assertIn("jeda",ps["stats"])
 
