@@ -187,3 +187,13 @@ lock anti-dobel akun di `/tmp/prsocial-account-locks` (panel lama
 belum membaca lock ini), login dashboard rate-limit + audit,
 header keamanan. HTTPS tetap lewat reverse proxy/Tailscale/SSH
 tunnel — HTTP publik tidak terenkripsi.
+
+**Bukti video Steel:** session ID tiap tugas/health/recheck disimpan
+(sukses maupun error: Feedback/Suspend/429/sesi mati/macet). Card
+akun menampilkan link **🎬 Session terakhir** dan **🎬 Bukti error
+terakhir** (error tidak ketimpa sukses berikutnya); tab **Riwayat**
+menampilkan tabel Session Steel terakhir + link bukti di tiap event.
+Link mengarah ke `https://app.steel.dev/sessions/<session-id>` —
+replay video session itu di dashboard Steel (login Steel Egi).
+Gagal buat session (kredit habis dsb, belum ada session) tidak
+menimpa bukti terakhir.

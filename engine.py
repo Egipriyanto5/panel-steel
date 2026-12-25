@@ -31,6 +31,7 @@ import requests
 
 BASE = "https://pr.social"
 STEEL_BASE = "https://api.steel.dev"
+STEEL_APP_BASE = "https://app.steel.dev"
 STEEL_TIMEOUT_MS = 15 * 60 * 1000  # timeout session Steel: 15 menit
 UA = ("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36")
@@ -221,6 +222,19 @@ _KEY_COOLDOWN = re.compile(
     r"|session limit", re.I)
 _KEY_INVALID = re.compile(
     r"invalid api key|unauthorized|authentication|\b401\b|\b403\b", re.I)
+
+
+def clean_steel_session_id(v):
+    """ID session Steel (UUID) saja; tolak karakter path/URL supaya
+    link bukti video tidak bisa disisipi alamat lain."""
+    s = str(v or "").strip()
+    return s if re.fullmatch(r"[A-Za-z0-9_-]{4,64}", s) else ""
+
+
+def steel_session_url(v):
+    """Link bukti video/replay session di dashboard Steel."""
+    sid = clean_steel_session_id(v)
+    return f"{STEEL_APP_BASE}/sessions/{sid}" if sid else ""
 
 
 def classify_key_error(text):
@@ -701,8 +715,9 @@ class Store:
             os.chmod(tmp, 0o600)
             os.replace(tmp, self.path)
 
-    def log(self, teks, cat=""):
+    def log(self, teks, cat="", steel_session_id="", account=""):
         # Pemanggil wajib tidak memasukkan secret ke teks log.
+        # steel_session_id = bukti video Steel, aman ditampilkan.
         if not cat:
             t = str(teks).lower()
             cat = ("wd" if " wd " in t or t.startswith("wd") else
@@ -712,9 +727,13 @@ class Store:
                    "sukses" if " ok," in t or "bersih" in t else
                    "error" if any(w in t for w in ("gagal", "macet", "429", "error")) else
                    "sistem")
+        sid = clean_steel_session_id(steel_session_id)
         with self.lock:
-            self.events.append({"time": int(time.time()), "cat": cat,
-                                "text": str(teks)[:300]})
+            self.events.append({
+                "time": int(time.time()), "cat": cat,
+                "text": str(teks)[:300], "account": str(account or "")[:40],
+                "steel_session_id": sid,
+                "steel_session_url": steel_session_url(sid)})
             self.events = self.events[-500:]
         print(teks, flush=True)
 
@@ -729,6 +748,12 @@ def new_account(nama):
     return {"nama": nama, "sessionid": "", "cookie_door": "new",
             "cookie_token": "", "cookie_kd": "", "account_id": 0,
             "steel_profile_id": "", "proxy_salt": 0, "proxy_ip": "", "proxy_ip_time": 0, "proxy_ip_salt": 0,
+            # Bukti video Steel: session terakhir + error terakhir
+            # (error tidak ketimpa sukses berikutnya).
+            "last_steel_session_id": "", "last_steel_session_at": 0,
+            "last_steel_status": "", "last_steel_action": "",
+            "last_error_steel_session_id": "",
+            "last_error_steel_session_at": 0, "last_error_info": "",
             "history": [], "queue": [], "claimed": [],
             "balance": -1, "balance_time": 0, "approved": -1, "review": -1,
             "sesi_mati": False, "feedback_until": 0, "feedback_count": 0,
@@ -1229,8 +1254,20 @@ class Engine:
         return "API key direset sehat (pakai lagi dari urutan stok)."
 
     def _record_usage(self, key_row, a, hasil, action):
+        """Catat tiap session Steel (sukses/error) + bukti videonya.
+        Gagal buat session (tanpa ID) tidak menimpa bukti terakhir."""
         cost = float(hasil.get("cost_usd") or 0)
+        sid = clean_steel_session_id(hasil.get("session_id"))
         with self.store.lock:
+            if sid:
+                a["last_steel_session_id"] = sid
+                a["last_steel_session_at"] = int(time.time())
+                a["last_steel_status"] = hasil.get("status") or ""
+                a["last_steel_action"] = action
+                if hasil.get("status") != "ok":
+                    a["last_error_steel_session_id"] = sid
+                    a["last_error_steel_session_at"] = int(time.time())
+                    a["last_error_info"] = str(hasil.get("info") or "")[:200]
             key_row["usage_usd"] = round(float(key_row.get("usage_usd") or 0) + cost, 4)
             key_row["sessions"] = int(key_row.get("sessions") or 0) + 1
             key_row["last_used"] = time.time()
@@ -1243,8 +1280,9 @@ class Engine:
                 "action": action, "ok": hasil.get("status") == "ok",
                 "status": hasil.get("status") or "",
                 "credits_used": hasil.get("credits_used"),
-                "cost_usd": cost,
-                "session_id": str(hasil.get("session_id") or "")[:40]})
+                "cost_usd": cost, "info": str(hasil.get("info") or "")[:200],
+                "session_id": sid,
+                "steel_session_url": steel_session_url(sid)})
             self.store.steel_usage = self.store.steel_usage[-5000:]
             ensure_key_pool(self.store.settings)
             self.store.save()
@@ -1320,7 +1358,7 @@ class Engine:
                     "sistem")
             self.store.save()
 
-    def _parkir(self, a, hasil, info):
+    def _parkir(self, a, hasil, info, steel_session_id=""):
         self._catat_incident(a, hasil)
         now = time.time()
         if hasil == "feedback":
@@ -1329,23 +1367,35 @@ class Engine:
             a["feedback_until"] = now + cd
             a["feedback_info"] = str(info)[:200]
             self.store.log(f"[{a['nama']}] FEEDBACK, berhenti total "
-                           f"{cd // 3600} jam lalu recheck 1x. {info[:120]}")
+                           f"{cd // 3600} jam lalu recheck 1x. {info[:120]}",
+                           steel_session_id=steel_session_id,
+                           account=a["nama"])
         elif hasil == "suspend":
             a["suspend_recheck_at"] = now + SUSPEND_RECHECK
             a["suspend_info"] = str(info)[:200]
             self.store.log(f"[{a['nama']}] SUSPEND, berhenti total, "
-                           f"recheck 1 jam lagi. {info[:120]}")
+                           f"recheck 1 jam lagi. {info[:120]}",
+                           steel_session_id=steel_session_id,
+                           account=a["nama"])
         elif hasil == "rate_limit":
             a["rest_until"] = now + RATE_LIMIT_REST
             a["rest_info"] = "429 Too Many Requests (bukan suspend)"
-            self.store.log(f"[{a['nama']}] 429, istirahat 6 jam (bukan suspend).")
+            self.store.log(f"[{a['nama']}] 429, istirahat 6 jam (bukan suspend).",
+                           steel_session_id=steel_session_id,
+                           account=a["nama"])
         elif hasil == "please_wait":
             a["rest_until"] = now + PLEASE_WAIT_REST
             a["rest_info"] = "Please wait a few minutes"
+            self.store.log(f"[{a['nama']}] PLEASE WAIT, istirahat 1 jam. "
+                           f"{str(info)[:120]}",
+                           steel_session_id=steel_session_id,
+                           account=a["nama"])
         elif hasil == "login":
             a["sesi_mati"] = True
             self.store.log(f"[{a['nama']}] SESI MATI, perbaiki sessionid "
-                           "lewat Tambah/Perbaiki Akun.")
+                           "lewat Tambah/Perbaiki Akun.",
+                           steel_session_id=steel_session_id,
+                           account=a["nama"])
         self.store.save()
 
     def _worker(self, a, stop):
@@ -1425,15 +1475,20 @@ class Engine:
             a["suspend_recheck_at"] = 0
             a["suspend_info"] = ""
             self.store.save()
-            self.store.log(f"[{a['nama']}] recheck suspend BERSIH, jalan lagi.")
+            self.store.log(f"[{a['nama']}] recheck suspend BERSIH, jalan lagi.",
+                           steel_session_id=hasil.get("session_id") or "",
+                           account=a["nama"])
             return True
         if hasil["status"] in ("suspend", "feedback", "login"):
-            self._parkir(a, hasil["status"], hasil.get("info") or "")
+            self._parkir(a, hasil["status"], hasil.get("info") or "",
+                         hasil.get("session_id") or "")
         else:
             a["suspend_recheck_at"] = time.time() + SUSPEND_RECHECK
             self.store.save()
             self.store.log(f"[{a['nama']}] recheck suspend belum bersih "
-                           f"({hasil['status']}), coba 1 jam lagi.")
+                           f"({hasil['status']}), coba 1 jam lagi.",
+                           steel_session_id=hasil.get("session_id") or "",
+                           account=a["nama"])
         return False
 
     def _satu_tugas(self, a, stop):
@@ -1522,9 +1577,15 @@ class Engine:
                 if hasil.get("profile_id"):
                     a["steel_profile_id"] = hasil["profile_id"]
                 if hasil["status"] != "ok":
-                    self._parkir(a, hasil["status"], hasil.get("info") or "")
+                    self._parkir(a, hasil["status"], hasil.get("info") or "",
+                                 hasil.get("session_id") or "")
                     if hasil["status"] == "macet":
                         self._set_status(nama, "macet", hasil.get("info") or "")
+                        self.store.log(
+                            f"[{nama}] {tugas['action']} {target} MACET: "
+                            f"{str(hasil.get('info') or '')[:160]}", "error",
+                            steel_session_id=hasil.get("session_id") or "",
+                            account=nama)
                     return True
                 # Sukses: feedback lama bersih (recheck lolos).
                 a["feedback_until"] = a["feedback_count"] = 0
@@ -1534,7 +1595,9 @@ class Engine:
                     a["queue"].append(tid)
                 self.store.save()
                 self.store.log(f"[{nama}] {tugas['action']} {target} OK, "
-                               f"tugas {tid} masuk antrean verifikasi.")
+                               f"tugas {tid} masuk antrean verifikasi.",
+                               steel_session_id=hasil.get("session_id") or "",
+                               account=nama)
                 try:
                     self.pr.fetch_wallet(a)
                     self.store.save()
@@ -1601,6 +1664,20 @@ class Engine:
                 "feedback_until": a.get("feedback_until") or 0,
                 "suspend_recheck_at": a.get("suspend_recheck_at") or 0,
                 "profile_set": bool(a.get("steel_profile_id")),
+                "last_steel_session_id": clean_steel_session_id(
+                    a.get("last_steel_session_id")),
+                "last_steel_session_url": steel_session_url(
+                    a.get("last_steel_session_id")),
+                "last_steel_session_at": a.get("last_steel_session_at") or 0,
+                "last_steel_status": a.get("last_steel_status") or "",
+                "last_steel_action": a.get("last_steel_action") or "",
+                "last_error_steel_session_id": clean_steel_session_id(
+                    a.get("last_error_steel_session_id")),
+                "last_error_steel_session_url": steel_session_url(
+                    a.get("last_error_steel_session_id")),
+                "last_error_steel_session_at":
+                    a.get("last_error_steel_session_at") or 0,
+                "last_error_info": a.get("last_error_info") or "",
                 "proxy_ip": proxy_ip_cache(a,now),
                 "proxy_on": bool(self.store.settings.get("proxy_on")),
                 "feedback_count": a.get("feedback_count") or 0,
@@ -1615,9 +1692,28 @@ class Engine:
                "siap_wd":sum(1 for x in akun if x["siap_wd"]),
                "running":bool(self.running),
                "saldo":round(sum(x["balance"] for x in akun if (x["balance"] or 0)>0),4)}
+        events = []
+        for e in reversed(self.store.events[-200:]):
+            e = dict(e)
+            sid = clean_steel_session_id(e.get("steel_session_id"))
+            e["steel_session_id"] = sid
+            e["steel_session_url"] = steel_session_url(sid)
+            events.append(e)
+        # Semua session Steel tercatat (tiap tugas/health/recheck),
+        # terbaru dulu — linknya bukti video di app.steel.dev.
+        steel_sessions = []
+        for u in reversed(self.store.steel_usage[-100:]):
+            sid = clean_steel_session_id(u.get("session_id"))
+            steel_sessions.append({
+                "time": u.get("time") or 0, "account": u.get("account") or "",
+                "action": u.get("action") or "", "ok": bool(u.get("ok")),
+                "status": u.get("status") or "",
+                "info": u.get("info") or "",
+                "cost_usd": u.get("cost_usd") or 0,
+                "session_id": sid, "steel_session_url": steel_session_url(sid)})
         return {"settings": public_settings(self.store.settings),"stats":stats,
                 "accounts": akun, "biaya": biaya_summary(self.store, now),
                 "circuit_until": self.store.settings.get("circuit_until") or 0,
                 "wd_log": list(reversed(self.store.wd_log[-100:])),
-                "events": list(reversed(self.store.events[-200:])),
+                "events": events, "steel_sessions": steel_sessions,
                 "now": now}

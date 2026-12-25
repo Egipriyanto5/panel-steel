@@ -87,7 +87,8 @@ select{width:auto}.search{flex:1 1 220px}.search input{margin:0}
 .progress i{display:block;height:100%;background:linear-gradient(90deg,#159a73,var(--mint))}
 .progress-label{display:flex;justify-content:space-between;color:var(--muted);font-size:11.5px;margin:0 0 7px}
 .ip{display:flex;gap:8px;flex-wrap:wrap;margin-top:13px;color:var(--muted);font-size:12px}
-.ip span{padding:6px 8px;border:1px solid var(--line);border-radius:999px}
+.ip span,.ip a{padding:6px 8px;border:1px solid var(--line);border-radius:999px}
+.ip a,.bukti{color:#7ff0c8;text-decoration:none;font-weight:800}.ip a:hover,.bukti:hover{text-decoration:underline}
 .actions{display:flex;gap:7px;flex-wrap:wrap;margin-top:15px}.actions .btn{flex:1}
 .table-wrap{overflow:auto}.table{width:100%;border-collapse:collapse;min-width:720px}
 .table th,.table td{padding:12px 14px;border-bottom:1px solid var(--line);text-align:left;font-size:13px}
@@ -134,6 +135,7 @@ let impFile=null,impStatus="",impErr=false,impBusy=false,impPct=-1;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>\"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 const uang=v=>"$"+Number(v||0).toFixed(4);
+const bukti=(url,id,label)=>url?`<a class="bukti" href="${esc(url)}" target="_blank" rel="noopener">🎬 ${label||"Bukti video Steel"}${id?" "+esc(String(id).slice(0,8)):""}</a>`:"";
 async function api(path,body){const r=await fetch(path,{method:body?"POST":"GET",
  headers:{"Content-Type":"application/json","X-CSRF":csrf},body:body?JSON.stringify(body):undefined});
  const j=await r.json().catch(()=>({}));if(j.csrf)csrf=j.csrf;
@@ -158,7 +160,9 @@ function kartu(a){const[cc,bc]=kelas(a),max=data.settings.max_hari||240;
  <div class="progress-label"><span>Pemakaian cap harian</span><span>${Math.round(pct)}%</span></div>
  <div class="progress"><i style="width:${pct}%"></i></div>
  <div class="ip"><span>🌐 IP proxy: ${a.proxy_ip?esc(a.proxy_ip):(a.proxy_on?"belum dicek":"proxy mati")}</span>
- <span>◈ profile Steel ${a.profile_set?"tersimpan":"belum"}</span></div>
+ <span>◈ profile Steel ${a.profile_set?"tersimpan":"belum"}</span>
+ ${a.last_steel_session_url?bukti(a.last_steel_session_url,a.last_steel_session_id,"Session terakhir"):""}
+ ${a.last_error_steel_session_url&&a.last_error_steel_session_id!==a.last_steel_session_id?bukti(a.last_error_steel_session_url,a.last_error_steel_session_id,"Bukti error terakhir"):""}</div>
  ${a.info?`<p class="warn">! ${esc(a.info)}${sisa(a.feedback_until||a.suspend_recheck_at||a.rest_until)}</p>`:""}
  <div class="actions">${a.running?`<button class="btn danger small" onclick="aksi('stop','${esc(a.nama)}')">■ Stop akun</button>`
   :`<button class="btn primary small" onclick="aksi('start','${esc(a.nama)}')">${a.tab==="akun"?"▶ Jalankan":"↻ Coba lagi"}</button>`}
@@ -276,8 +280,19 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   h=`<div class="chips" style="margin-bottom:12px">${cats.map(([k,n])=>{
    const c=k==="semua"?data.events.length:data.events.filter(e=>e.cat===k).length;
    return `<button class="chip ${histCat===k?"on":""}" onclick="histCat='${k}';gambar()">${n} ${c}</button>`;}).join("")}</div>
+  <div class="section-head"><div><h3>Session Steel terakhir</h3>
+  <p>Tiap tugas/health/recheck tercatat. Klik bukti video buat replay session di app.steel.dev (error ditandai merah).</p></div></div>
+  <div class="panel table-wrap" style="margin-bottom:16px"><table class="table"><thead><tr><th>Waktu</th><th>Akun</th><th>Aksi</th><th>Status</th><th>Session ID</th><th>Bukti</th></tr></thead><tbody>
+  ${(data.steel_sessions||[]).map(u=>`<tr><td>${u.time?new Date(u.time*1000).toLocaleString("id-ID"):"-"}</td>
+   <td>${esc(u.account)}</td><td>${esc(u.action)}</td>
+   <td><span class="badge ${u.ok?"green":"rose"}">${esc(u.status||(u.ok?"ok":"error"))}</span>${u.info?`<br><span class="kecil">${esc(u.info)}</span>`:""}</td>
+   <td><span class="kecil">${esc(u.session_id||"tidak ada (gagal buat session)")}</span></td>
+   <td>${bukti(u.steel_session_url,u.session_id)||"-"}</td></tr>`).join("")
+   ||'<tr><td colspan="6">Belum ada session Steel tercatat.</td></tr>'}
+  </tbody></table></div>
   <div class="panel">${list.map(e=>`<div class="event"><time>${new Date(e.time*1000).toLocaleString("id-ID")}</time>
-   <span class="badge blue">${esc(e.cat||"sistem")}</span> ${esc(e.text)}</div>`).join("")||'<div class="empty">Tidak ada riwayat.</div>'}</div>`;
+   <span class="badge blue">${esc(e.cat||"sistem")}</span> ${esc(e.text)}
+   ${e.steel_session_url?" "+bukti(e.steel_session_url,e.steel_session_id):""}</div>`).join("")||'<div class="empty">Tidak ada riwayat.</div>'}</div>`;
  }else{
   h=`<div class="form-grid">
   <article class="panel form-card"><h3>Tambah / perbaiki akun</h3>

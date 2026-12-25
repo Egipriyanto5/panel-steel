@@ -317,6 +317,59 @@ class TestAutoWd(unittest.TestCase):
             self.assertEqual(len(e.store.wd_log), 1)  # log tidak spam
 
 
+class TestBuktiVideoSteel(unittest.TestCase):
+    def test_url_dan_id_jahat_ditolak(self):
+        sid = "b22e3681-1234-4abc-9def-0123456789ab"
+        self.assertEqual(eng.steel_session_url(sid),
+                         f"https://app.steel.dev/sessions/{sid}")
+        for jahat in ("../etc", "abc/def", "https://evil.example/x",
+                      "a b", "", None):
+            self.assertEqual(eng.steel_session_url(jahat), "")
+
+    def test_error_tersimpan_sukses_tidak_menimpa_bukti_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            st = eng.Store(d)
+            e = eng.Engine.__new__(eng.Engine); e.store = st
+            e.running, e.status = {}, {}
+            e.tambah_keys("steel-key-bukti-rahasia")
+            a = eng.new_account("akun1"); st.accounts.append(a)
+            err = "aaaaaaaa-1111-4111-8111-111111111111"
+            ok = "bbbbbbbb-2222-4222-8222-222222222222"
+            hasil = e._steel_rotasi(a, "follow", lambda k: {
+                "status": "suspend", "info": "challenge_required",
+                "profile_id": "p1", "cost_usd": 0.01, "session_id": err})
+            e._parkir(a, hasil["status"], hasil["info"],
+                      hasil.get("session_id") or "")
+            self.assertEqual(a["last_error_steel_session_id"], err)
+            # Sukses berikutnya: session terakhir berubah, bukti error tetap.
+            e._steel_rotasi(a, "follow", lambda k: {
+                "status": "ok", "info": "klik follow", "profile_id": "p1",
+                "cost_usd": 0.01, "session_id": ok})
+            self.assertEqual(a["last_steel_session_id"], ok)
+            self.assertEqual(a["last_error_steel_session_id"], err)
+            # Gagal buat session (tanpa ID) tidak menimpa bukti.
+            e._steel_rotasi(a, "follow", lambda k: {
+                "status": "macet", "info": "insufficient_funds",
+                "steel_create_failed": True, "key_error": "habis",
+                "profile_id": "", "cost_usd": 0})
+            self.assertEqual(a["last_steel_session_id"], ok)
+            ps = e.public_status()
+            card = ps["accounts"][0]
+            self.assertEqual(card["last_steel_session_url"],
+                             f"https://app.steel.dev/sessions/{ok}")
+            self.assertEqual(card["last_error_steel_session_url"],
+                             f"https://app.steel.dev/sessions/{err}")
+            # Riwayat: event suspend + daftar session bawa link bukti.
+            ev = [x for x in ps["events"]
+                  if x["steel_session_id"] == err]
+            self.assertTrue(ev and ev[0]["steel_session_url"].endswith(err))
+            sess = {u["session_id"]: u for u in ps["steel_sessions"]}
+            self.assertFalse(sess[err]["ok"])
+            self.assertTrue(sess[ok]["ok"])
+            self.assertTrue(sess[err]["steel_session_url"].endswith(err))
+            self.assertNotIn("steel-key-bukti-rahasia", json.dumps(ps))
+
+
 class TestRotasiApiKey(unittest.TestCase):
     def _engine(self, d, n=12):
         st = eng.Store(d)
