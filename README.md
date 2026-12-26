@@ -1,5 +1,8 @@
 # Panel Steel
 
+> **Simpel (26 Des 2026): circuit breaker + canary DIHAPUS TOTAL.** Semua akun tab Akun jalan bareng (paralel maks 50, 10/key); incident suspend/feedback/429 tidak menahan fleet. Password hanya login awal.
+
+
 Panel tugas pr.social (follow + like) model Kernel: aksi Instagram
 dijalankan di **Steel cloud browser**, bukan instagrapi dan bukan
 browser di VPS. Tiap akun punya profile Steel sendiri

@@ -571,11 +571,10 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   <div class="balance-grid"><div class="mini"><span>Siap WD</span><b>${st.siap_wd} akun</b></div>
   <div class="mini"><span>Biaya Steel hari ini</span><b>${uang(b.hari_ini)}</b></div>
   <div class="mini"><span>Session Steel tercatat</span><b>${b.sessions}</b></div></div></article>
-  <article class="panel safety"><div class="eyebrow">Rem keamanan P0</div>
-  <h3 class="m60">${data.circuit_until&&data.circuit_until>Date.now()/1000?"Circuit breaker AKTIF":"Fleet terkendali"}</h3>
+  <article class="panel safety"><div class="eyebrow">Operasi</div>
+  <h3 class="m60">Semua akun jalan</h3>
   <div class="safety-list"><div><span>Paralel Steel (maks 50, 10/key)</span><b>${s.paralel}</b></div>
   <div><span>Attempt budget fleet/jam</span><b>${s.fleet_attempt_jam}</b></div>
-  <div><span>Circuit breaker</span><b>${data.circuit_until&&data.circuit_until>Date.now()/1000?"AKTIF"+sisa(data.circuit_until):"tidak aktif"}${data.canary_nama?" · canary "+esc(data.canary_nama):""}</b></div>
   <div><span>Stok API key sehat</span><b>${b.keys_sehat}/${b.keys.length}</b></div>
   <div><span>Lock akun bersama</span><b>${esc(data.lock_dir||"-")}</b></div></div>
   <p class="sub">Panel lama hanya ikut lock kalau PANEL_LOCK_DIR sama persis + user sama. Jangan dobel jalan manual.</p></article></div>

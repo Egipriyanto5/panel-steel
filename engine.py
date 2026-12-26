@@ -446,8 +446,7 @@ def normalize_settings(settings):
     for k in ("circuit_until","canary_until","wallet_sync_at"):
         settings[k]=max(0.0,_finite(settings.get(k),0.0))
     # Timestamp rem masa depan jauh tidak boleh deadlock selamanya.
-    settings["circuit_until"]=min(settings["circuit_until"],time.time()+48*3600)
-    settings["canary_until"]=min(settings["canary_until"],time.time()+48*3600)
+    settings["circuit_until"]=0; settings["canary_until"]=0; settings["canary_nama"]=""; settings["canary_attempts"]=0; settings["canary_failed"]=False; settings["canary_reserved"]=False; settings["canary_reserved_token"]=""
     if settings["wallet_sync_at"]>time.time()+300: settings["wallet_sync_at"]=0  # sync masa depan tidak dipercaya
     if not isinstance(settings.get("steel_budget_reserved"),dict): settings["steel_budget_reserved"]={}
     settings["steel_budget_reserved"]={str(k)[:40]:{"amount":max(0.0,_finite((v or {}).get("amount") if isinstance(v,dict) else v)),"time":_finite((v or {}).get("time") if isinstance(v,dict) else 0)} for k,v in settings["steel_budget_reserved"].items()}
@@ -1173,8 +1172,8 @@ def public_settings(settings):
         "fleet_attempt_jam": min(FLEET_ATTEMPT_JAM_HARD,int(settings.get("fleet_attempt_jam") or 500)), "fleet_attempt_hari": min(FLEET_ATTEMPT_HARI_HARD,int(settings.get("fleet_attempt_hari") or 5000)),
         "steel_per_key_cap": STEEL_PER_KEY_CAP,
         "steel_budget_usd": settings.get("steel_budget_usd") or 0,
-        "canary_attempts": settings.get("canary_attempts") or 0, "canary_failed": bool(settings.get("canary_failed")),
-        "circuit_until": settings.get("circuit_until") or 0, "paralel_hard_cap": PARALEL_HARD_CAP,
+        "canary_attempts": 0, "canary_failed": False,
+        "circuit_until": 0, "paralel_hard_cap": PARALEL_HARD_CAP,
         "proxy_on": bool(settings.get("proxy_on")),
         "proxy_host": _phost,
         "proxy_port": _pport or DATAIMPULSE_PORT,
@@ -1381,13 +1380,10 @@ class Store:
         ensure_key_pool(self.settings)
 
     def evaluasi_circuit(self, now=None):
-        now=time.time() if now is None else now
-        inc=sorted((float(i.get("time") or 0),canon_name(i.get("account"))) for i in self.incidents if isinstance(i,dict))
-        for t,_a in inc:
-            cluster=[x for x in inc if t <= x[0] < t+3600]
-            if len({x[1] for x in cluster})>=3:  # akun unik, bukan kejadian
-                self.settings["circuit_until"]=max(float(self.settings.get("circuit_until") or 0), cluster[-1][0]+CIRCUIT_REST)
-        return float(self.settings.get("circuit_until") or 0) > now
+        # Circuit/canary dihapus total (keputusan Egi): legacy state
+        # dibersihkan, incident tidak pernah menahan fleet.
+        self.settings.update(circuit_until=0,canary_nama="",canary_until=0,canary_attempts=0,canary_failed=False,canary_reserved=False,canary_reserved_token="")
+        return False
     def _valid_state(self,data):
         if not isinstance(data,dict): return False
         if not isinstance(data.get("accounts"),list) or not isinstance(data.get("settings"),dict): return False
@@ -2036,9 +2032,7 @@ class Engine:
 
     # ----- kontrol -----
     def _circuit_aktif(self, now=None):
-        now=time.time() if now is None else now
-        self.store.evaluasi_circuit(now)
-        return float(self.store.settings.get("circuit_until") or 0) > now
+        return False  # circuit breaker dihapus total
     def _ensure_runtime(self):
         if not hasattr(self,"_mutation_lock"): self._mutation_lock=threading.RLock()
         if not hasattr(self,"_quiesce_depth"): self._quiesce_depth=0
@@ -2077,9 +2071,7 @@ class Engine:
             self._manual_override.pop(canon_name(nama),None); return False
         return True
     def _is_canary(self,a,now=None):
-        now=time.time() if now is None else now
-        return (canon_name(self.store.settings.get("canary_nama"))==canon_name((a or {}).get("nama"))
-                and _finite(self.store.settings.get("canary_until"))>now)
+        return False  # canary dihapus total
     def _quiesce_lintas_aktif(self):
         """Quiesce proses lain: flock EX quiesce.lock sedang dipegang.
         Marker tidak pernah dihapus (unlink+recreate membuka celah)."""
@@ -2136,17 +2128,7 @@ class Engine:
         _sanitize_probe(a,now)
         _pp=valid_pending(a.get("pending_task"))
         _aman=bool(safe_resolve and _pp and _pp["state"]=="api_check" and pending_confirmed(_pp,a))
-        with self.store.lock:
-            circuit=self._circuit_aktif(now); canary=canon_name(self.store.settings.get("canary_nama")); until=float(self.store.settings.get("canary_until") or 0)
-            if canary and until>now:
-                if canary!=nama: return False
-                if self.store.settings.get("canary_failed") and not _aman: return False
-                if not self._sehat_canary(a,now) and not a.get("feedback_probe") and not _aman: return False
-                if int(self.store.settings.get("canary_attempts") or 0)>=1 and not (a.get("_canary_active") or _aman):
-                    return False
-                return True
-            if circuit and not _aman: return False
-            return True
+        return True
     def _quiesce(self,nama=None):
         """Context manager mutasi atomik: cegah start baru, bump
         generation semua/target worker, stop-and-wait. Worker lama
@@ -2247,37 +2229,9 @@ class Engine:
         except Exception:
             return False  # flock gagal = fail-closed
     def _release_canary_reservation(self,a):
-        """Gagal sebelum session Steel dibuat: reservasi canary dilepas
-        (tidak deadlock 24 jam), attempt budget tetap terhitung."""
-        if canon_name(self.store.settings.get("canary_nama"))!=canon_name(a["nama"]): return
-        with self.store.lock:
-            _tok=a.get("_canary_reserved_token"); _stok=str(self.store.settings.get("canary_reserved_token") or "")
-            _aktif=a.get("_canary_active")
-            _owner=bool(_tok and _stok and _tok==_stok) or bool(_aktif and not _stok and (not _tok or _aktif==_tok))
-            if not _owner: return  # reservasi milik worker/proses lain: jangan dilepas
-            if int(self.store.settings.get("canary_attempts") or 0)>=1 and a.get("_canary_active"):
-                # Session tidak pernah dibuat: konsumsi dibatalkan.
-                self.store.settings["canary_attempts"]=0; a.pop("_canary_active",None)
-            self.store.settings["canary_reserved"]=False; self.store.settings["canary_reserved_token"]=""
-            self.store.settings["canary_released_at"]=time.time()
-            self.store.settings["canary_updated_at"]=time.time()
-            a.pop("_canary_reserved_token",None); self.store.save()
+        return  # canary dihapus total
     def _canary_consume(self,a):
-        """Session canary pertama benar-benar mulai: attempts=1."""
-        if canon_name(self.store.settings.get("canary_nama"))!=canon_name(a["nama"]): return True
-        if float(self.store.settings.get("canary_until") or 0)<=time.time(): return True
-        with self.store.lock:
-            if int(self.store.settings.get("canary_attempts") or 0)>=1 and not a.get("_canary_active"): return False
-            _stok=str(self.store.settings.get("canary_reserved_token") or "")
-            if self.store.settings.get("canary_reserved") and _stok and a.get("_canary_reserved_token")!=_stok and a.get("_canary_active")!=_stok:
-                return False  # reservasi canary milik owner lain
-            self.store.settings["canary_attempts"]=1; self.store.settings["canary_reserved"]=False; self.store.settings["canary_reserved_token"]=""
-            self.store.settings["canary_released_at"]=time.time()
-            self.store.settings["canary_updated_at"]=time.time()
-            a["_canary_active"]=a.get("_canary_reserved_token") or uuid.uuid4().hex
-            if not self.store.save():
-                a.pop("_canary_active",None); return False  # settings sudah rollback snapshot
-            return True
+        return True  # canary dihapus total
     def _stop_generation(self,nama,wait=False):
         if not hasattr(self,"generation"): self.generation={}
         if not hasattr(self,"threads"): self.threads={}
@@ -2337,33 +2291,6 @@ class Engine:
         _snap_set=copy.deepcopy(self.store.settings)
         _snap_a=(a.get("stopped"),a.get("stopped_at"))
         with self.store.lock:
-            circuit=self._circuit_aktif(now)
-            canary=self.store.settings.get("canary_nama") or ""
-            canary_until=float(self.store.settings.get("canary_until") or 0)
-            canary=canon_name(canary)
-            if canary and canary_until<=now:
-                # Kedaluwarsa tidak memblokir canary baru selamanya.
-                self.store.settings.update(canary_nama="",canary_until=0,canary_attempts=0,canary_failed=False,canary_reserved=False,canary_reserved_token="",canary_updated_at=now); canary=""
-            if canary and canary_until>now and canary!=nama:
-                return f"Observasi canary {canary} masih jalan: akun lain ditolak."
-            if circuit and not manual:
-                return "Circuit breaker AKTIF: fleet ditahan, hanya 1 canary manual."
-            if circuit and manual:
-                if canary==nama and canary_until>now:
-                    if int(self.store.settings.get("canary_attempts") or 0)>=1 or self.store.settings.get("canary_failed"):
-                        return "Canary sudah 1 attempt/gagal: observasi, tidak jalan lagi."
-                    if not self._sehat_canary(a,now):
-                        return f"[{nama}] canary tidak sehat lagi, ditolak."
-                else:
-                    if not self._sehat_canary(a,now):
-                        return f"[{nama}] bukan akun sehat, tidak boleh jadi canary."
-                    # Canary BARU: attempts/failed/reservasi tidak warisi canary lama.
-                    self.store.settings.update(canary_nama=nama,canary_until=now+CANARY_OBS,canary_attempts=0,canary_failed=False,canary_reserved=False,canary_reserved_at=0,canary_reserved_token="",canary_released_at=now,canary_updated_at=now)
-                    if not self.store.save():
-                        self.store.settings.clear(); self.store.settings.update(_snap_set)
-                        return "State gagal disimpan (fail-closed), canary tidak dibuat."
-            elif canary==nama and canary_until>now and (int(self.store.settings.get("canary_attempts") or 0)>=1 or self.store.settings.get("canary_failed")):
-                return "Canary sudah 1 attempt/gagal: observasi 24 jam, tidak jalan lagi."
             if not delay:
                 delay=self._reserve_stagger()
                 if delay is None:
@@ -2430,7 +2357,6 @@ class Engine:
         self._ensure_runtime()
         if self._quiesce_lintas_aktif(): return "Panel lagi mutasi/import, start ditahan sebentar."
         if getattr(self.store,"state_corrupt_no_backup",False): return "State korup tanpa backup valid: panel fail-closed."
-        if self._circuit_aktif(): return "Circuit breaker AKTIF: fleet ditahan, coba 1 akun manual sebagai canary."
         # Fleet TIDAK dibuka di sini: start() pertama yang benar-benar
         # spawn yang membukanya (_fleet_ok), semua gagal = tetap STOP.
         with self._mutation_lock:
@@ -2472,7 +2398,6 @@ class Engine:
         """JALANKAN ULANG: hanya akun tab Akun yang belum jalan."""
         self._ensure_runtime()
         if self._quiesce_lintas_aktif(): return "Panel lagi mutasi/import, start ditahan sebentar."
-        if self._circuit_aktif(): return "Circuit breaker AKTIF: fleet ditahan, coba 1 akun manual sebagai canary."
         belum=[a for a in list(self.store.accounts)
                if account_tab(a)=="akun" and a["nama"] not in self.running and a.get("enabled") is not False]
         hasil=[self.start(a["nama"], manual=False, reauth=reauth, _fleet_ok=True) for a in belum]
@@ -3055,12 +2980,6 @@ class Engine:
             return {"status":"skip","message":f"[{nama}] WD dilewati: akun nonaktif/STOP."}
         if self.store.settings.get("fleet_stopped"):
             return {"status":"skip","message":f"[{nama}] WD ditahan STOP SEMUA."}
-        canary=canon_name(self.store.settings.get("canary_nama")); until=float(self.store.settings.get("canary_until") or 0)
-        if canary and until>time.time():
-            if canary!=nama: return {"status":"skip","message":f"[{nama}] WD ditahan observasi canary."}
-            if self.store.settings.get("canary_failed"): return {"status":"skip","message":f"[{nama}] WD ditahan canary gagal."}
-        if self._circuit_aktif() and canary!=nama:
-            return {"status":"skip","message":f"[{nama}] WD ditahan circuit breaker."}
         if not self.store.settings.get("wd_auto"):
             return {"status": "skip", "message": f"[{nama}] Auto WD mati."}
         if time.time() - (a.get("wd_error_time") or 0) < 3600:
@@ -3111,16 +3030,14 @@ class Engine:
             return {"status": "skip",
                     "message": f"[{nama}] WD sudah submit, nunggu balance turun."}
         # Cek gate lagi tepat sebelum POST + debit eksternal.
-        _can=canon_name(self.store.settings.get("canary_nama"))
-        if a.get("enabled") is False or a.get("stopped") or self.store.settings.get("fleet_stopped") or not self.store.settings.get("wd_auto") or (self._circuit_aktif() and _can!=nama) or (_can and _can!=nama and float(self.store.settings.get("canary_until") or 0)>time.time()):
+        if a.get("enabled") is False or a.get("stopped") or self.store.settings.get("fleet_stopped") or not self.store.settings.get("wd_auto"):
             return {"status":"skip","message":f"[{nama}] WD dibatalkan sebelum POST (gate)."}
         if not self._reload_attempts():
             return {"status":"skip","message":f"[{nama}] WD dibatalkan sebelum POST: state disk rusak."}
         a=self.store.find(nama)
         if a is None or credential_fp(a)!=_fp_awal:
             return {"status":"skip","message":f"[{nama}] WD dibatalkan sebelum POST: akun terhapus/credential berubah."}
-        _can2=canon_name(self.store.settings.get("canary_nama"))
-        if a.get("wd_intent") or a.get("enabled") is False or a.get("stopped") or self.store.settings.get("fleet_stopped") or not self.store.settings.get("wd_auto") or not a.get("wd_armed",True) or not (a.get("cookie_token") and a.get("cookie_kd")) or not wallet_valid(info["wallet"]) or info["blocked"] or wd_amount(bal)!=amount or (self._circuit_aktif() and _can2!=nama) or (_can2 and _can2!=nama and float(self.store.settings.get("canary_until") or 0)>time.time()) or self.store.settings.get("canary_failed") and _can2==nama:
+        if a.get("wd_intent") or a.get("enabled") is False or a.get("stopped") or self.store.settings.get("fleet_stopped") or not self.store.settings.get("wd_auto") or not a.get("wd_armed",True) or not (a.get("cookie_token") and a.get("cookie_kd")) or not wallet_valid(info["wallet"]) or info["blocked"] or wd_amount(bal)!=amount:
             return {"status":"skip","message":f"[{nama}] WD dibatalkan tepat sebelum POST (gate/intent/wallet berubah)."}
         intent = {"key": uuid.uuid4().hex, "amount": amount,
                   "created_at": time.time(), "balance_before": bal}
@@ -3133,8 +3050,7 @@ class Engine:
         if not _reload_ok or _a2 is None or credential_fp(_a2)!=_fp_awal:
             a["wd_intent"]=None; a["wd_armed"]=True; a["wd_intent_cleared_at"]=time.time(); self.store.save()
             return {"status":"skip","message":f"[{nama}] WD dibatalkan tepat sebelum POST (akun terhapus/state rusak, POST belum dikirim)."}
-        _can3=canon_name(self.store.settings.get("canary_nama"))
-        if _a2.get("enabled") is False or _a2.get("stopped") or self.store.settings.get("fleet_stopped") or not self.store.settings.get("wd_auto") or (self._circuit_aktif() and _can3!=nama) or (_can3 and _can3!=nama and _finite(self.store.settings.get("canary_until"))>time.time()) or (self.store.settings.get("canary_failed") and _can3==nama):
+        if _a2.get("enabled") is False or _a2.get("stopped") or self.store.settings.get("fleet_stopped") or not self.store.settings.get("wd_auto"):
             a["wd_intent"]=None; a["wd_armed"]=True; a["wd_intent_cleared_at"]=time.time(); self.store.save()
             return {"status":"skip","message":f"[{nama}] WD dibatalkan tepat sebelum POST (gate berubah, intent dibersihkan: POST belum dikirim)."}
         a=_a2  # dict terkini hasil reload terakhir, bukan dict lama
@@ -3977,20 +3893,11 @@ class Engine:
         now = time.time()
         with self.store.lock:
             if any(i.get("account")==a["nama"] and i.get("kind")==hasil and now-float(i.get("time") or 0)<60 for i in self.store.incidents if isinstance(i,dict)):
-                if self.store.settings.get("canary_nama")==a["nama"]:
-                    self.store.settings["canary_failed"]=True; self.store.settings["canary_updated_at"]=time.time(); self.store.save()
-                return  # incident dobel tidak dihitung, canary_failed tetap
+                return
             self.store.incidents.append(
                 {"time": int(now), "kind": hasil, "account": a["nama"]})
             self.store.incidents = [i for i in self.store.incidents
                                     if now - i["time"] < 86400]
-            if self.store.settings.get("canary_nama")==a["nama"]:
-                self.store.settings["canary_failed"]=True; self.store.settings["canary_updated_at"]=time.time()
-            cluster = [i for i in self.store.incidents if now - i["time"] < 3600]
-            if len({i.get("account") for i in cluster}) >= 3:
-                self.store.settings["circuit_until"]=now+CIRCUIT_REST
-                if len({i.get("account") for i in cluster})==3:
-                    self.store.log(f"CIRCUIT BREAKER AKTIF: {len(cluster)} suspend/feedback/429 dalam 1 jam, fleet ditahan 6 jam, hanya 1 canary manual.","sistem")
             self.store.save()
 
     def _parkir(self, a, hasil, info, steel_session_id=""):
@@ -4279,21 +4186,7 @@ class Engine:
             if len([t for t in a.get("attempt_history") or [] if now-t<3600])>=ATTEMPT_PER_AKUN_JAM: return None
             if len([t for t in a.get("attempt_history") or [] if now-t<86400])>=ATTEMPT_PER_AKUN_HARI: return None
             if biaya_summary(self.store,now).get("budget_stop"): return None
-            canary=canon_name(self.store.settings.get("canary_nama"))
             _last_action_lama=a.get("last_action")
-            if canary and float(self.store.settings.get("canary_until") or 0)>now:
-                if canary!=canon_name(a["nama"]) or self.store.settings.get("canary_failed"): return None
-                # Rotasi key ke-2 dalam session canary yang sama bukan
-                # attempt baru: owner aktif tidak ditolak attempts>=1.
-                _owner_rotasi=bool(_rotasi and a.get("_canary_active")
-                    and a.get("_canary_active") in (a.get("_canary_reserved_token"),)
-                    ) or bool(_rotasi and a.get("_canary_active") and not a.get("_canary_reserved_token"))
-                if int(self.store.settings.get("canary_attempts") or 0)>=1 and not _owner_rotasi: return None
-                if self.store.settings.get("canary_reserved") and now-_finite(self.store.settings.get("canary_reserved_at"))<CANARY_RESERVE_TTL and not _owner_rotasi: return None
-                _ctok=uuid.uuid4().hex
-                self.store.settings["canary_reserved"]=True; self.store.settings["canary_reserved_at"]=now; self.store.settings["canary_updated_at"]=now; self.store.settings["canary_reserved_token"]=_ctok; a["_canary_reserved_token"]=_ctok
-            elif self._circuit_aktif(now):
-                return None
             token=now
             while token in (a.get("attempt_history") or []): token+=0.000001
             a.setdefault("attempt_history",[]).append(token); a["attempt_history"]=[t for t in a["attempt_history"] if now-t<86400]
@@ -4802,7 +4695,7 @@ class Engine:
         return {"settings": public_settings(self.store.settings),"stats":stats,
                 "corrupt_restored": bool(getattr(self.store,"corrupt_restored",False)), "state_corrupt_no_backup": bool(getattr(self.store,"state_corrupt_no_backup",False)),
                 "accounts": akun, "biaya": biaya_summary(self.store, now),
-                "circuit_until": self.store.settings.get("circuit_until") or 0, "canary_nama": self.store.settings.get("canary_nama") or "", "circuit_info_1jam": sum(
+                "circuit_until": 0, "canary_nama": "", "circuit_info_1jam": sum(
                     1 for i in self.store.incidents
                     if now - float(i.get("time") or 0) < 3600),
                 "orphan_sessions": self.orphan_sessions(),

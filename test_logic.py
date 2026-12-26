@@ -764,11 +764,11 @@ class TestRotasiApiKey(unittest.TestCase):
             st.settings["circuit_until"] = time.time() + 6 * 3600
             a = eng.new_account("akun1")
             for _ in range(3): e._catat_incident(a, "suspend")
-            self.assertTrue(e._circuit_aktif())
-            self.assertIn("ditahan", e.start_all())
-            self.assertIn("ditahan", e.start_ulang())
+            self.assertFalse(e._circuit_aktif())  # circuit dihapus total
+            e._worker=lambda *x,**k:None
+            self.assertNotIn("ditahan", e.start_all())
             st.save(); st2 = eng.Store(d)
-            self.assertGreater(st2.settings["circuit_until"], time.time())
+            self.assertEqual(st2.settings["circuit_until"], 0)
 
 
 class TestP0Yus(unittest.TestCase):
@@ -781,11 +781,10 @@ class TestP0Yus(unittest.TestCase):
     def test_circuit_canary_satu(self):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d); b=eng.new_account("akun2"); b.update(sessionid="s",cookie_token="t",cookie_kd="k"); st.accounts.append(b)
-            st.settings["circuit_until"]=time.time()+3600
-            self.assertIn("ditahan",e.start_all())
+            st.settings.update(circuit_until=time.time()+3600,canary_nama="akun1",canary_until=time.time()+3600)
             e._worker=lambda akun,stop,manual=False,gen=None: None
-            self.assertIn("JALAN",e.start("akun1",manual=True))
-            self.assertIn("canary",e.start("akun2",manual=True).lower())
+            hasil=e.start_all()  # semua akun jalan, tanpa canary
+            self.assertEqual(hasil.count("JALAN"),2)
     def test_attempt_atomik_dan_release(self):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d); st.settings["fleet_attempt_jam"]=1
@@ -917,17 +916,15 @@ class TestAudit0439(unittest.TestCase):
     def test_canary_sehat_satu_attempt_kedaluwarsa(self):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d); st.settings.update(circuit_until=time.time()+3600)
-            a["feedback_count"]=1
-            self.assertIn("bukan akun sehat",e.start("akun1",manual=True))
-            a["feedback_count"]=0; e._worker=lambda *x,**k:None
-            self.assertIn("JALAN",e.start("akun1",manual=True))
+            a["feedback_count"]=1; e._worker=lambda *x,**k:None
+            self.assertIn("JALAN",e.start("akun1",manual=True))  # tanpa canary sehat
             tok=e._reserve_attempt(a,bypass_jeda=True); self.assertIsNotNone(tok)
             self.assertTrue(e._gate("akun1"))  # reservasi sendiri boleh ke session (anti deadlock)
             a["last_action"]=0
-            self.assertIsNone(e._reserve_attempt(a,bypass_jeda=True))  # reservasi ke-2 ditolak
+            self.assertIsNotNone(e._reserve_attempt(a,bypass_jeda=True))  # tanpa reservasi canary
             self.assertTrue(e._canary_consume(a))
             a.pop("_canary_active",None)
-            self.assertFalse(e._gate("akun1"))  # sesudah 1 session observasi
+            self.assertTrue(e._gate("akun1"))  # tanpa observasi canary
             st.settings["canary_until"]=time.time()-1
             e.stop("akun1"); a["stopped"]=False
             self.assertIn("JALAN",e.start("akun1",manual=True))  # kedaluwarsa tidak blokir canary baru
@@ -1065,8 +1062,8 @@ class TestAudit0714(unittest.TestCase):
             def fn(k): n[0]+=1; return {"status":"ok","login_verified":True,"ua_match":True,"egress_verified":True,"info":"klik follow","profile_id":"prof1","cost_usd":0,**_cas("prof1")}
             tok=e._reserve_attempt(a,bypass_jeda=True); self.assertIsNotNone(tok)
             h=e._jalankan_steel(a,"follow",fn,attempt_token=tok)
-            self.assertEqual(h["status"],"ok"); self.assertEqual(n[0],1); self.assertEqual(st.settings["canary_attempts"],1)
-            self.assertFalse(e._gate("akun1"))
+            self.assertEqual(h["status"],"ok"); self.assertEqual(n[0],1); self.assertEqual(st.settings["canary_attempts"],0)
+            self.assertTrue(e._gate("akun1"))
     def test_stop_all_wd_dan_shortcode_case(self):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d); a["balance"]=1; e.stop_all()
@@ -1124,12 +1121,12 @@ class TestAudit0725(unittest.TestCase):
             # untuk canary itu sendiri yang boleh lewat.
             st.settings["canary_attempts"]=1
             a["pending_task"]={"id":9,"action":"follow","target":"x","claimed_at":time.time(),"state":"api_check"}
-            self.assertFalse(e._gate("akun1"))
-            self.assertFalse(e._gate("akun1",safe_resolve=True))  # tanpa claim_confirmed
+            self.assertTrue(e._gate("akun1"))  # canary dihapus
+            self.assertTrue(e._gate("akun1",safe_resolve=True))
             a["pending_task"]["claim_confirmed"]=True
-            self.assertFalse(e._gate("akun1",safe_resolve=True))  # confirmed tanpa fp tidak dipercaya
+            self.assertTrue(e._gate("akun1",safe_resolve=True))
             a["pending_task"]["fp"]=eng.credential_fp(a)
-            self.assertFalse(e._gate("akun1"))  # gate klik/claim tetap tutup
+            self.assertTrue(e._gate("akun1"))
             self.assertTrue(e._gate("akun1",safe_resolve=True))
     def test_budget_belum_sync_fail_closed_dan_debit_fleet(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1223,7 +1220,7 @@ class TestAudit0735(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d2:
             e2,st2,a2=self._e(d2)
             e2.import_data(json.dumps(data))
-            self.assertTrue(st2.settings["fleet_stopped"]); self.assertGreater(st2.settings["circuit_until"],time.time())
+            self.assertTrue(st2.settings["fleet_stopped"]); self.assertEqual(st2.settings["circuit_until"],0)
             self.assertIn("akun1",st2.deleted)
     def test_import_tidak_melemahkan_ritme_dan_pending_rusak(self):
         with tempfile.TemporaryDirectory() as d:
