@@ -44,7 +44,196 @@ DEFAULT_SETTINGS = {
     "proxy_port": 823, "proxy_user": "", "proxy_pass": "",
     "wd_auto": True, "ua": UA_DEFAULT,
     "steel_wallet_last": 0, "steel_wallet_baseline": 0,
+    # --- dari PR Automation Render, versi aman kita ---
+    "mode_akun": "bersamaan",          # satu|bergantian|bersamaan
+    "jenis_tugas": "semua",            # semua|follow|like
+    "pr_base_url": "https://pr.social",
+    "pr_login_timeout_ms": 90000,      # batas tunggu request pr.social
+    "pr_ua": "",                       # kosong = UA bawaan
+    "tunggu_follow_ms": 20000, "tunggu_like_ms": 20000,
+    "retry_tugas": 2,                  # retry SEBELUM klik saja
+    "batalkan_macet_awal": True,
+    "hemat_media": True,               # blokir gambar/video di Steel
+    "screenshot_sebelum_follow": False,
+    "istirahat_action_block_jam": 24,
+    "lanjut_otomatis": True, "jeda_lanjut_detik": 15,
+    "jeda_lapor_detik": 3, "batas_cek_status": 3,
+    "idle_session_detik": 900,         # timeout sesi Steel (maks)
+    "kuota_aktif": False, "kuota_maks": 3.0,
+    "kuota_refill_per_jam": 10.0,      # aman = cap kita, BUKAN 25/jam
+    "kuota_follow": 1.0, "kuota_like": 0.5, "kuota_min_like": 2.0,
+    "tahan_tugas_detik": 60, "jeda_aman_detik": 10,
+    "jeda_cek_kosong_detik": 60,
+    "auto_start": False, "auto_restart": False,
+    "jeda_restart_detik": 5, "batas_log": 2000,
+    "offset_timezone_jam": 7,
+    "unfollow_aktif": False, "unfollow_jam": 23,
+    "unfollow_durasi_menit": 30, "unfollow_per_gelombang": 20,
+    "unfollow_jeda_gelombang_detik": 300,
+    "unfollow_jeda_min_detik": 45, "unfollow_jeda_max_detik": 80,
+    "unfollow_whitelist": "",
+    "surfing_aktif": False, "surfing_jeda_cek_detik": 5,
 }
+# spesifikasi validasi: (min, maks) angka; pilihan untuk enum
+_NUM_SPEC = {
+    "max_jam": (1, 100), "max_hari": (1, 1000), "jeda_menit": (0, 1440),
+    "proxy_port": (1, 65535), "pr_login_timeout_ms": (5000, 300000),
+    "tunggu_follow_ms": (1000, 120000), "tunggu_like_ms": (1000, 120000),
+    "retry_tugas": (0, 5), "istirahat_action_block_jam": (1, 168),
+    "jeda_lanjut_detik": (0, 3600), "jeda_lapor_detik": (0, 120),
+    "batas_cek_status": (1, 10), "idle_session_detik": (60, 3600),
+    "kuota_maks": (0.5, 100), "kuota_refill_per_jam": (0.1, 100),
+    "kuota_follow": (0.1, 10), "kuota_like": (0.1, 10),
+    "kuota_min_like": (0, 100), "tahan_tugas_detik": (0, 600),
+    "jeda_aman_detik": (0, 3600), "jeda_cek_kosong_detik": (5, 3600),
+    "jeda_restart_detik": (1, 600), "batas_log": (100, 10000),
+    "offset_timezone_jam": (-12, 14), "unfollow_jam": (0, 23),
+    "unfollow_durasi_menit": (1, 720), "unfollow_per_gelombang": (1, 100),
+    "unfollow_jeda_gelombang_detik": (0, 7200),
+    "unfollow_jeda_min_detik": (5, 3600),
+    "unfollow_jeda_max_detik": (5, 3600),
+    "surfing_jeda_cek_detik": (5, 3600),
+    "steel_wallet_last": (0, 1000000), "steel_wallet_baseline": (0, 1000000),
+}
+_FLOAT_KEYS = {k for k in _NUM_SPEC if k.startswith("kuota_")
+               or k in ("offset_timezone_jam", "steel_wallet_last",
+                        "steel_wallet_baseline")}
+_BOOL_KEYS = {"proxy_on", "wd_auto", "batalkan_macet_awal", "hemat_media",
+              "screenshot_sebelum_follow", "lanjut_otomatis", "kuota_aktif",
+              "auto_start", "auto_restart", "unfollow_aktif",
+              "surfing_aktif"}
+_CHOICES = {"mode_akun": ("satu", "bergantian", "bersamaan"),
+            "jenis_tugas": ("semua", "follow", "like")}
+_SECRET_KEYS = ("steel_api_key", "steel_api_keys", "proxy_pass")
+
+
+def clean_settings(masuk, sekarang=None):
+    """Gabung setting masuk ke yang sekarang, validasi + clamp.
+    Secret tidak disentuh di sini (dashboard yang urus)."""
+    out = dict(DEFAULT_SETTINGS)
+    if isinstance(sekarang, dict):
+        out.update({k: v for k, v in sekarang.items()
+                    if k in DEFAULT_SETTINGS})
+    if not isinstance(masuk, dict):
+        masuk = {}
+    for k, v in masuk.items():
+        if k not in DEFAULT_SETTINGS or k in _SECRET_KEYS:
+            continue
+        if k in _CHOICES:
+            if v in _CHOICES[k]:
+                out[k] = v
+        elif k in _BOOL_KEYS:
+            out[k] = bool(v)
+        elif k == "paralel":
+            out[k] = clamp_paralel(v)
+        elif k in _NUM_SPEC:
+            try:
+                angka = float(v)
+            except (TypeError, ValueError):
+                continue
+            lo, hi = _NUM_SPEC[k]
+            angka = max(lo, min(hi, angka))
+            out[k] = angka if k in _FLOAT_KEYS else int(angka)
+        elif k == "pr_base_url":
+            url = str(v or "").strip().rstrip("/")
+            if re.match(r"^https://[A-Za-z0-9.-]+(?::\d+)?$", url):
+                out[k] = url
+        elif isinstance(v, str):
+            out[k] = v.strip()[:2000]
+    if out["unfollow_jeda_max_detik"] < out["unfollow_jeda_min_detik"]:
+        out["unfollow_jeda_max_detik"] = out["unfollow_jeda_min_detik"]
+    return out
+
+
+def paralel_efektif(settings):
+    """Paralel maks 50 (10 browser/API key). Mode satu/bergantian = 1 aksi Steel sekaligus
+    (bergantian: worker lain menunggu, lanjut saat yang jalan
+    kena cap/jeda/istirahat)."""
+    if (settings or {}).get("mode_akun") in ("satu", "bergantian"):
+        return 1
+    return clamp_paralel((settings or {}).get("paralel"))
+
+
+def hari_key(now, offset_jam=7):
+    import datetime
+    tz = datetime.timezone(datetime.timedelta(hours=float(offset_jam or 0)))
+    return datetime.datetime.fromtimestamp(now, tz).strftime("%Y-%m-%d")
+
+
+def jam_lokal(now, offset_jam=7):
+    import datetime
+    tz = datetime.timezone(datetime.timedelta(hours=float(offset_jam or 0)))
+    return datetime.datetime.fromtimestamp(now, tz).hour
+
+
+def kuota_sekarang(a, settings, now=None):
+    """Saldo kuota token-bucket akun sesudah refill (tanpa menyimpan)."""
+    now = time.time() if now is None else now
+    maks = float(settings.get("kuota_maks") or 3)
+    saldo = a.get("kuota")
+    if saldo is None:
+        return maks
+    refill = float(settings.get("kuota_refill_per_jam") or 10) / 3600
+    return min(maks, float(saldo) + max(0, now - (a.get("kuota_time") or now)) * refill)
+
+
+def kuota_cukup(a, settings, action, now=None):
+    if not settings.get("kuota_aktif"):
+        return True, 0
+    saldo = kuota_sekarang(a, settings, now)
+    biaya = float(settings.get("kuota_follow" if action == "follow"
+                               else "kuota_like") or 1)
+    perlu = biaya
+    if action == "like":
+        perlu = max(perlu, float(settings.get("kuota_min_like") or 0))
+    if saldo >= perlu:
+        return True, 0
+    refill = float(settings.get("kuota_refill_per_jam") or 10) / 3600
+    return False, int((perlu - saldo) / refill) + 1 if refill > 0 else 3600
+
+
+def kuota_pakai(a, settings, action, now=None):
+    now = time.time() if now is None else now
+    if not settings.get("kuota_aktif"):
+        return
+    biaya = float(settings.get("kuota_follow" if action == "follow"
+                               else "kuota_like") or 1)
+    a["kuota"] = max(0.0, kuota_sekarang(a, settings, now) - biaya)
+    a["kuota_time"] = now
+
+
+def catat_saldo(a, saldo_baru, settings, now=None):
+    """Penghasilan hari ini dari kenaikan saldo (WD tidak mengurangi)."""
+    now = time.time() if now is None else now
+    hari = hari_key(now, settings.get("offset_timezone_jam", 7))
+    if a.get("earn_date") != hari:
+        a["earn_date"], a["earn_today"] = hari, 0.0
+    lama = a.get("balance")
+    if isinstance(lama, (int, float)) and lama >= 0 and saldo_baru > lama:
+        a["earn_today"] = round(float(a.get("earn_today") or 0)
+                                + saldo_baru - lama, 6)
+    a["balance"], a["balance_time"] = saldo_baru, now
+
+
+def pilih_unfollow(a, settings, now=None):
+    """Target unfollow aman: hasil follow kita sendiri, umur >24 jam,
+    tidak di whitelist. Return daftar target."""
+    now = time.time() if now is None else now
+    putih = {x.strip().lstrip("@").lower() for x in
+             re.split(r"[,\s]+", str(settings.get("unfollow_whitelist") or ""))
+             if x.strip()}
+    out = []
+    for f in a.get("followed") or []:
+        if not isinstance(f, dict):
+            continue
+        target = str(f.get("target") or "").strip()
+        if not target or target.lower() in putih:
+            continue
+        if now - float(f.get("time") or 0) < 86400:
+            continue
+        out.append(target)
+    return out
+
 MIN_LEFT = 500
 MAX_TASK_PAGE = 9
 SUBMIT_GAP = 5.0
@@ -129,11 +318,11 @@ def clamp_paralel(v):
 
 def steel_keys(settings):
     """Stok API key Steel: list baru + key lama, unik, urutan tetap."""
-    raw = settings.get("steel_api_keys") or []
+    raw = (settings or {}).get("steel_api_keys") or []
     if isinstance(raw, str):
         raw = raw.replace(",", "\n").splitlines()
     keys = []
-    for k in list(raw) + [settings.get("steel_api_key")]:
+    for k in list(raw) + [(settings or {}).get("steel_api_key")]:
         k = str(k or "").strip()
         if k and k not in keys:
             keys.append(k)
@@ -186,8 +375,8 @@ def classify_page(text, url=""):
     return "ok"
 
 
-def feedback_cooldown(count):
-    return min(7 * 86400, 24 * 3600 * max(1, int(count or 1)))
+def feedback_cooldown(count, jam=24):
+    return min(7 * 86400, int(jam or 24) * 3600 * max(1, int(count or 1)))
 
 
 # ---------- cookie / tugas pr.social ----------
@@ -344,8 +533,12 @@ def cabinet_wallet_info(r):
 
 
 # ---------- Steel payload ----------
-def steel_payload(account, settings, api_key=None):
-    body = {"persistProfile": True, "timeout": STEEL_TIMEOUT_MS}
+def steel_payload(account, settings, api_key=""):
+    try:
+        idle_ms = int(float(settings.get("idle_session_detik") or 900) * 1000)
+    except (TypeError, ValueError):
+        idle_ms = STEEL_TIMEOUT_MS
+    body = {"persistProfile": True, "timeout": max(60000, idle_ms)}
     profiles = account.get("steel_profiles") or {}
     profile = profiles.get(steel_key_id(api_key)) if api_key else ""
     if not profile and not profiles:
@@ -384,24 +577,15 @@ def account_state(a):
 
 
 def public_settings(settings):
-    return {
-        "max_jam": settings.get("max_jam"),
-        "max_hari": settings.get("max_hari"),
-        "jeda_menit": settings.get("jeda_menit"),
-        "paralel": clamp_paralel(settings.get("paralel")),
-        "steel_api_key_set": bool(steel_keys(settings)),
-        "steel_api_key_count": len(steel_keys(settings)),
-        "steel_api_key_needed": -(-clamp_paralel(
-            settings.get("paralel")) // STEEL_PER_KEY),
-        "proxy_on": bool(settings.get("proxy_on")),
-        "proxy_host": settings.get("proxy_host") or "",
-        "proxy_port": settings.get("proxy_port") or 823,
-        "proxy_user": settings.get("proxy_user") or "",
-        "proxy_pass_set": bool(settings.get("proxy_pass")),
-        "wd_auto": bool(settings.get("wd_auto")),
-        "ua": settings.get("ua") or UA_DEFAULT,
-        "steel_wallet_last": settings.get("steel_wallet_last") or 0,
-    }
+    bersih = clean_settings({}, settings)
+    out = {k: v for k, v in bersih.items() if k not in _SECRET_KEYS}
+    out["steel_api_key_set"] = bool(steel_keys(settings))
+    out["steel_api_key_count"] = len(steel_keys(settings))
+    out["steel_api_key_needed"] = -(-clamp_paralel(
+        settings.get("paralel")) // STEEL_PER_KEY)
+    out["proxy_pass_set"] = bool(settings.get("proxy_pass"))
+    out["paralel_efektif"] = paralel_efektif(bersih)
+    return out
 
 
 # ---------- store: JSON atomik + .bak, tidak lebih ----------
@@ -429,8 +613,10 @@ class Store:
         if not isinstance(data, dict):
             return
         if isinstance(data.get("settings"), dict):
-            self.settings.update({k: v for k, v in data["settings"].items()
-                                  if k in DEFAULT_SETTINGS})
+            rahasia = {k: data["settings"].get(k) or ""
+                       for k in _SECRET_KEYS}
+            self.settings = clean_settings(data["settings"])
+            self.settings.update(rahasia)
         self.accounts = [a for a in data.get("accounts") or []
                          if isinstance(a, dict) and a.get("nama")]
         # akun lama (versi sebelum audit) mungkin belum punya field baru
@@ -440,7 +626,7 @@ class Store:
             if a.get("suspend_recheck_at") and not a.get("suspend_parked"):
                 a["suspend_parked"] = True  # parkir lama tetap parkir
         self.wd_log = list(data.get("wd_log") or [])[-500:]
-        self.events = list(data.get("events") or [])[-300:]
+        self.events = list(data.get("events") or [])[-int(self.settings.get("batas_log") or 2000):]
 
     def save(self):
         with self.lock:
@@ -449,7 +635,7 @@ class Store:
                 json.dump({"settings": self.settings,
                            "accounts": self.accounts,
                            "wd_log": self.wd_log[-500:],
-                           "events": self.events[-300:]}, f)
+                           "events": self.events[-int(self.settings.get("batas_log") or 2000):]}, f)
                 f.flush()
                 os.fsync(f.fileno())
             os.chmod(tmp, 0o600)
@@ -466,7 +652,8 @@ class Store:
             self.events.append({"time": int(time.time()),
                                 "text": str(teks)[:300],
                                 "kategori": kategori, "akun": akun})
-            self.events = self.events[-300:]
+            batas = int(self.settings.get("batas_log") or 2000)
+            self.events = self.events[-batas:]
         print(teks, flush=True)
 
     def find(self, nama):
@@ -488,30 +675,50 @@ def new_account(nama):
             "last_action": 0, "last_submit": 0, "wd_armed": True,
             "wd_intent": None, "wd_error_time": 0,
             "steel_sessions": 0, "steel_credits": 0.0,
-            "steel_last_info": ""}
+            "steel_last_info": "", "history_aksi": [], "followed": [],
+            "kuota": None, "kuota_time": 0, "earn_today": 0.0,
+            "earn_date": "", "reward_today": 0.0}
 
 
 # ---------- klien pr.social ----------
 class PrClient:
+    def __init__(self, settings=None):
+        self.settings = settings if settings is not None else {}
+
+    @property
+    def base(self):
+        return str(self.settings.get("pr_base_url") or BASE).rstrip("/")
+
+    @property
+    def timeout(self):
+        try:
+            ms = float(self.settings.get("pr_login_timeout_ms") or 90000)
+        except (TypeError, ValueError):
+            ms = 90000
+        return (10, max(5.0, ms / 1000))
+
     def _headers(self, a, referer="/tasks"):
         return {"accept": "*/*", "content-type": "application/json",
-                "origin": BASE, "referer": BASE + referer,
-                "user-agent": UA_DEFAULT,
+                "origin": self.base, "referer": self.base + referer,
+                "user-agent": (str(self.settings.get("pr_ua") or "").strip()
+                               or UA_DEFAULT),
                 "cookie": f"door={a.get('cookie_door') or 'new'}; "
                           f"token={a.get('cookie_token', '')}; "
                           f"kd={a.get('cookie_kd', '')}"}
 
     def _get(self, a, path, referer="/tasks"):
-        r = requests.get(BASE + path, headers=self._headers(a, referer),
-                         timeout=(10, 30))
+        r = requests.get(self.base + path,
+                         headers=self._headers(a, referer),
+                         timeout=self.timeout)
         try:
             return r.json()
         except Exception:
             raise Exception(f"pr.social HTTP {r.status_code} bukan JSON")
 
     def _post(self, a, path, body=None, referer="/tasks"):
-        r = requests.post(BASE + path, headers=self._headers(a, referer),
-                          json=body or {}, timeout=(10, 30))
+        r = requests.post(self.base + path,
+                          headers=self._headers(a, referer),
+                          json=body or {}, timeout=self.timeout)
         try:
             return r.json()
         except Exception:
@@ -532,7 +739,10 @@ class PrClient:
         follow, like, gagal, bersih = [], [], None, []
         for page in range(1, MAX_TASK_PAGE + 1):
             baru = 0
-            for action, acc in (("follow", follow), ("like", like)):
+            jenis = self.settings.get("jenis_tugas") or "semua"
+            pasangan = [x for x in (("follow", follow), ("like", like))
+                        if jenis == "semua" or jenis == x[0]]
+            for action, acc in pasangan:
                 try:
                     r = self._get(
                         a, f"/api/cabinet/tasks/list?sort=reward&p={page}"
@@ -566,7 +776,7 @@ class PrClient:
                                   or "tidak ok")[:80])
         info = cabinet_wallet_info(r)
         if info["balance"] is not None:
-            a["balance"], a["balance_time"] = info["balance"], time.time()
+            catat_saldo(a, info["balance"], self.settings)
         return info
 
 
@@ -574,24 +784,29 @@ class PrClient:
 class Engine:
     def __init__(self, store=None, wd_loop=True):
         self.store = store or Store()
-        self.pr = PrClient()
+        self.pr = PrClient(self.store.settings)
         self.lock = threading.Lock()
         self.running = {}       # nama -> Event stop
+        self.desired = set()    # akun yang user mau jalan (auto-restart)
+        self._unfollow_hari = ""
         self.status = {}
         self.inflight = {}
         self.semaphore = threading.Semaphore(
-            clamp_paralel(self.store.settings.get("paralel")))
+            paralel_efektif(self.store.settings))
         self.key_lock = threading.Lock()
         self.key_load = {}
         self.wd_lock = threading.Lock()
         if wd_loop:
             threading.Thread(target=self._wd_loop, daemon=True).start()
+            threading.Thread(target=self._unfollow_loop, daemon=True).start()
+            if self.store.settings.get("auto_start"):
+                threading.Timer(2, self._auto_start).start()
 
     def refresh_semaphore(self):
         # Semaphore baru hanya untuk aksi berikutnya; yang sedang jalan
         # tetap melepas semaphore lamanya lewat referensi lokal.
         self.semaphore = threading.Semaphore(
-            clamp_paralel(self.store.settings.get("paralel")))
+            paralel_efektif(self.store.settings))
 
     def acquire_key(self, stop=None):
         """Ambil key paling longgar, maks 10 browser/key. None=STOP."""
@@ -619,6 +834,60 @@ class Engine:
             kid = steel_key_id(api_key)
             self.key_load[kid] = max(0, self.key_load.get(kid, 1) - 1)
 
+    def _auto_start(self):
+        if steel_keys(self.store.settings):
+            self.store.log("Auto-start: Jalankan Semua saat panel aktif.")
+            self.start_all()
+
+    def reset_settings(self):
+        rahasia = {k: self.store.settings.get(k) or ([] if k == "steel_api_keys" else "")
+                   for k in _SECRET_KEYS}
+        wallet = self.store.settings.get("steel_wallet_last")
+        baseline = self.store.settings.get("steel_wallet_baseline")
+        self.store.settings = dict(DEFAULT_SETTINGS)
+        self.store.settings.update(rahasia)
+        self.store.settings["steel_wallet_last"] = wallet
+        self.store.settings["steel_wallet_baseline"] = baseline
+        self.pr.settings = self.store.settings
+        self.store.save()
+        self.refresh_semaphore()
+        return "Setting dikembalikan ke bawaan (API key/password proxy tetap)."
+
+    def refresh_wallet(self, nama=""):
+        daftar = [self.store.find(nama)] if nama else list(self.store.accounts)
+        ok = gagal = 0
+        for a in daftar:
+            if not a or account_state(a) != "LENGKAP":
+                continue
+            try:
+                self.pr.fetch_wallet(a)
+                ok += 1
+                self.maybe_auto_wd(a)
+            except Exception:
+                gagal += 1
+        self.store.save()
+        total = sum(a["balance"] for a in self.store.accounts
+                    if (a.get("balance") or 0) > 0)
+        return (f"Saldo diperbarui: {ok} akun ok, {gagal} gagal, "
+                f"total ${total:.4f}.")
+
+    def wd_manual(self, nama):
+        a = self.store.find(nama)
+        if not a:
+            return "Akun tidak ketemu."
+        hasil = self._withdraw(a, paksa=True)
+        return hasil.get("message") or hasil.get("status") or "WD diproses."
+
+    def hapus_semua(self):
+        self.stop_all()
+        with self.lock:
+            self.desired.clear()
+        with self.store.lock:
+            n = len(self.store.accounts)
+            self.store.accounts = []
+            self.store.save()
+        return f"{n} akun dihapus dari panel (profile Steel tidak dihapus)."
+
     # ----- kontrol -----
     def start(self, nama, delay=0):
         a = self.store.find(nama)
@@ -635,17 +904,34 @@ class Engine:
             return f"[{nama}] parkir Suspend — pakai COBA LAGI (recheck manual)."
         if (a.get("feedback_until") or 0) > time.time():
             return f"[{nama}] parkir Feedback sampai cooldown habis."
+        if self.store.settings.get("mode_akun") == "satu" and \
+                any(n != nama for n in self.running):
+            return (f"[{nama}] mode Satu akun: akun lain sedang jalan, "
+                    "stop dulu atau ganti mode di Setting.")
+        if self.store.settings.get("batalkan_macet_awal"):
+            pend = a.get("pending")
+            if isinstance(pend, dict) and not pend.get("uncertain"):
+                # batal lokal: pending dibersihkan, tugas tetap di
+                # claimed (tidak diklik ulang). Status di pr.social
+                # tidak diubah (endpoint cancel tidak diketahui).
+                a["pending"] = None
+                self.store.save()
+                self.store.log(
+                    f"[{nama}] tugas macet {pend.get('task_id')} "
+                    "dibatalkan lokal saat mulai.", "sistem", nama)
         with self.lock:
             if nama in self.running:
                 return f"[{nama}] sudah jalan."
             stop = threading.Event()
             self.running[nama] = stop
+            self.desired.add(nama)
         threading.Thread(target=self._worker, args=(a, stop, delay),
                          daemon=True).start()
         return f"[{nama}] JALAN."
 
     def stop(self, nama):
         with self.lock:
+            self.desired.discard(nama)
             ev = self.running.pop(nama, None)
         if ev:
             ev.set()
@@ -657,6 +943,8 @@ class Engine:
         hasil = []
         daftar = [a for a in list(self.store.accounts)
                   if account_tab(a) == "akun"]
+        if self.store.settings.get("mode_akun") == "satu":
+            daftar = daftar[:1]
         for i, a in enumerate(daftar):
             hasil.append(self.start(a["nama"], delay=i * STAGGER_DETIK))
         self.wd_sweep_async()
@@ -667,6 +955,8 @@ class Engine:
         daftar = [a for a in list(self.store.accounts)
                   if account_tab(a) == "akun"
                   and a["nama"] not in self.running]
+        if self.store.settings.get("mode_akun") == "satu":
+            daftar = daftar[:1]
         for i, a in enumerate(daftar):
             hasil.append(self.start(a["nama"], delay=i * STAGGER_DETIK))
         return " | ".join(hasil) or "Tidak ada akun belum jalan."
@@ -692,7 +982,7 @@ class Engine:
                 f"saldo ${st['saldo']:.4f}.")
 
     # ----- tambah / hapus / parkir -----
-    def add_account(self, nama, pr_cookie_text, sessionid):
+    def add_account(self, nama, pr_cookie_text, sessionid, steel_profile_id="", ua=""):
         nama = str(nama or "").strip().lstrip("@")
         if not re.match(r"^[A-Za-z0-9._]{1,30}$", nama):
             raise ValueError("username IG tidak valid")
@@ -711,6 +1001,10 @@ class Engine:
                         "ketemu (export cookie-editor JSON dari pr.social)")
                 a.update(c)
                 a["account_id"] = 0
+            if str(steel_profile_id or "").strip():
+                a["steel_profile_id"] = str(steel_profile_id).strip()
+            if str(ua or "").strip():
+                a["ua"] = str(ua).strip()
             if str(sessionid or "").strip():
                 a["sessionid"] = str(sessionid).strip()
                 a["sesi_mati"] = False
@@ -780,10 +1074,10 @@ class Engine:
     def export_data(self):
         s = {k: v for k, v in self.store.settings.items()
              if k not in ("steel_api_key", "steel_api_keys", "proxy_pass")}
-        return {"app": "panel-steel-baru", "version": 1, "settings": s,
+        return {"app": "panel-steel-baru", "version": 2, "settings": s,
                 "accounts": self.store.accounts,
-                "wd_log": self.store.wd_log}
-
+                "wd_log": self.store.wd_log,
+                "events": self.store.events}
 
     @staticmethod
     def _buka_zip_backup(raw, password):
@@ -800,7 +1094,7 @@ class Engine:
                          pwd=(str(password or "").encode() or None))
         except RuntimeError:
             raise ValueError(
-                "password backup salah / belum diisi — isi password "
+                "password backup salah / belum diisi \u2014 isi password "
                 "backup panel lama lalu import lagi")
         except Exception:
             raise ValueError(
@@ -828,7 +1122,7 @@ class Engine:
             data = json.loads(text)
         except Exception:
             raise ValueError(
-                "file import bukan JSON valid — kalau backup ZIP "
+                "file import bukan JSON valid \u2014 kalau backup ZIP "
                 "berpassword, isi password backup panel lama dulu")
         if isinstance(data, dict) and data.get("encrypted"):
             raise ValueError(
@@ -842,10 +1136,15 @@ class Engine:
             raise ValueError("file import kosong: 0 akun")
         baru = ganti = 0
         with self.store.lock:
-            for k, v in ((data.get("settings") or {}) if isinstance(data, dict) else {}).items():
-                if k in DEFAULT_SETTINGS and \
-                        k not in ("steel_api_key", "steel_api_keys", "proxy_pass"):
-                    self.store.settings[k] = v
+            rahasia = {k: self.store.settings.get(k) or
+                       ([] if k == "steel_api_keys" else "")
+                       for k in _SECRET_KEYS}
+            if isinstance(data, dict) and isinstance(
+                    data.get("settings"), dict):
+                self.store.settings = clean_settings(
+                    data["settings"], self.store.settings)
+                self.store.settings.update(rahasia)
+                self.pr.settings = self.store.settings
             for row in rows:
                 if not isinstance(row, dict):
                     continue
@@ -877,6 +1176,10 @@ class Engine:
                     baru += 1
             if isinstance(data, dict) and isinstance(data.get("wd_log"), list):
                 self.store.wd_log = data["wd_log"][-500:]
+            if isinstance(data, dict) and isinstance(data.get("events"), list):
+                batas = int(self.store.settings.get("batas_log") or 2000)
+                self.store.events = [e for e in data["events"]
+                                     if isinstance(e, dict)][-batas:]
             if baru + ganti == 0:
                 raise ValueError(
                     "tidak ada akun valid di file (butuh nama/username)")
@@ -939,13 +1242,13 @@ class Engine:
             self.store.save()
         self.store.log(message, "wd", a["nama"])
 
-    def _withdraw(self, a):
+    def _withdraw(self, a, paksa=False):
         with self.wd_lock:
-            return self._withdraw_locked(a)
+            return self._withdraw_locked(a, paksa=paksa)
 
-    def _withdraw_locked(self, a):
+    def _withdraw_locked(self, a, paksa=False):
         nama = a["nama"]
-        if not self.store.settings.get("wd_auto"):
+        if not paksa and not self.store.settings.get("wd_auto"):
             return {"status": "skip", "message": f"[{nama}] Auto WD mati."}
         if time.time() - (a.get("wd_error_time") or 0) < 3600:
             return {"status": "skip", "message": f"[{nama}] WD cooldown error."}
@@ -1007,6 +1310,7 @@ class Engine:
                 self.pr.fetch_wallet(a)
             except Exception:
                 a["balance"] = max(0.0, bal - amount)
+                a["balance_time"] = time.time()
             if wd_amount(a.get("balance")) is None:
                 a["wd_armed"] = True
             self.store.save()
@@ -1053,7 +1357,7 @@ class Engine:
         a["last_submit"] = time.time()
         return True
 
-    def _catat_steel(self, a, hasil, api_key=None):
+    def _catat_steel(self, a, hasil, api_key=""):
         if hasil.get("profile_id"):
             a["steel_profile_id"] = hasil["profile_id"]
             if api_key:
@@ -1074,11 +1378,14 @@ class Engine:
         nama = a["nama"]
         if hasil == "feedback":
             a["feedback_count"] = int(a.get("feedback_count") or 0) + 1
-            cd = feedback_cooldown(a["feedback_count"])
+            cd = feedback_cooldown(a["feedback_count"],
+                                   self.store.settings.get("istirahat_action_block_jam", 24))
             a["feedback_until"] = now + cd
             a["feedback_info"] = str(info)[:200]
-            self.store.log(f"[{nama}] FEEDBACK, parkir {cd // 3600} jam. "
-                           "Recheck manual sesudah cooldown.",
+            self.store.log(f"[{nama}] FEEDBACK, istirahat {cd // 3600} jam"
+                           + (" lalu lanjut otomatis." if
+                              self.store.settings.get("lanjut_otomatis")
+                              else ". Recheck manual sesudah cooldown."),
                            "feedback", nama)
         elif hasil == "suspend":
             a["suspend_parked"] = True
@@ -1116,7 +1423,25 @@ class Engine:
                 if (a.get("feedback_until") or 0) > now:
                     self._set_status(nama, "FEEDBACK",
                                      a.get("feedback_info") or "")
-                    break
+                    if not s.get("lanjut_otomatis"):
+                        break
+                    if not self._sleep(min(60, a["feedback_until"] - now),
+                                       stop):
+                        break
+                    continue
+                if a.get("feedback_until"):
+                    # cooldown habis: jeda tambahan lalu lanjut
+                    jeda_lanjut = int(s.get("jeda_lanjut_detik") or 0)
+                    if jeda_lanjut:
+                        self._set_status(nama, "istirahat",
+                                         f"jeda lanjut {jeda_lanjut} detik")
+                        if not self._sleep(jeda_lanjut, stop):
+                            break
+                    a["feedback_until"] = 0
+                    a["feedback_info"] = ""
+                    self.store.save()
+                    self.store.log(f"[{nama}] istirahat selesai, lanjut "
+                                   "otomatis.", "sistem", nama)
                 if (a.get("rest_until") or 0) > now:
                     self._set_status(nama, "istirahat",
                                      a.get("rest_info") or "")
@@ -1134,24 +1459,118 @@ class Engine:
                     if not self._sleep(min(300, tunggu), stop):
                         break
                     continue
-                jeda = jeda_wait(a.get("last_action") or 0, now,
-                                 s["jeda_menit"])
+                jeda = max(jeda_wait(a.get("last_action") or 0, now,
+                                     s["jeda_menit"]),
+                           jeda_wait(a.get("last_action") or 0, now,
+                                     int(s.get("jeda_aman_detik") or 0) / 60))
                 if jeda > 0:
-                    self._set_status(nama, "jeda",
-                                     f"jeda {s['jeda_menit']} menit")
+                    self._set_status(
+                        nama, "jeda",
+                        f"jeda {s['jeda_menit']} menit / aman "
+                        f"{s.get('jeda_aman_detik')} detik")
                     if not self._sleep(min(60, jeda), stop):
                         break
                     continue
                 if not self._satu_tugas(a, stop):
-                    if not self._sleep(60, stop):
+                    kosong = int(s.get("jeda_cek_kosong_detik") or 60)
+                    if not self._sleep(kosong, stop):
                         break
         finally:
             with self.lock:
                 if self.running.get(nama) is stop:
                     del self.running[nama]
+                mau_jalan = nama in self.desired
             if (self.status.get(nama) or {}).get("status") not in (
                     "FEEDBACK", "SUSPEND", "SESI MATI"):
                 self._set_status(nama, "berhenti", "")
+            # Auto-restart hanya untuk berhenti tak terduga: TIDAK untuk
+            # Suspend/Feedback/sesi mati, dan tidak kalau user STOP.
+            if (mau_jalan and not stop.is_set()
+                    and self.store.settings.get("auto_restart")
+                    and not a.get("suspend_parked")
+                    and not a.get("sesi_mati")
+                    and (a.get("feedback_until") or 0) <= time.time()):
+                jeda_r = int(self.store.settings.get(
+                    "jeda_restart_detik") or 5)
+                self.store.log(f"[{nama}] worker berhenti, auto-restart "
+                               f"dalam {jeda_r} detik.", "sistem", nama)
+                threading.Timer(jeda_r, self._restart_worker,
+                                args=(nama,)).start()
+
+    def _restart_worker(self, nama):
+        with self.lock:
+            if nama not in self.desired or nama in self.running:
+                return
+        self.start(nama)
+
+    # ----- unfollow terjadwal (default MATI, belum terbukti live) -----
+    def _unfollow_loop(self):
+        while True:
+            time.sleep(60)
+            try:
+                s = self.store.settings
+                if not s.get("unfollow_aktif"):
+                    continue
+                now = time.time()
+                hari = hari_key(now, s.get("offset_timezone_jam", 7))
+                if jam_lokal(now, s.get("offset_timezone_jam", 7)) != \
+                        int(s.get("unfollow_jam") or 23):
+                    continue
+                if self._unfollow_hari == hari:
+                    continue
+                self._unfollow_hari = hari
+                self._unfollow_jalankan(now)
+            except Exception as e:
+                self.store.log(f"Unfollow terjadwal error: {e}", "error")
+
+    def _unfollow_jalankan(self, now=None):
+        import random as _random
+        import steel_browser
+        s = self.store.settings
+        mulai = time.time()
+        batas = mulai + int(s.get("unfollow_durasi_menit") or 30) * 60
+        per_gelombang = int(s.get("unfollow_per_gelombang") or 20)
+        dilakukan = 0
+        for a in list(self.store.accounts):
+            if time.time() > batas:
+                break
+            if account_tab(a) != "akun" or a.get("sesi_mati"):
+                continue
+            for target in pilih_unfollow(a, s, now):
+                if time.time() > batas:
+                    break
+                api_key = self.acquire_key()
+                try:
+                    hasil = steel_browser.do_action(
+                        api_key, a, s, "unfollow", target)
+                finally:
+                    self.release_key(api_key)
+                self._catat_steel(a, hasil, api_key)
+                if hasil["status"] == "ok":
+                    a["followed"] = [f for f in a.get("followed") or []
+                                     if f.get("target") != target]
+                    self.store.save()
+                    self.store.log(f"[{a['nama']}] unfollow {target} OK.",
+                                   "sukses", a["nama"])
+                else:
+                    self._parkir(a, hasil["status"],
+                                 hasil.get("info") or "")
+                    self.store.log(
+                        f"[{a['nama']}] unfollow {target}: "
+                        f"{hasil['status']} {hasil.get('info')}",
+                        "error", a["nama"])
+                    break
+                dilakukan += 1
+                if dilakukan % per_gelombang == 0:
+                    time.sleep(int(s.get(
+                        "unfollow_jeda_gelombang_detik") or 0))
+                else:
+                    time.sleep(_random.randint(
+                        int(s.get("unfollow_jeda_min_detik") or 45),
+                        int(s.get("unfollow_jeda_max_detik") or 80)))
+        self.store.log(f"Unfollow terjadwal selesai: {dilakukan} aksi.",
+                       "sistem")
+        return dilakukan
 
     def _satu_tugas(self, a, stop):
         import steel_browser
@@ -1178,6 +1597,14 @@ class Engine:
                 if tid in self.inflight:
                     continue
                 self.inflight[tid] = nama
+            cukup, tunggu_kuota = kuota_cukup(
+                a, self.store.settings, tugas["action"])
+            if not cukup:
+                self._set_status(
+                    nama, "kuota",
+                    f"kuota belum cukup untuk {tugas['action']}, "
+                    f"refill ~{tunggu_kuota} detik lagi")
+                return False
             try:
                 if not self._pace_submit(a, stop):
                     return True
@@ -1204,8 +1631,18 @@ class Engine:
                 a["history"] = [t for t in a["history"]
                                 if time.time() - t < 86400]
                 a["last_action"] = time.time()
+                kuota_pakai(a, self.store.settings, tugas["action"])
                 self.store.save()
                 self._set_status(nama, tugas["action"], "", target)
+                tahan = int(self.store.settings.get(
+                    "tahan_tugas_detik") or 0)
+                if tahan:
+                    self._set_status(nama, "tahan tugas",
+                                     f"tahan {tahan} detik sebelum aksi",
+                                     target)
+                    if not self._sleep(tahan, stop):
+                        return True
+                    self._set_status(nama, tugas["action"], "", target)
                 sem = self.semaphore
                 while not sem.acquire(timeout=2):
                     if stop.is_set():
@@ -1255,6 +1692,28 @@ class Engine:
                     return True
                 a["feedback_until"] = a["feedback_count"] = 0
                 a["feedback_info"] = ""
+                hari = hari_key(time.time(), self.store.settings.get(
+                    "offset_timezone_jam", 7))
+                if a.get("earn_date") != hari:
+                    a["earn_date"], a["earn_today"] = hari, 0.0
+                    a["reward_today"] = 0.0
+                try:
+                    reward = float(row.get("reward") or 0)
+                except (TypeError, ValueError):
+                    reward = 0.0
+                a["reward_today"] = round(
+                    float(a.get("reward_today") or 0) + reward, 6)
+                a.setdefault("history_aksi", []).append(
+                    {"t": time.time(), "action": tugas["action"],
+                     "target": target, "reward": reward})
+                a["history_aksi"] = [x for x in a["history_aksi"]
+                                     if time.time() - x.get("t", 0) < 86400]
+                if tugas["action"] == "follow" and target:
+                    if target not in [f.get("target") for f in
+                                      a.get("followed") or []]:
+                        a.setdefault("followed", []).append(
+                            {"target": target, "time": time.time()})
+                self.store.save()
                 self._api_check(a, tid, r, stop)
                 if tid not in a.setdefault("queue", []):
                     a["queue"].append(tid)
@@ -1280,9 +1739,16 @@ class Engine:
         return False
 
     def _api_check(self, a, tid, start_resp, stop):
-        self._sleep(min(30, (start_resp.get("submit_after_sec") or 5) + 2),
+        s = self.store.settings
+        jeda_lapor = int(s.get("jeda_lapor_detik") or 0)
+        self._sleep(max(jeda_lapor,
+                        min(30, (start_resp.get("submit_after_sec") or 5) + 2)),
                     stop)
-        for _ in range(start_resp.get("attempts_max") or 5):
+        batas = int(s.get("batas_cek_status") or 3)
+        maks_server = start_resp.get("attempts_max")
+        if maks_server:
+            batas = min(batas, int(maks_server))
+        for _ in range(max(1, batas)):
             if stop.is_set() or not self._pace_submit(a, stop):
                 return
             try:
@@ -1321,7 +1787,7 @@ class Engine:
                                 if now - t < 3600]),
                 "feedback_until": a.get("feedback_until") or 0,
                 "rest_until": a.get("rest_until") or 0,
-                "profile_set": bool(a.get("steel_profile_id") or a.get("steel_profiles")),
+                "profile_set": bool(a.get("steel_profile_id")),
                 "proxy_on": bool(self.store.settings.get("proxy_on")),
                 "steel_sessions": a.get("steel_sessions") or 0,
                 "steel_credits": round(float(a.get("steel_credits") or 0), 4),
@@ -1329,6 +1795,29 @@ class Engine:
                 "pending_uncertain": bool(
                     isinstance(a.get("pending"), dict)
                     and a["pending"].get("uncertain")),
+                "earn_today": round(float(a.get("earn_today") or 0), 4)
+                    if a.get("earn_date") == hari_key(
+                        now, self.store.settings.get(
+                            "offset_timezone_jam", 7)) else 0,
+                "reward_today": round(float(a.get("reward_today") or 0), 4)
+                    if a.get("earn_date") == hari_key(
+                        now, self.store.settings.get(
+                            "offset_timezone_jam", 7)) else 0,
+                "follow_hari_ini": len(
+                    [x for x in a.get("history_aksi") or []
+                     if x.get("action") == "follow"
+                     and now - x.get("t", 0) < 86400]),
+                "like_hari_ini": len(
+                    [x for x in a.get("history_aksi") or []
+                     if x.get("action") == "like"
+                     and now - x.get("t", 0) < 86400]),
+                "rest_sisa_detik": max(
+                    0, int(max(a.get("feedback_until") or 0,
+                               a.get("rest_until") or 0) - now)),
+                "kuota": round(kuota_sekarang(
+                    a, self.store.settings, now), 2)
+                    if self.store.settings.get("kuota_aktif") else None,
+                "followed": len(a.get("followed") or []),
             })
         total_credits = round(sum(x["steel_credits"] for x in akun), 4)
         wallet_last = float(self.store.settings.get("steel_wallet_last") or 0)
@@ -1351,9 +1840,12 @@ class Engine:
             "steel_sessions": sum(x["steel_sessions"] for x in akun),
             "steel_credits": total_credits,
             "steel_sisa_est": sisa_est,
+            "earn_today": round(sum(x["earn_today"] for x in akun), 4),
+            "surfing_aktif": bool(self.store.settings.get("surfing_aktif")),
+            "unfollow_aktif": bool(self.store.settings.get("unfollow_aktif")),
         }
         return {"settings": public_settings(self.store.settings),
                 "stats": stats, "accounts": akun,
                 "wd_log": list(reversed(self.store.wd_log[-100:])),
-                "events": list(reversed(self.store.events[-200:])),
+                "events": list(reversed(self.store.events[-500:])),
                 "now": now}

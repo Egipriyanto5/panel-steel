@@ -2,8 +2,8 @@
 # Installer sederhana Panel Steel BARU.
 # - Docker kalau ada, selain itu venv + systemd (kalau root) / manual.
 # - .env dan data/ TIDAK ditimpa saat update.
-# - Bind default 0.0.0.0 port 18082 (localhost). Akses luar: SSH tunnel /
-#   Tailscale / HTTPS reverse proxy. Jangan asal buka 0.0.0.0.
+# - Bind default 0.0.0.0 port 18082. Akses langsung http://IP-VPS:18082.
+#   Password dashboard wajib; jangan sebar IP+password.
 set -euo pipefail
 cd "$(dirname "$0")"
 

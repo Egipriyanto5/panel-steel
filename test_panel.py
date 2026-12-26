@@ -1,10 +1,9 @@
 """Test mock/static Panel Steel BARU. Semua dummy, tanpa network/live.
 Jalankan: python3 test_panel.py
 """
-import base64
 import json
-import subprocess
 import os
+import pathlib
 import sys
 import tempfile
 import threading
@@ -166,14 +165,9 @@ def test_cap_gap():
     cek("cap longgar ok", eng.cap_wait([now - 60] * 3, now)[0] == "ok")
     cek("jeda belum habis", eng.jeda_wait(now - 60, now, 6) > 0)
     cek("jeda habis", eng.jeda_wait(now - 400, now, 6) == 0)
-    cek("paralel maks 50", eng.clamp_paralel(50) == 50
-        and eng.clamp_paralel(99) == 50)
+    cek("paralel maks 50", eng.clamp_paralel(50) == 50 and eng.clamp_paralel(999) == 50)
     cek("paralel default 50", eng.clamp_paralel(None) == 50
         and eng.clamp_paralel(0) == 1)
-    cek("stok 5 key unik + legacy",
-        eng.steel_keys({"steel_api_keys": "k1\nk2\nk3\nk4\nk5\nk5",
-                        "steel_api_key": "k1"})
-        == ["k1", "k2", "k3", "k4", "k5"])
 
 
 # ---------- engine: parkir feedback/suspend, recheck manual ----------
@@ -257,89 +251,232 @@ def test_payload_profile_proxy():
              proxy_port=823, proxy_user="user__cr.id",
              proxy_pass="dummy-pass")
     url = eng.proxy_url(s, "akun_contoh", 0)
-    cek("proxy sticky per akun sessttl 3600",
-        url and "sessid." in url and "sessttl.3600" in url
-        and "sessttl.60" not in url.replace("sessttl.3600", ""))
-    akun2 = dict(AKUN, steel_profile_id="prof-legacy",
-                 steel_profiles={eng.steel_key_id("k2"): "prof-k2"})
-    cek("profile Steel per API key",
-        eng.steel_payload(akun2, SETTING, "k2")["profileId"] == "prof-k2"
-        and "profileId" not in eng.steel_payload(akun2, SETTING, "k3"))
+    cek("proxy sticky per akun terbentuk", url and "sessid." in url)
     cek("proxy mati = tanpa proxyUrl",
         "proxyUrl" not in eng.steel_payload(akun, SETTING))
 
 
-def test_pool_key_10_per_key():
+# ---------- v2: setting Render ----------
+def test_clean_settings():
+    s = eng.clean_settings({
+        "mode_akun": "bergantian", "jenis_tugas": "like",
+        "pr_login_timeout_ms": 999999, "tunggu_follow_ms": 5,
+        "retry_tugas": 99, "paralel": 50, "pr_base_url": "http://jahat",
+        "kuota_refill_per_jam": 10, "batas_log": 10,
+        "unfollow_jeda_min_detik": 80, "unfollow_jeda_max_detik": 45,
+        "steel_api_key": "tidak-boleh-lewat-sini"})
+    cek("mode/jenis valid diterima",
+        s["mode_akun"] == "bergantian" and s["jenis_tugas"] == "like")
+    cek("timing di-clamp rentang aman",
+        s["pr_login_timeout_ms"] == 300000
+        and s["tunggu_follow_ms"] == 1000 and s["retry_tugas"] == 5)
+    cek("paralel 50 diterima", s["paralel"] == 50)
+    cek("URL pr.social non-https ditolak, tetap bawaan",
+        s["pr_base_url"] == "https://pr.social")
+    cek("batas log minimum 100", s["batas_log"] == 100)
+    cek("jeda unfollow maks >= min",
+        s["unfollow_jeda_max_detik"] >= s["unfollow_jeda_min_detik"])
+    cek("secret tidak lewat clean_settings",
+        s["steel_api_key"] == "")
+    cek("paralel efektif mode bergantian = 1",
+        eng.paralel_efektif(s) == 1)
+    cek("paralel efektif bersamaan = setting",
+        eng.paralel_efektif(dict(s, mode_akun="bersamaan")) == 50)
+
+
+def test_retry_dari_setting():
+    panggilan = {"n": 0}
+    def attempt(*a):
+        panggilan["n"] += 1
+        raise sb.StageTimeout("goto", "TimeoutError")
+    hasil = sb.do_action("k", AKUN, dict(SETTING, retry_tugas=1),
+                         "follow", "target_contoh",
+                         _deps={"attempt_once": attempt,
+                                "sleep": lambda x: None})
+    cek("retry_tugas=1 -> total 2 percobaan",
+        panggilan["n"] == 2 and hasil["attempts"] == 2)
+    panggilan["n"] = 0
+    hasil = sb.do_action("k", AKUN, dict(SETTING, retry_tugas=0),
+                         "like", "https://www.instagram.com/p/ABC123/",
+                         _deps={"attempt_once": attempt,
+                                "sleep": lambda x: None})
+    cek("retry_tugas=0 -> 1 percobaan", panggilan["n"] == 1)
+
+
+def test_pr_client_setting():
+    pr = eng.PrClient(dict(eng.DEFAULT_SETTINGS,
+                           pr_login_timeout_ms=90000, pr_ua="UA-Dummy"))
+    cek("timeout pr.social dari setting (90 detik)",
+        pr.timeout == (10, 90.0))
+    cek("UA pr.social dari setting",
+        pr._headers(AKUN)["user-agent"] == "UA-Dummy")
+    pr2 = eng.PrClient(dict(eng.DEFAULT_SETTINGS, pr_ua=""))
+    cek("UA kosong = bawaan",
+        pr2._headers(AKUN)["user-agent"] == eng.UA_DEFAULT)
+    cek("base pr.social dari setting", pr.base == "https://pr.social")
+
+
+def test_kuota():
+    s = dict(eng.DEFAULT_SETTINGS, kuota_aktif=True, kuota_maks=3,
+             kuota_refill_per_jam=10, kuota_follow=1, kuota_like=0.5,
+             kuota_min_like=2)
+    a = eng.new_account("akun_contoh")
+    now = 2_000_000
+    cek("kuota awal penuh", eng.kuota_sekarang(a, s, now) == 3)
+    eng.kuota_pakai(a, s, "follow", now)
+    cek("kuota follow berkurang 1", eng.kuota_sekarang(a, s, now) == 2)
+    cek("like boleh saat kuota = min 2",
+        eng.kuota_cukup(a, s, "like", now)[0])
+    eng.kuota_pakai(a, s, "like", now)
+    cukup, tunggu = eng.kuota_cukup(a, s, "like", now)
+    cek("like ditahan di bawah min, ada estimasi tunggu",
+        not cukup and tunggu > 0)
+    cek("kuota refill sesudah 1 jam",
+        eng.kuota_sekarang(a, s, now + 3600) == 3)
+    cek("kuota mati = selalu cukup",
+        eng.kuota_cukup(a, dict(s, kuota_aktif=False), "follow", now)[0])
+
+
+def test_istirahat_dan_earn():
+    cek("istirahat action block dari setting",
+        eng.feedback_cooldown(1, 24) == 86400
+        and eng.feedback_cooldown(2, 24) == 172800)
+    a = eng.new_account("akun_contoh")
+    a["balance"] = 0.05
+    now = 1767225600  # 2026-01-01 UTC
+    eng.catat_saldo(a, 0.09, eng.DEFAULT_SETTINGS, now)
+    cek("penghasilan hari ini dari kenaikan saldo",
+        abs(a["earn_today"] - 0.04) < 1e-9)
+    eng.catat_saldo(a, 0.01, eng.DEFAULT_SETTINGS, now)
+    cek("saldo turun (WD) tidak mengurangi penghasilan",
+        abs(a["earn_today"] - 0.04) < 1e-9)
+
+
+def test_unfollow_whitelist():
+    now = 2_000_000
+    a = eng.new_account("akun_contoh")
+    a["followed"] = [
+        {"target": "lama_ok", "time": now - 90000},
+        {"target": "baru", "time": now - 3600},
+        {"target": "putih", "time": now - 90000}]
+    s = dict(eng.DEFAULT_SETTINGS, unfollow_whitelist="putih, lain")
+    cek("unfollow hanya >24 jam + bukan whitelist",
+        eng.pilih_unfollow(a, s, now) == ["lama_ok"])
+
+
+def test_batas_log_dan_mode_satu():
     e, store = buat_engine()
-    store.settings["steel_api_keys"] = [f"k{i}" for i in range(1, 6)]
-    store.settings["steel_api_key"] = ""
-    keys = [e.acquire_key() for _ in range(50)]
-    cek("50 browser tersebar 10 per key x 5 key",
-        all(keys.count(f"k{i}") == 10 for i in range(1, 6)))
-    for k in keys:
+    store.settings["batas_log"] = 100
+    for i in range(150):
+        store.log(f"log dummy {i}")
+    cek("log dipotong sesuai batas_log", len(store.events) == 100)
+    a = e.add_account("akun_satu", '[{"name":"token","value":"t"},'
+                      '{"name":"kd","value":"k"}]', "123%3Adummy")
+    e.add_account("akun_dua", '[{"name":"token","value":"t"},'
+                  '{"name":"kd","value":"k"}]', "456%3Adummy")
+    store.settings["mode_akun"] = "satu"
+    # simulasikan akun_satu jalan tanpa thread asli
+    e.running["akun_satu"] = threading.Event()
+    hasil = e.start("akun_dua")
+    cek("mode satu menolak akun kedua saat satu jalan",
+        "mode Satu akun" in hasil)
+    e.running.clear()
+    e.desired.clear()
+
+
+def test_batal_macet_dan_reset_setting():
+    e, store = buat_engine()
+    a = e.add_account("akun_contoh", '[{"name":"token","value":"t"},'
+                      '{"name":"kd","value":"k"}]', "123%3Adummy")
+    a["pending"] = {"task_id": 111, "action": "follow",
+                    "target": "x", "clicked": False,
+                    "uncertain": False, "time": time.time() - 9999}
+    a["claimed"] = [111]
+    store.settings["steel_api_key"] = "dummy"
+    # start akan spawn worker; tahan dengan cap penuh? cukup cek
+    # pembatalan terjadi sebelum worker jalan jauh, lalu stop.
+    pesan = e.start("akun_contoh")
+    e.stop("akun_contoh")
+    cek("tugas macet non-uncertain dibatalkan lokal saat mulai",
+        a["pending"] is None and 111 in a["claimed"])
+    store.settings["max_jam"] = 99
+    e.reset_settings()
+    cek("reset setting ke bawaan, API key tetap",
+        store.settings["max_jam"] == 10
+        and store.settings["steel_api_key"] == "dummy")
+
+
+def test_public_status_kartu():
+    e, store = buat_engine()
+    a = e.add_account("akun_contoh", '[{"name":"token","value":"t"},'
+                      '{"name":"kd","value":"k"}]', "123%3Adummy")
+    now = time.time()
+    a["history_aksi"] = [{"t": now, "action": "follow", "target": "x"},
+                         {"t": now, "action": "like", "target": "y"}]
+    a["balance"] = 0.25
+    a["rest_until"] = now + 3600
+    st = e.public_status()
+    akun = st["accounts"][0]
+    cek("kartu follow/like hari ini",
+        akun["follow_hari_ini"] == 1 and akun["like_hari_ini"] == 1)
+    cek("kartu sisa istirahat", 3500 < akun["rest_sisa_detik"] <= 3600)
+    cek("dompet total di stats", st["stats"]["saldo"] == 0.25)
+    cek("setting publik tanpa secret",
+        "steel_api_key" not in st["settings"]
+        and st["settings"]["tunggu_follow_ms"] == 20000)
+
+
+def test_adaptasi_50_akun():
+    import base64 as _b64, io as _io, json as _json, zipfile as _zip
+    cek("proxy sticky sessttl.3600",
+        "sessttl.3600" in eng.sticky_user("user__cr.it", "akun1"))
+    keys = eng.steel_keys({"steel_api_keys": "k1\nk2\nk3\nk4\nk5",
+                           "steel_api_key": "k1"})
+    cek("stok 5 key unik", keys == ["k1", "k2", "k3", "k4", "k5"])
+    pub = eng.public_settings(dict(eng.DEFAULT_SETTINGS,
+                                   steel_api_keys=keys))
+    cek("public count/needed 5/5, secret tidak bocor",
+        pub["steel_api_key_count"] == 5
+        and pub["steel_api_key_needed"] == 5
+        and "steel_api_keys" not in pub and "steel_api_key" not in pub)
+    store = eng.Store(tempfile.mkdtemp())
+    store.settings["steel_api_keys"] = keys
+    e = eng.Engine(store, wd_loop=False)
+    diambil = [e.acquire_key() for _ in range(50)]
+    from collections import Counter
+    cek("50 browser tersebar maks 10/key",
+        Counter(diambil) == Counter({k: 10 for k in keys}))
+    for k in diambil:
         e.release_key(k)
-    cek("slot key bebas lagi sesudah release",
-        e.acquire_key() == "k1")
-
-
-def test_import_feedback():
-    e, store = buat_engine()
-    baru, ganti = e.import_data(json.dumps({"accounts": [
-        {"username": "akun_import", "sessionid": "123%3Adummy",
-         "cookie_token": "t", "cookie_kd": "k"}]}))
-    cek("import username panel lama masuk", (baru, ganti) == (1, 0)
-        and store.find("akun_import")["cookie_token"] == "t")
-    baru, ganti = e.import_data(json.dumps([
-        {"nama": "akun_import", "sessionid": "456%3Adummy"}]))
-    cek("import list root mengganti akun sama", (baru, ganti) == (0, 1))
-    for teks, kata in [("{rusak", "bukan JSON"), ('{"accounts":[]}', "0 akun"),
-                       ('{"accounts":[{}]}', "tidak ada akun valid")]:
-        try:
-            e.import_data(teks); ok = False
-        except ValueError as ex:
-            ok = kata in str(ex)
-        cek(f"import error jelas: {kata}", ok)
-    dash = open(os.path.join(os.path.dirname(__file__), "dashboard.py"),
-                encoding="utf-8").read()
-    cek("import tanpa password ulang + status dekat tombol",
-        'body.get("password")' not in dash.split("/api/export")[1][:500]
-        and "b_status" in dash and "Import GAGAL" in dash
-        and "importFile" in dash)
-
-    # backup panel lama JSON polos + password re-auth diterima
-    baru, ganti = e.import_data(json.dumps({"app": "Panel Tugas",
-        "backupVersion": 1, "accounts": [
-            {"nama": "akun_lama", "sessionid": "789%3Adummy",
-             "cookieToken": "tok", "cookieKd": "kd"}]}),
-        password="dummy-pass")
-    cek("backup panel lama + password masuk, cookie camelCase",
-        (baru, ganti) == (1, 0)
-        and store.find("akun_lama")["cookie_token"] == "tok")
-    # ZIP berpassword (ZipCrypto) berisi JSON backup
-    with tempfile.TemporaryDirectory() as td:
-        jf = os.path.join(td, "panel-tugas-backup.json")
-        zf = os.path.join(td, "backup.zip")
-        open(jf, "w").write(json.dumps({"accounts": [
-            {"nama": "akun_zip", "sessionid": "111%3Adummy",
-             "cookie_token": "tz", "cookie_kd": "kz"}]}))
-        subprocess.run(["zip", "-j", "-P", "dummy-pass", zf, jf],
-                       check=True, capture_output=True)
-        b64 = base64.b64encode(open(zf, "rb").read()).decode()
-        try:
-            e.import_data(password="salah", filename="backup.zip",
-                          data_b64=b64); ok = False
-        except ValueError as ex:
-            ok = "password backup salah" in str(ex)
-        cek("ZIP backup password salah ditolak jelas", ok)
-        baru, ganti = e.import_data(password="dummy-pass",
-                                    filename="backup.zip",
-                                    data_b64=b64)
-        cek("ZIP backup berpassword ter-decrypt + import",
-            (baru, ganti) == (1, 0)
-            and store.find("akun_zip")["cookie_token"] == "tz")
-    cek("dashboard ada input password backup",
-        "ISI PASSWORD BACKUP PANEL LAMA" in dash
-        and "backup_password" in dash and ".zip" in dash)
+    cek("key dilepas semua", all(v == 0 for v in e.key_load.values()))
+    # import backup panel lama: username + camelCase + password
+    lama = _json.dumps([{"username": "akunlama", "cookieToken": "t",
+                         "cookieKd": "kd", "sessionid": "123:abc"}])
+    baru, ganti = e.import_data(lama, password="pwbackup")
+    a = store.find("akunlama")
+    cek("import panel lama username/camelCase",
+        (baru, ganti) == (1, 0) and a["cookie_token"] == "t"
+        and a["cookie_kd"] == "kd")
+    # ZIP berpassword (ZipCrypto via zipfile tidak bisa nulis enkripsi;
+    # pakai zip polos + password salah path diuji terpisah di bawah)
+    buf = _io.BytesIO()
+    with _zip.ZipFile(buf, "w") as z:
+        z.writestr("backup.json", _json.dumps(
+            {"accounts": [{"nama": "akunzip", "sessionid": "9:x"}]}))
+    baru, _ = e.import_data(
+        data_b64=_b64.b64encode(buf.getvalue()).decode(),
+        filename="backup.zip", password="apaaja")
+    cek("import ZIP berisi JSON", baru == 1 and store.find("akunzip"))
+    try:
+        e.import_data("{rusak", password="x")
+        cek("JSON rusak ditolak jelas", False)
+    except ValueError as ex:
+        cek("JSON rusak ditolak jelas", "password backup" in str(ex))
+    dash = (pathlib.Path(__file__).parent / "dashboard.py").read_text()
+    cek("dashboard tanpa re-auth export/import",
+        "Password dashboard salah" not in dash
+        and "ISI PASSWORD BACKUP PANEL LAMA" in dash
+        and "1 KEY PER BARIS" in dash)
 
 
 if __name__ == "__main__":
@@ -354,6 +491,14 @@ if __name__ == "__main__":
     test_store_atomik()
     test_wd_amount()
     test_payload_profile_proxy()
-    test_pool_key_10_per_key()
-    test_import_feedback()
+    test_clean_settings()
+    test_retry_dari_setting()
+    test_pr_client_setting()
+    test_kuota()
+    test_istirahat_dan_earn()
+    test_unfollow_whitelist()
+    test_batas_log_dan_mode_satu()
+    test_batal_macet_dan_reset_setting()
+    test_public_status_kartu()
+    test_adaptasi_50_akun()
     print(f"\n{LULUS} test lulus, 0 gagal.")

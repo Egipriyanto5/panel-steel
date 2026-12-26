@@ -24,7 +24,7 @@ import time
 
 import requests
 
-from engine import STEEL_BASE, UA_DEFAULT, classify_page, \
+from engine import DATA_DIR, STEEL_BASE, UA_DEFAULT, classify_page, \
     ds_user_id_from_sessionid, steel_payload
 
 # timeout per tahap (detik, kecuali klik/tunggu dalam ms untuk Playwright)
@@ -164,7 +164,7 @@ def _tombol_ada(page, teks_list):
     return None
 
 
-def _klik_follow(page):
+def _klik_follow(page, tunggu_ms=T_TUNGGU_MS):
     """Return 'sudah follow'/'klik follow'/None.
     Raise StageTimeout kalau tombol tidak muncul (sebelum klik),
     ClickUncertain kalau klik dicoba tapi hasilnya tidak pasti."""
@@ -177,7 +177,7 @@ def _klik_follow(page):
         # beri waktu halaman selesai render sekali
         try:
             page.wait_for_selector(
-                "button", timeout=T_TUNGGU_MS, state="visible")
+                "button", timeout=tunggu_ms, state="visible")
         except Exception as e:
             raise StageTimeout("tunggu tombol follow",
                                type(e).__name__)
@@ -196,7 +196,7 @@ def _klik_follow(page):
     return "klik follow"
 
 
-def _klik_like(page):
+def _klik_like(page, tunggu_ms=T_TUNGGU_MS):
     for label in ("Unlike", "Batal Suka"):
         try:
             if page.locator(f'svg[aria-label="{label}"]').count():
@@ -215,7 +215,7 @@ def _klik_like(page):
     if ikon is None:
         try:
             page.wait_for_selector("article, main",
-                                   timeout=T_TUNGGU_MS, state="visible")
+                                   timeout=tunggu_ms, state="visible")
         except Exception as e:
             raise StageTimeout("tunggu tombol like", type(e).__name__)
         for label in ("Like", "Suka"):
@@ -233,6 +233,71 @@ def _klik_like(page):
     except Exception as e:
         raise ClickUncertain(f"klik like uncertain: {type(e).__name__}")
     return "klik like"
+
+
+def _klik_unfollow(page, tunggu_ms=T_TUNGGU_MS):
+    """Klik Following -> Unfollow. Klik uncertain tidak di-retry."""
+    btn = _tombol_ada(page, ("Following", "Mengikuti"))
+    if btn is None:
+        try:
+            page.wait_for_selector("button", timeout=tunggu_ms,
+                                   state="visible")
+        except Exception as e:
+            raise StageTimeout("tunggu tombol following",
+                               type(e).__name__)
+        btn = _tombol_ada(page, ("Following", "Mengikuti"))
+        if btn is None:
+            if _tombol_ada(page, ("Follow", "Follow Back",
+                                  "Ikuti", "Ikuti Balik")):
+                return "sudah tidak follow"
+            return None
+    try:
+        btn.click(timeout=T_KLIK_MS)
+    except Exception as e:
+        raise ClickUncertain(f"klik following uncertain: "
+                             f"{type(e).__name__}")
+    page.wait_for_timeout(1200)
+    konfirmasi = _tombol_ada(page, ("Unfollow", "Berhenti Mengikuti"))
+    if konfirmasi is None:
+        raise ClickUncertain("klik following terjadi, tombol unfollow "
+                             "tidak ketemu")
+    try:
+        konfirmasi.click(timeout=T_KLIK_MS)
+    except Exception as e:
+        raise ClickUncertain(f"klik unfollow uncertain: "
+                             f"{type(e).__name__}")
+    return "klik unfollow"
+
+
+def _hemat_media(context):
+    """Blokir gambar/video/font (hemat kuota proxy/Steel).
+    Teks + tombol tetap dimuat. Best-effort."""
+    try:
+        def handler(route):
+            try:
+                if route.request.resource_type in (
+                        "image", "media", "font"):
+                    route.abort()
+                else:
+                    route.continue_()
+            except Exception:
+                pass
+        context.route("**/*", handler)
+    except Exception:
+        pass
+
+
+def _screenshot(page, account):
+    try:
+        import os
+        folder = os.path.join(DATA_DIR, "screenshots")
+        os.makedirs(folder, exist_ok=True)
+        nama = "".join(c for c in str(account.get("nama") or "akun")
+                       if c.isalnum() or c in "._-")
+        page.screenshot(path=os.path.join(
+            folder, f"{nama}-{int(time.time())}.png"))
+    except Exception:
+        pass
 
 
 def _attempt_once(api_key, account, settings, url, aksi, deps):
@@ -266,6 +331,8 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
         try:
             context = (browser.contexts[0] if browser.contexts
                        else browser.new_context())
+            if settings.get("hemat_media", True):
+                _hemat_media(context)
             _inject_cookies(context, account)
             page = context.pages[0] if context.pages else context.new_page()
             _set_ua(page, account, settings)
@@ -293,8 +360,21 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
             if aksi is None:
                 return {"status": "ok", "info": "halaman IG bersih",
                         "profile_id": profile_id}
-            hasil = _klik_follow(page) if aksi == "follow" \
-                else _klik_like(page)
+            if aksi == "follow" and settings.get(
+                    "screenshot_sebelum_follow"):
+                _screenshot(page, account)
+            if aksi == "follow":
+                hasil = _klik_follow(
+                    page, int(settings.get("tunggu_follow_ms")
+                              or T_TUNGGU_MS))
+            elif aksi == "unfollow":
+                hasil = _klik_unfollow(
+                    page, int(settings.get("tunggu_follow_ms")
+                              or T_TUNGGU_MS))
+            else:
+                hasil = _klik_like(
+                    page, int(settings.get("tunggu_like_ms")
+                              or T_TUNGGU_MS))
             if not hasil:
                 status = classify_page(_page_text(page), page.url)
                 if status != "ok":
@@ -339,7 +419,12 @@ def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
     attempt_fn = deps.get("attempt_once", _attempt_once)
     total_credits = 0.0
     profile_id = account.get("steel_profile_id") or ""
-    for percobaan in range(1, RETRY_MAKS + 2):
+    try:
+        retry_maks = max(0, min(5, int(settings.get("retry_tugas",
+                                                     RETRY_MAKS))))
+    except (TypeError, ValueError):
+        retry_maks = RETRY_MAKS
+    for percobaan in range(1, retry_maks + 2):
         try:
             # release credits: _attempt_once mengembalikan lewat
             # kunci _credits kalau deps menyediakannya; jalur asli
@@ -362,7 +447,7 @@ def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
                     "uncertain": True, "attempts": percobaan,
                     "credits_used": total_credits}
         except StageTimeout as e:
-            if percobaan <= RETRY_MAKS:
+            if percobaan <= retry_maks:
                 sleep(BACKOFF[min(percobaan - 1, len(BACKOFF) - 1)])
                 continue
             return {"status": "timeout",
@@ -401,7 +486,7 @@ def _attempt_dengan_credits(api_key, account, settings, url, aksi, deps):
 
 def do_action(api_key, account, settings, action, target, _deps=None):
     url = target if action == "like" else \
-        f"https://www.instagram.com/{target}/"
+        f"https://www.instagram.com/{target}/"  # follow & unfollow
     deps = dict(_deps or {})
     deps.setdefault("attempt_once", _attempt_dengan_credits)
     return _jalankan(api_key, account, settings, url, aksi=action,
