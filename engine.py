@@ -299,6 +299,8 @@ BLOCK_UNCERTAIN_DETIK = 7 * 86400   # klik mungkin terjadi: jangan ulang
 BLOCK_CLAIMED_DETIK = 2 * 3600      # anti-rebutan claim/submit
 BLOCK_GAGAL_DETIK = 2 * 3600        # target blank/private/dll
 BLOCK_PENUH_DETIK = 600             # SLOTS_TAKEN/TASK_IN_PROGRESS
+BLOCK_GONE_DETIK = 7 * 86400        # target IG_ACCOUNT_GONE
+START_BACKOFF = (60, 120, 300, 600) # Too many requests pr.social
 
 
 def clean_history(history, now=None):
@@ -996,6 +998,10 @@ class Engine:
         self.status = {}
         self.inflight = {}
         self.full_until = {}    # tid -> expiry tugas penuh (global)
+        self.gone_until = {}    # target/tid IG_ACCOUNT_GONE (global)
+        self.start_backoff_until = 0.0
+        self.start_backoff_level = 0
+        self.start_backoff_logged_until = 0.0
         self.semaphore = threading.Semaphore(
             paralel_efektif(self.store.settings))
         self.key_lock = threading.Lock()
@@ -1574,6 +1580,10 @@ class Engine:
             self.full_until = {tid: s for tid, s in self.full_until.items()
                                if s > now}
             larang |= set(self.full_until)
+            self.gone_until = {k: v for k, v in self.gone_until.items()
+                               if v > now}
+            larang |= {k for k in self.gone_until
+                       if str(k).isdigit()}
         for lain in self.store.accounts:
             if lain["nama"] != a["nama"]:
                 larang |= blocked_ids(lain, now)
@@ -1597,11 +1607,16 @@ class Engine:
         return True
 
     def _catat_steel(self, a, hasil, api_key=""):
-        if hasil.get("profile_id"):
-            a["steel_profile_id"] = hasil["profile_id"]
+        if "profile_id" in hasil:
+            a["steel_profile_id"] = hasil.get("profile_id") or ""
             if api_key:
-                a.setdefault("steel_profiles", {})[
-                    steel_key_id(api_key)] = hasil["profile_id"]
+                profiles = a.setdefault("steel_profiles", {})
+                if hasil.get("profile_id"):
+                    profiles[steel_key_id(api_key)] = hasil["profile_id"]
+                else:
+                    profiles.pop(steel_key_id(api_key), None)
+        if hasil.get("session_id"):
+            a["steel_last_session_id"] = str(hasil["session_id"])[:80]
         a["steel_sessions"] = int(a.get("steel_sessions") or 0) + \
             int(hasil.get("attempts") or 1)
         try:
@@ -1811,6 +1826,39 @@ class Engine:
                        "sistem")
         return dilakukan
 
+    def _start_backoff_wait(self, nama, stop):
+        """Backoff global start pr.social: semua akun berhenti start
+        bersama, bangun bergeser per akun (anti thundering herd)."""
+        with self.lock:
+            sampai = self.start_backoff_until
+        sisa = sampai - time.time()
+        if sisa <= 0:
+            return True
+        geser = (sum(nama.encode()) % 16)
+        self._set_status(nama, "backoff pr.social",
+                         f"Too many requests, tunggu {int(sisa)} detik")
+        return self._sleep(sisa + geser, stop)
+
+    def _catat_start_rate_limit(self, nama):
+        now = time.time()
+        with self.lock:
+            if self.start_backoff_until > now:
+                return max(1, int(self.start_backoff_until - now))
+            level = min(self.start_backoff_level,
+                        len(START_BACKOFF) - 1)
+            tunggu = START_BACKOFF[level]
+            self.start_backoff_level = min(level + 1,
+                                           len(START_BACKOFF) - 1)
+            self.start_backoff_until = now + tunggu
+            log = self.start_backoff_logged_until < self.start_backoff_until
+            self.start_backoff_logged_until = self.start_backoff_until
+        if log:
+            self.store.log(
+                f"pr.social Too many requests saat start: backoff global "
+                f"{tunggu} detik untuk semua akun (bukan suspend).",
+                "error", nama)
+        return tunggu
+
     def _satu_tugas(self, a, stop):
         import steel_browser
         nama = a["nama"]
@@ -1818,12 +1866,19 @@ class Engine:
         # diblokir global 10 menit lalu fetch lagi cari tugas lain —
         # tidak parkir "semua tugas penuh" mencoba daftar yang sama.
         for ronde in range(3):
+            if not self._start_backoff_wait(nama, stop):
+                return True
             try:
                 if not a.get("account_id"):
                     self.pr.fetch_profile(a)
                     self.store.save()
                 tugas_list = self.pr.fetch_tasks(a, self._terlarang(a))
             except Exception as e:
+                if "too many requests" in str(e).lower():
+                    tunggu = self._catat_start_rate_limit(nama)
+                    self._set_status(nama, "backoff pr.social",
+                                     f"tunggu {tunggu} detik")
+                    return True
                 self._set_status(nama, "macet", f"pr.social: {e}")
                 self.store.log(f"[{nama}] pr.social error: {e}",
                                "error", nama)
@@ -1847,6 +1902,13 @@ class Engine:
                     block_task(a, tid, BLOCK_GAGAL_DETIK)
                     penuh += 1
                     continue
+                with self.lock:
+                    gone = self.gone_until.get(
+                        str(target).lower(), 0) > time.time()
+                if gone:
+                    block_task(a, tid, BLOCK_GONE_DETIK)
+                    penuh += 1
+                    continue
                 cukup, tunggu_kuota = kuota_cukup(
                     a, self.store.settings, tugas["action"])
                 if not cukup:
@@ -1865,7 +1927,24 @@ class Engine:
                         a, f"/api/tasks/{tid}/start",
                         {"social_account_id": int(a["account_id"])})
                     if not r.get("ok"):
-                        kode = r.get("code") or ""
+                        kode = str(r.get("code") or r.get("error") or "")
+                        if "too many requests" in kode.lower() or \
+                                kode == "429":
+                            tunggu = self._catat_start_rate_limit(nama)
+                            self._set_status(
+                                nama, "backoff pr.social",
+                                f"tunggu {tunggu} detik", target)
+                            return True
+                        if kode == "IG_ACCOUNT_GONE":
+                            with self.lock:
+                                expiry = time.time() + BLOCK_GONE_DETIK
+                                self.gone_until[str(tid)] = expiry
+                                self.gone_until[
+                                    str(target).lower()] = expiry
+                            block_task(a, tid, BLOCK_GONE_DETIK)
+                            self.store.save()
+                            penuh += 1
+                            continue
                         if kode in ("SLOTS_TAKEN", "TASK_IN_PROGRESS"):
                             with self.lock:
                                 self.full_until[tid] = \
@@ -1888,6 +1967,8 @@ class Engine:
                         penuh += 1
                         continue
                     claimed = True
+                    with self.lock:
+                        self.start_backoff_level = 0
                     if tid not in a.setdefault("claimed", []):
                         a["claimed"].append(tid)
                     a["claimed"] = a["claimed"][-100:]
@@ -2101,6 +2182,8 @@ class Engine:
                 "profile_set": bool(a.get("steel_profile_id")),
                 "proxy_on": bool(self.store.settings.get("proxy_on")),
                 "steel_sessions": a.get("steel_sessions") or 0,
+                "steel_last_session_id": a.get(
+                    "steel_last_session_id") or "",
                 "steel_credits": round(float(a.get("steel_credits") or 0), 4),
                 "steel_last_info": a.get("steel_last_info") or "",
                 "pending_uncertain": bool(

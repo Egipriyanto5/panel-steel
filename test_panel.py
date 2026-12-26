@@ -767,6 +767,67 @@ def test_pending_penuh_cap_lanjut():
         sb.do_action = asli
 
 
+def test_log_profile_backoff_gone_bukti():
+    # profile expired/org lain -> recreate tanpa profileId sekali
+    bodies = []
+    class Resp:
+        def __init__(self, code, data): self.status_code, self._d = code, data
+        def json(self): return self._d
+    asli_post = sb.requests.post
+    def post(url, headers=None, json=None, timeout=None):
+        bodies.append(json)
+        if len(bodies) == 1:
+            return Resp(404, {"message": "Profile 'x' not found. It may "
+                              "have expired or belong to a different "
+                              "organization."})
+        return Resp(200, {"id": "sess-baru", "websocketUrl": "ws://x",
+                          "profileId": "prof-baru"})
+    sb.requests.post = post
+    try:
+        sess = sb.create_session("k", AKUN, dict(SETTING, proxy_on=True, proxy_host="proxy.contoh", proxy_user="u", proxy_pass="p"))
+    finally:
+        sb.requests.post = asli_post
+    cek("profile expired/org: recreate profile baru sekali",
+        sess["profileId"] == "prof-baru" and sess["_profile_recreated"]
+        and bodies[0].get("profileId") == "prof-dummy"
+        and "profileId" not in bodies[1])
+    e, store = buat_engine()
+    a = e.add_account("akun_log", '[{"name":"token","value":"t"},'
+                      '{"name":"kd","value":"k"}]', "123%3Adummy")
+    a["account_id"] = 1
+    e._pace_submit = lambda akun, stop: True
+    antre = [[{"row": {"id": 10, "target": "gone", "left": 999},
+               "action": "follow"},
+              {"row": {"id": 11, "target": "gone", "left": 999},
+               "action": "follow"}]]
+    e.pr.fetch_tasks = lambda akun, larang: antre.pop(0) if antre else []
+    starts = []
+    def post_pr(akun, path, body=None):
+        starts.append(path)
+        return {"ok": False, "code": "IG_ACCOUNT_GONE"}
+    e.pr._post = post_pr
+    cek("IG_ACCOUNT_GONE: target sama di-skip tanpa start ulang",
+        e._satu_tugas(a, threading.Event()) is False
+        and len(starts) == 1 and 10 in e._terlarang(a))
+    antre.append([{"row": {"id": 12, "target": "ramai", "left": 999},
+                   "action": "follow"}])
+    e.pr._post = lambda akun, path, body=None: {
+        "ok": False, "error": "Too many requests. Please slow down."}
+    cek("start Too many requests: backoff global, bukan spam tugas lain",
+        e._satu_tugas(a, threading.Event()) is True
+        and e.start_backoff_until > time.time() + 50
+        and 12 not in eng.blocked_ids(a))
+    e._catat_steel(a, {"profile_id": "", "session_id": "sess-bukti",
+                       "attempts": 1, "info": "bukti"}, "k")
+    cek("profile expired dibersihkan + bukti session tersimpan",
+        a["steel_profile_id"] == ""
+        and a["steel_last_session_id"] == "sess-bukti")
+    dash = pathlib.Path(__file__).with_name("dashboard.py").read_text()
+    cek("dashboard link bukti session Steel",
+        "app.steel.dev/sessions/" in dash
+        and "Bukti session terakhir" in dash)
+
+
 if __name__ == "__main__":
     test_retry_sebelum_klik()
     test_timeout_habis()
@@ -792,4 +853,5 @@ if __name__ == "__main__":
     test_tombol_follow_like_private_blank()
     test_filter_tugas_follow_like_saja()
     test_pending_penuh_cap_lanjut()
+    test_log_profile_backoff_gone_bukti()
     print(f"\n{LULUS} test lulus, 0 gagal.")

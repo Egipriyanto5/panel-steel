@@ -27,7 +27,7 @@ import requests
 
 from engine import DATA_DIR, STEEL_BASE, UA_DEFAULT, classify_page, \
     ds_user_id_from_sessionid, ig_cookies, proxy_missing, \
-    redact_secret, steel_payload
+    redact_secret, steel_key_id, steel_payload
 
 # timeout per tahap (detik, kecuali klik/tunggu dalam ms untuk Playwright)
 T_CREATE = (10, 30)      # requests (connect, read)
@@ -71,6 +71,12 @@ def _is_timeout_error(e):
             or "econnreset" in teks or "socket" in teks)
 
 
+def _profile_expired(pesan):
+    t = str(pesan or "").lower()
+    return ("profile" in t and ("not found" in t or "expired" in t
+            or "different organization" in t or "does not exist" in t))
+
+
 def create_session(api_key, account, settings):
     if not api_key:
         raise SteelError("API key Steel belum diisi di Setting")
@@ -81,25 +87,39 @@ def create_session(api_key, account, settings):
     if not ig_cookies(account):
         raise SteelError("sessionid kosong — cookie IG tidak bisa "
                          "di-inject, session tidak dibuat")
-    try:
-        r = requests.post(
-            STEEL_BASE + "/v1/sessions",
-            headers={"Steel-Api-Key": api_key,
-                     "Content-Type": "application/json"},
-            json=steel_payload(account, settings, api_key), timeout=T_CREATE)
-    except requests.RequestException as e:
-        raise StageTimeout("create session", type(e).__name__)
-    try:
-        data = r.json()
-    except Exception:
-        raise SteelError(f"Steel HTTP {r.status_code} bukan JSON")
-    if r.status_code >= 400 or not data.get("websocketUrl"):
+    akun = account
+    for percobaan in range(2):
+        body = steel_payload(akun, settings, api_key)
+        try:
+            r = requests.post(
+                STEEL_BASE + "/v1/sessions",
+                headers={"Steel-Api-Key": api_key,
+                         "Content-Type": "application/json"},
+                json=body, timeout=T_CREATE)
+        except requests.RequestException as e:
+            raise StageTimeout("create session", type(e).__name__)
+        try:
+            data = r.json()
+        except Exception:
+            raise SteelError(f"Steel HTTP {r.status_code} bukan JSON")
+        if r.status_code < 400 and data.get("websocketUrl"):
+            if percobaan:
+                data["_profile_recreated"] = True
+            return data
         pesan = str(data.get("message") or data.get("error")
-                    or r.status_code)[:160]
+                    or r.status_code)[:220]
+        # Profile lama expired / milik org API key lain: buang profile
+        # itu saja lalu buat profile baru sekali, jangan macet terus.
+        if percobaan == 0 and body.get("profileId") and _profile_expired(pesan):
+            akun = dict(account)
+            akun["steel_profile_id"] = ""
+            akun["steel_profiles"] = {steel_key_id(api_key): ""}
+            continue
         if r.status_code in (408, 429, 502, 503, 504):
             raise StageTimeout("create session", f"HTTP {r.status_code}")
-        raise SteelError(f"Steel buat session gagal: {pesan}")
-    return data
+        err = SteelError(f"Steel buat session gagal: {pesan}")
+        err.profile_expired = _profile_expired(pesan)
+        raise err
 
 
 def release_session(api_key, session_id):
@@ -321,6 +341,27 @@ def _tunggu_tombol(page, cari, tunggu_ms, aksi):
             time.sleep(0.7)
 
 
+def _label_tombol(page):
+    label = []
+    try:
+        loc = page.locator("button, a[role='button'], [role='button']")
+        for i in range(min(loc.count(), 40)):
+            item = loc.nth(i)
+            try:
+                if not item.is_visible():
+                    continue
+                teks = _norm(item.inner_text())[:40]
+                if teks and teks not in label:
+                    label.append(teks)
+                if len(label) >= 8:
+                    break
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return ",".join(label) or "tidak ada tombol terlihat"
+
+
 def _klik_follow(page, tunggu_ms=T_TUNGGU_MS):
     """Return info jelas. Private tetap dicoba kalau tombol Follow ada."""
     if _tombol_ada(page, ("Following", "Requested",
@@ -452,9 +493,14 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
     session = None
     credits = 0.0
     profile_id = account.get("steel_profile_id") or ""
+    session_id = ""
+    profile_recreated = False
     try:
         session = create(api_key, account, settings)
-        profile_id = session.get("profileId") or profile_id
+        session_id = session.get("id") or ""
+        profile_recreated = bool(session.pop("_profile_recreated", False))
+        profile_id = session.get("profileId") or (
+            "" if profile_recreated else profile_id)
         if deps.get("connect"):
             browser = deps["connect"](session)
         else:
@@ -483,7 +529,9 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
                         "info": "cookie sessionid tidak terbaca sesudah "
                                 "inject; " + _bukti_login(
                                     bukti, settings, profile_id),
-                        "profile_id": profile_id}
+                        "profile_id": profile_id,
+                        "session_id": session_id,
+                        "profile_recreated": profile_recreated}
             page = context.pages[0] if context.pages else context.new_page()
             _set_ua(page, account, settings)
             try:
@@ -496,7 +544,9 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
                     return {"status": "proxy_failed",
                             "info": f"proxy gagal di tahap goto: "
                                     f"{teks[:120]}",
-                            "profile_id": profile_id}
+                            "profile_id": profile_id,
+                        "session_id": session_id,
+                        "profile_recreated": profile_recreated}
                 if _is_timeout_error(e):
                     raise StageTimeout("goto", type(e).__name__)
                 raise
@@ -520,29 +570,43 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
                                     "tombol tidak muncul, klik belum terjadi; "
                                     + _bukti_login(bukti, settings,
                                                    profile_id, page),
-                            "profile_id": profile_id}
+                            "profile_id": profile_id,
+                        "session_id": session_id,
+                        "profile_recreated": profile_recreated}
             if status == "not_found":
                 return {"status": "not_found",
                         "info": "target tidak ditemukan / halaman tidak "
-                                "tersedia; klik belum terjadi",
-                        "profile_id": profile_id}
+                                "tersedia; klik belum terjadi; "
+                                + _bukti_login(bukti, settings,
+                                               profile_id, page),
+                        "profile_id": profile_id,
+                        "session_id": session_id,
+                        "profile_recreated": profile_recreated}
             if status == "private" and aksi != "follow":
                 return {"status": "private",
                         "info": "target private; konten tidak bisa dibuka, "
-                                "klik belum terjadi",
-                        "profile_id": profile_id}
+                                "klik belum terjadi; "
+                                + _bukti_login(bukti, settings,
+                                               profile_id, page),
+                        "profile_id": profile_id,
+                        "session_id": session_id,
+                        "profile_recreated": profile_recreated}
             if status not in ("ok", "private"):
                 return {"status": status,
                         "info": f"halaman IG: {status}; "
                                 + _bukti_login(bukti, settings,
                                                profile_id, page),
-                        "profile_id": profile_id}
+                        "profile_id": profile_id,
+                        "session_id": session_id,
+                        "profile_recreated": profile_recreated}
             if aksi is None:
                 return {"status": "ok",
                         "info": "login IG terbukti, halaman bersih; "
                                 + _bukti_login(bukti, settings,
                                                profile_id, page),
-                        "profile_id": profile_id}
+                        "profile_id": profile_id,
+                        "session_id": session_id,
+                        "profile_recreated": profile_recreated}
             if aksi == "follow" and settings.get(
                     "screenshot_sebelum_follow"):
                 _screenshot(page, account)
@@ -560,30 +624,53 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
                         page, int(settings.get("tunggu_like_ms")
                                   or T_TUNGGU_MS))
             except TargetUnavailable as e:
-                return {"status": e.status, "info": str(e),
-                        "profile_id": profile_id}
+                return {"status": e.status,
+                        "info": str(e) + "; tombol terlihat: "
+                                + _label_tombol(page) + "; "
+                                + _bukti_login(bukti, settings,
+                                               profile_id, page),
+                        "profile_id": profile_id,
+                        "session_id": session_id,
+                        "profile_recreated": profile_recreated}
             if not hasil:
                 status = classify_page(_page_text(page), page.url)
                 if status != "ok":
                     return {"status": status,
-                            "info": f"sesudah buka target: {status}",
-                            "profile_id": profile_id}
+                            "info": f"sesudah buka target: {status}; "
+                                    "tombol terlihat: "
+                                    + _label_tombol(page) + "; "
+                                    + _bukti_login(bukti, settings,
+                                                   profile_id, page),
+                            "profile_id": profile_id,
+                        "session_id": session_id,
+                        "profile_recreated": profile_recreated}
                 return {"status": "macet",
                         "info": f"tombol {aksi} tidak ketemu sesudah "
                                 "tunggu penuh; halaman terbaca tapi tombol "
-                                "tidak ada, klik belum terjadi",
-                        "profile_id": profile_id}
+                                "tidak ada, klik belum terjadi; "
+                                "tombol terlihat: " + _label_tombol(page)
+                                + "; " + _bukti_login(
+                                    bukti, settings, profile_id, page),
+                        "profile_id": profile_id,
+                        "session_id": session_id,
+                        "profile_recreated": profile_recreated}
             page.wait_for_timeout(random.randint(2500, 4000))
             _dismiss_dialogs(page)
             status = classify_page(_page_text(page), page.url)
             if status != "ok":
                 return {"status": status, "clicked": True,
                         "info": f"sesudah {hasil}: {status}",
-                        "profile_id": profile_id}
+                        "profile_id": profile_id,
+                        "session_id": session_id,
+                        "profile_recreated": profile_recreated}
             return {"status": "ok", "clicked": True,
-                    "info": hasil + "; " + _bukti_login(
+                    "info": hasil + ("; profile Steel expired/org lain, "
+                                     "profile baru dibuat" if profile_recreated
+                                     else "") + "; " + _bukti_login(
                         bukti, settings, profile_id, page),
-                    "profile_id": profile_id}
+                    "profile_id": profile_id,
+                        "session_id": session_id,
+                        "profile_recreated": profile_recreated}
         finally:
             try:
                 browser.close()
@@ -628,6 +715,8 @@ def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
             hasil["credits_used"] = total_credits
             hasil["info"] = redact_secret(hasil.get("info") or "")
             hasil.setdefault("profile_id", profile_id)
+            hasil.setdefault("session_id", "")
+            hasil.setdefault("profile_recreated", False)
             if percobaan > 1:
                 hasil["info"] = (f"{hasil.get('info', '')} "
                                  f"(berhasil percobaan {percobaan})").strip()
@@ -649,7 +738,9 @@ def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
                     "credits_used": total_credits}
         except SteelError as e:
             return {"status": "macet", "info": str(e),
-                    "profile_id": profile_id, "clicked": False,
+                    "profile_id": "" if getattr(e, "profile_expired", False)
+                    else profile_id, "session_id": "",
+                    "profile_recreated": False, "clicked": False,
                     "uncertain": False, "attempts": percobaan,
                     "credits_used": total_credits}
         except Exception as e:
