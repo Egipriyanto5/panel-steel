@@ -691,6 +691,82 @@ def test_filter_tugas_follow_like_saja():
         and eng.task_action({}, "follow") == "follow")
 
 
+def test_pending_penuh_cap_lanjut():
+    e, store = buat_engine()
+    a = e.add_account("akun_contoh", '[{"name":"token","value":"t"},'
+                      '{"name":"kd","value":"k"}]', "123%3Adummy")
+    a["account_id"] = 1
+    store.settings.update(tahan_tugas_detik=0, max_jam=25, max_hari=999)
+    store.settings = eng.clean_settings(store.settings)
+    cek("cap setting dikunci maks 10/jam 240/hari",
+        store.settings["max_jam"] == 10
+        and store.settings["max_hari"] == 240)
+    now = time.time()
+    cek("cap tunggu benar walau history lewat cap",
+        eng.cap_wait([now - 3500] * 12, now, 10, 240)[1] <= 100)
+    cek("history ms/masa depan dibersihkan",
+        eng.clean_history([now * 1000, now + 99999, "x"], now)
+        == [now])
+    # pending uncertain lama: dibersihkan, tugas diblokir, tidak parkir
+    a["pending"] = {"task_id": 999, "action": "follow", "target": "x",
+                    "clicked": True, "uncertain": True, "time": now - 9999}
+    a["claimed"] = [888]
+    eng.normalize_account(a, now)
+    cek("pending lama clear + uncertain/claimed diblokir berjangka",
+        a["pending"] is None and a["claimed"] == []
+        and 999 in e._terlarang(a) and 888 in e._terlarang(a))
+    # semua tugas penuh ronde 1 -> fetch lagi tugas lain; gagal
+    # sebelum klik tidak kena cap/jeda, pending tidak nyangkut
+    tugas = {
+        1: [{"row": {"id": 1, "target": "penuh", "left": 999},
+             "action": "follow"}],
+        2: [{"row": {"id": 2, "target": "blank", "left": 999},
+             "action": "follow"}],
+        3: [{"row": {"id": 3, "target": "bagus", "left": 999},
+             "action": "follow"}],
+    }
+    antre = [tugas[1], tugas[2], tugas[3]]
+    e.pr.fetch_tasks = lambda akun, larang: antre.pop(0)
+    e.pr._post = lambda akun, path, body=None: (
+        {"ok": False, "code": "SLOTS_TAKEN"} if "/1/" in path
+        else {"ok": True})
+    e.pr.fetch_wallet = lambda akun: {"balance": 0}
+    e._pace_submit = lambda akun, stop: True
+    e._api_check = lambda *x: None
+    e.acquire_key = lambda stop=None: "k"
+    e.release_key = lambda k: None
+    hasil_steel = [
+        {"status": "blank", "info": "blank", "clicked": False,
+         "uncertain": False, "attempts": 1},
+        {"status": "ok", "info": "klik", "clicked": True,
+         "uncertain": False, "attempts": 1},
+    ]
+    asli = sb.do_action
+    sb.do_action = lambda *x, **k: hasil_steel.pop(0)
+    try:
+        stop = threading.Event()
+        cek("tugas penuh di-skip, lanjut tugas lain ronde berikut",
+            e._satu_tugas(a, stop) is True)
+        cek("gagal sebelum klik: cap/jeda tidak dicatat, pending clear",
+            a["history"] == [] and a["last_action"] == 0
+            and a["pending"] is None and 2 in e._terlarang(a)
+            and 1 in e._terlarang(a))
+        cek("tugas berikutnya jalan sesudah gagal/penuh",
+            e._satu_tugas(a, stop) is True
+            and len(a["history"]) == 1 and a["pending"] is None)
+        # klik uncertain: pending clear, cap 1, tugas diblokir
+        antre.append([{"row": {"id": 4, "target": "ragu", "left": 999},
+                       "action": "follow"}])
+        hasil_steel.append({"status": "macet", "info": "klik uncertain",
+                            "clicked": True, "uncertain": True,
+                            "attempts": 1})
+        cek("klik uncertain: pending clear, cap dicatat, diblokir",
+            e._satu_tugas(a, stop) is True and a["pending"] is None
+            and len(a["history"]) == 2 and 4 in e._terlarang(a))
+    finally:
+        sb.do_action = asli
+
+
 if __name__ == "__main__":
     test_retry_sebelum_klik()
     test_timeout_habis()
@@ -715,4 +791,5 @@ if __name__ == "__main__":
     test_adaptasi_50_akun()
     test_tombol_follow_like_private_blank()
     test_filter_tugas_follow_like_saja()
+    test_pending_penuh_cap_lanjut()
     print(f"\n{LULUS} test lulus, 0 gagal.")

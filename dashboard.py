@@ -132,7 +132,7 @@ function kartu(a){
  ${a.rest_sisa_detik?`<div class="warn">Istirahat sisa ${Math.floor(a.rest_sisa_detik/3600)}j ${Math.floor(a.rest_sisa_detik%3600/60)}m</div>`:""}
  <div class="kecil" style="margin-top:8px">Profile Steel ${a.profile_set?"tersimpan":"belum"} · proxy ${a.proxy_on?"nyala (sticky)":"MATI — wajib nyala"} · sesi Steel ${a.steel_sessions} · credits ${a.steel_credits}</div>
  ${a.info?`<div class="warn">! ${esc(a.info)}${sisa(a.feedback_until||a.rest_until)}</div>`:""}
- ${a.pending_uncertain?`<div class="warn">! Ada tugas klik-uncertain: tidak akan diklik ulang.</div>`:""}
+ ${a.pending_uncertain?`<div class="warn">! Klik-uncertain lama: tugas diblokir, akun lanjut tugas lain.</div>`:""}
  <div class="acts">${a.running
   ?`<button class="stop" onclick="aksi('stop','${esc(a.nama)}')">STOP</button>`
   :(a.tab==="akun"
@@ -251,8 +251,8 @@ function tabSetting(){
  ${sel("s_mode","Mode akun",s.mode_akun,[["satu","Satu akun"],["bergantian","Bergantian saat kuota habis"],["bersamaan","Semua bersamaan (paralel maks 50)"]])}
  ${sel("s_jenis","Jenis tugas IG",s.jenis_tugas,[["semua","Semua (Follow + Like)"],["follow","Hanya Follow"],["like","Hanya Like"]])}
  ${num("s_paralel","Paralel akun (1-50, bawaan 50)",s.paralel,1,50)}
- ${num("s_jam","Cap per jam",s.max_jam,1,100)}
- ${num("s_hari","Cap per 24 jam",s.max_hari,1,1000)}
+ ${num("s_jam","Cap per jam (maks 10)",s.max_jam,1,10)}
+ ${num("s_hari","Cap per 24 jam (maks 240)",s.max_hari,1,240)}
  ${num("s_jeda","Jeda antar aksi (menit)",s.jeda_menit,0,1440)}
  ${num("s_jeda_aman","Jeda aman antar aksi (detik)",s.jeda_aman_detik,0,3600)}
  ${num("s_tahan","Tahan tugas sebelum aksi (detik)",s.tahan_tugas_detik,0,600)}
