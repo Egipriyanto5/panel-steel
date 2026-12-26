@@ -786,19 +786,26 @@ class Engine:
             data = json.loads(text)
         except Exception:
             raise ValueError("file import bukan JSON valid")
-        if not isinstance(data, dict) or \
-                not isinstance(data.get("accounts"), list):
-            raise ValueError("format import tidak dikenal (butuh accounts)")
+        rows = data if isinstance(data, list) else \
+            data.get("accounts") if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            raise ValueError("format import tidak dikenal (butuh accounts[])")
+        if not rows:
+            raise ValueError("file import kosong: 0 akun")
         baru = ganti = 0
         with self.store.lock:
-            for k, v in (data.get("settings") or {}).items():
+            for k, v in ((data.get("settings") or {}) if isinstance(data, dict) else {}).items():
                 if k in DEFAULT_SETTINGS and \
                         k not in ("steel_api_key", "steel_api_keys", "proxy_pass"):
                     self.store.settings[k] = v
-            for row in data["accounts"]:
-                if not isinstance(row, dict) or not row.get("nama"):
+            for row in rows:
+                if not isinstance(row, dict):
                     continue
-                a = new_account(str(row["nama"]))
+                nama = str(row.get("nama") or row.get("username")
+                           or row.get("name") or "").strip()
+                if not nama:
+                    continue
+                a = new_account(nama)
                 a.update({k: v for k, v in row.items() if k in a})
                 if row.get("suspend_recheck_at"):
                     a["suspend_parked"] = True
@@ -813,8 +820,11 @@ class Engine:
                 else:
                     self.store.accounts.append(a)
                     baru += 1
-            if isinstance(data.get("wd_log"), list):
+            if isinstance(data, dict) and isinstance(data.get("wd_log"), list):
                 self.store.wd_log = data["wd_log"][-500:]
+            if baru + ganti == 0:
+                raise ValueError(
+                    "tidak ada akun valid di file (butuh nama/username)")
             self.store.save()
         self.refresh_semaphore()
         self.store.log(f"Import selesai: {baru} baru, {ganti} diganti.")

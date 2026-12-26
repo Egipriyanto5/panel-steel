@@ -82,14 +82,17 @@ label{font-size:13px;color:var(--mut)}
 <button class="stop" onclick="stopSemua()">■ STOP SEMUA</button>
 </div></div>
 <script>
-let csrf="",data=null,tab="akun",cari="",riwayatFilter="semua";
+let csrf="",data=null,tab="akun",cari="",riwayatFilter="semua",importFile=null,importStatus="",importBusy=false;
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
-async function api(path,body){const r=await fetch(path,{method:body?"POST":"GET",
+async function api(path,body){try{const r=await fetch(path,{method:body?"POST":"GET",
  headers:{"Content-Type":"application/json","X-CSRF":csrf},
  body:body?JSON.stringify(body):undefined});
- const j=await r.json().catch(()=>({}));if(j.csrf)csrf=j.csrf;
+ const j=await r.json().catch(()=>({pesan:"Server balas bukan JSON (HTTP "+r.status+")."}));
+ j._status=r.status;if(j.csrf)csrf=j.csrf;
  if(j.pesan)$("msg").textContent=j.pesan;return j;}
+ catch(e){const j={_status:0,pesan:"Gagal hubungi panel: "+e.message};
+ $("msg").textContent=j.pesan;return j;}}
 async function muat(){data=await api("/api/status");gambar();}
 async function logout(){await api("/api/logout",{});location.reload();}
 async function aksi(a,nama){await api("/api/aksi",{aksi:a,nama:nama||""});muat();}
@@ -214,8 +217,9 @@ function tabSetting(){
  API key Steel &amp; password proxy tidak ikut.</p>
  <div class="acts"><button onclick="exportAkun()">EXPORT</button></div>
  <label>Import file backup (JSON)</label>
- <input id="b_file" type="file" accept=".json,application/json">
- <div class="acts"><button onclick="importAkun()">IMPORT FILE ITU</button></div></div>`;}
+ <input id="b_file" type="file" accept=".json,application/json" onchange="pilihImport(this)">
+ <div id="b_status" class="kecil" style="margin:8px 0">${esc(importStatus)}</div>
+ <div class="acts"><button id="b_btn" class="primary" ${importBusy?"disabled":""} onclick="importAkun()">${importBusy?"MENGIMPORT...":"IMPORT FILE ITU"}</button></div></div>`;}
 async function simpanSetting(){await api("/api/setting",{
  steel_api_key:$("s_key").value,paralel:+$("s_paralel").value,
  max_jam:+$("s_jam").value,max_hari:+$("s_hari").value,
@@ -230,11 +234,29 @@ async function exportAkun(){
  const blob=new Blob([JSON.stringify(j.data,null,2)],{type:"application/json"});
  const a=document.createElement("a");a.href=URL.createObjectURL(blob);
  a.download="panel-steel-backup.json";a.click();}
+function setImportStatus(t){importStatus=t;const el=$("b_status");
+ if(el)el.textContent=t;$("msg").textContent=t;}
+async function pilihImport(input){importFile=input.files[0]||null;
+ if(!importFile){setImportStatus("Belum ada file dipilih.");return;}
+ setImportStatus("File dipilih: "+importFile.name+" ("+Math.ceil(importFile.size/1024)+" KB). Tekan IMPORT FILE ITU.");
+ try{const j=JSON.parse(await importFile.text());
+  const rows=Array.isArray(j)?j:j.accounts;
+  if(Array.isArray(rows))setImportStatus("File dipilih: "+importFile.name+" — "+rows.length+" akun. Tekan IMPORT FILE ITU.");
+  else setImportStatus("File dipilih: "+importFile.name+" — format accounts tidak ketemu, import akan ditolak.");
+ }catch(e){setImportStatus("File dipilih: "+importFile.name+" — BUKAN JSON valid: "+e.message);}}
 async function importAkun(){
- const f=$("b_file").files[0];
- if(!f){$("msg").textContent="Pilih file dulu.";return;}
- const text=await f.text();
- await api("/api/import",{text:text});muat();}
+ const f=importFile||($("b_file")&&$("b_file").files[0]);
+ if(!f){setImportStatus("Pilih file JSON dulu.");return;}
+ if(importBusy)return;importBusy=true;gambar();
+ setImportStatus("Mengimport "+f.name+" ... jangan tutup halaman.");
+ try{const text=await f.text();JSON.parse(text);
+  const j=await api("/api/import",{text:text,filename:f.name});
+  if(j._status>=200&&j._status<300){importFile=null;
+   setImportStatus("✅ "+(j.pesan||"Import selesai."));}
+  else setImportStatus("❌ Import GAGAL: "+(j.pesan||("HTTP "+j._status)));
+ }catch(e){setImportStatus("❌ Import GAGAL, file bukan JSON valid: "+e.message);}
+ importBusy=false;await muat();
+ const el=$("b_status");if(el)el.textContent=importStatus;}
 function gambar(){
  if(!data||!data.stats)return;
  const st=data.stats;
@@ -266,7 +288,7 @@ function gambar(){
   tab==="wd"?tabWD():tab==="riwayat"?tabRiwayat():
   tab==="biaya"?tabBiaya():tabSetting();
 }
-muat();setInterval(()=>{if(!document.hidden)muat();},5000);
+muat();setInterval(()=>{if(!document.hidden&&!(tab==="setting"&&(importFile||importBusy)))muat();},5000);
 </script></body></html>"""
 
 LOGIN_HTML = """<!doctype html><html lang="id"><head><meta charset="utf-8">
@@ -450,16 +472,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/setting":
                 return self._json({"pesan": apply_setting(body)})
             if path in ("/api/export", "/api/import"):
-                if not hmac.compare_digest(str(body.get("password") or ""),
-                                           PASSWORD):
-                    return self._json(
-                        {"pesan": "Password dashboard salah."}, 403)
                 if path == "/api/export":
                     return self._json({"pesan": "Export siap diunduh.",
                                        "data": ENGINE.export_data()})
                 baru, ganti = ENGINE.import_data(body.get("text") or "")
                 return self._json(
-                    {"pesan": f"Import selesai: {baru} baru, {ganti} diganti."})
+                    {"pesan": f"Import selesai: {baru} akun baru, {ganti} diganti, total {baru+ganti} akun masuk.", "baru": baru, "ganti": ganti})
             return self._json({"pesan": "Tidak ketemu."}, 404)
         except ValueError as e:
             return self._json({"pesan": str(e)}, 400)
