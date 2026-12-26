@@ -436,66 +436,25 @@ class ScopeTest(unittest.TestCase):
 
 
 class EgressTest(unittest.TestCase):
-    def _cek_gagal_tanpa_goto(self, account, settings):
-        page = FakePage()
-        ok, ip, negara, info = sb._egress_dalam_session(
-            page, account, time.time() + 60, settings=settings)
-        self.assertFalse(ok)
-        self.assertEqual(page.goto_calls, [])
-        self.assertTrue(info)
-
-    def test_egress_expected_kosong(self):
-        account, settings = buat_account(_egress_proof={})
-        self._cek_gagal_tanpa_goto(account, settings)
-        account, settings = buat_account(proxy_ip="")
-        self._cek_gagal_tanpa_goto(account, settings)
-
-    def test_egress_salt_beda(self):
+    def test_tanpa_preflight_egress_langsung_proxyurl(self):
+        # Tidak ada goto ipapi/ipify: proof kosong/salt beda pun
+        # tidak menahan, proxyUrl Steel langsung dipakai.
+        for account, settings in (
+                buat_account(_egress_proof={}),
+                buat_account(proxy_ip="")):
+            page = FakePage()
+            ok, ip, negara, info = sb._egress_dalam_session(
+                page, account, time.time() + 60, settings=settings,
+                stop_check=lambda: True)
+            self.assertTrue(ok); self.assertEqual(page.goto_calls, [])
         account, settings = buat_account()
         account["_egress_proof"]["salt"] = 99
-        self._cek_gagal_tanpa_goto(account, settings)
-
-    def test_egress_password_tak_terikat(self):
-        account, settings = buat_account()
-        del account["_egress_proof"]["password_sha256"]
-        self._cek_gagal_tanpa_goto(account, settings)
-        account, settings = buat_account()
-        account["_egress_proof"]["password_sha256"] = "0" * 64
-        self._cek_gagal_tanpa_goto(account, settings)
-
-    def test_egress_snapshot_berubah(self):
-        account, settings = buat_account()
-        settings_berubah = dict(settings, proxy_pass="password-lain")
-        self._cek_gagal_tanpa_goto(account, settings_berubah)
-        # Live settings berubah dari beku juga fail-closed.
-        err = sb._snapshot_error(account, settings, account,
-                                 settings_berubah)
-        self.assertIn("berubah", err)
-
-    def test_egress_cocok_dari_dalam_session(self):
-        account, settings = buat_account()
-        page = FakePage(evaluate_result=json.dumps(
-            {"ip": "203.0.113.10", "country_code": "ID"}))
+        page = FakePage()
         ok, ip, negara, _info = sb._egress_dalam_session(
             page, account, time.time() + 60, settings=settings,
             stop_check=lambda: True)
-        self.assertTrue(ok)
+        self.assertTrue(ok); self.assertEqual(page.goto_calls, [])
         self.assertEqual((ip, negara), ("203.0.113.10", "ID"))
-        self.assertEqual(len(page.goto_calls), 1)
-        self.assertIn("timeout", page.goto_calls[0][1])
-
-    def test_egress_negara_kosong_ip_cocok_lolos(self):
-        # Negara best-effort: proof tanpa negara + dalam session
-        # hanya IP terbukti cocok = lolos, tidak ditahan.
-        account, settings = buat_account(proxy_country="")
-        account["_egress_proof"]["country"] = ""
-        page = FakePage(evaluate_result=json.dumps(
-            {"ip": "203.0.113.10"}))
-        ok, ip, negara, _info = sb._egress_dalam_session(
-            page, account, time.time() + 60, settings=settings,
-            stop_check=lambda: True)
-        self.assertTrue(ok)
-        self.assertEqual(ip, "203.0.113.10")
 
     def test_snapshot_payload_tidak_pakai_live_settings(self):
         account, settings = buat_account()
@@ -511,6 +470,7 @@ class EgressTest(unittest.TestCase):
         self.assertIn("proxy.example", payload["proxyUrl"])
         self.assertNotIn("live.example", payload["proxyUrl"])
         self.assertNotIn("live-pass", payload["proxyUrl"])
+        self.assertIn("sessttl.3600", payload["proxyUrl"])
 
 
 class StopCheckTest(unittest.TestCase):
@@ -532,7 +492,7 @@ class StopCheckTest(unittest.TestCase):
         create.assert_not_called()
         self.assertTrue(hasil["stopped"])
 
-    def test_stop_sebelum_goto_egress_dialog_dan_klik(self):
+    def test_stop_sebelum_egress_dialog_dan_klik(self):
         account, settings = buat_account()
         page = FakePage()
         ok, _ip, _neg, _info = sb._egress_dalam_session(

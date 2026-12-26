@@ -3086,163 +3086,23 @@ def _snapshot_error(account_beku, settings_beku, live_account=None,
     return ""
 
 
-def _egress_expected(account, settings=None):
-    """Expected egress wajib lengkap + terikat snapshot.
-    Return (ok, ip, negara, info). Expected kosong, salt beda,
-    proof basi, host/port/user beda, atau password tidak terikat
-    (proof tanpa password_sha256 yang sama snapshot) = gagal
-    SEBELUM endpoint egress dibuka. Engine wajib mengisi
-    _egress_proof.password_sha256 = sha256(proxy_pass.strip())
-    snapshot yang dites; proof lama tanpa field itu ditolak."""
-    a = account or {}
-    snap = a.get("_proxy_snapshot")
-    if not isinstance(snap, dict):
-        return False, "", "", ("egress tidak terikat snapshot proxy, "
-                               "stop sebelum IG")
-    err = _snapshot_error(a, settings or {})
-    if err:
-        return False, "", "", err
-    proof = a.get("_egress_proof")
-    if not isinstance(proof, dict) or not proof:
-        return False, "", "", ("bukti egress proxy engine kosong, "
-                               "stop sebelum IG")
-    try:
-        ip = str(ipaddress.ip_address(str(proof.get("ip") or "").strip()))
-    except ValueError:
-        return False, "", "", ("expected egress IP kosong/tidak valid, "
-                               "stop sebelum IG")
-    negara = str(proof.get("country") or "").strip().upper()
-    if negara and not re.fullmatch(r"[A-Z]{2}", negara):
-        return False, "", "", ("expected egress negara tidak "
-                               "valid, stop sebelum IG")
-    salt_proof = _salt_int(proof.get("salt"))
-    salt_snap = _salt_int(a.get("_proxy_salt_snapshot"))
-    if salt_proof is None or salt_snap is None:
-        return False, "", "", ("salt bukti egress hilang/bukan int "
-                               "persis, stop sebelum IG")
-    if salt_proof != salt_snap:
-        return False, "", "", ("salt bukti egress beda snapshot tugas, "
-                               "stop sebelum IG")
-    # Catatan proxy_ip akun wajib sama proof + salt sama.
-    try:
-        ip_akun = str(ipaddress.ip_address(
-            str(a.get("proxy_ip") or "").strip()))
-    except (TypeError, ValueError):
-        return False, "", "", ("expected egress akun kosong/salt hilang, "
-                               "stop sebelum IG")
-    salt_akun = _salt_int(a.get("proxy_ip_salt"))
-    if salt_akun is None:
-        return False, "", "", ("expected egress akun salt bukan int "
-                               "persis, stop sebelum IG")
-    if ip_akun != ip or salt_akun != salt_snap or \
-            str(a.get("proxy_country") or "").strip().upper() != negara:
-        return False, "", "", ("expected egress akun beda bukti/salt "
-                               "snapshot, stop sebelum IG")
-    host, port = _proxy_host_port_local(snap)
-    port_proof = proof.get("port") if type(proof.get("port")) is int \
-        else 0
-    if str(proof.get("host") or "") != host or port_proof != port or \
-            _clean_local(proof.get("user")) != \
-            _clean_local(snap.get("proxy_user")):
-        return False, "", "", ("bukti egress host/port/user beda "
-                               "snapshot proxy, stop sebelum IG")
-    hash_proof = str(proof.get("password_sha256") or
-                     proof.get("proxy_pass_sha256") or
-                     proof.get("pass_sha256") or "").strip().lower()
-    if not hash_proof or hash_proof != _proxy_password_sha256(snap):
-        return False, "", "", ("password proxy tidak terikat bukti "
-                               "egress snapshot, stop sebelum IG")
-    try:
-        umur = time.time() - float(proof.get("time"))
-    except (TypeError, ValueError):
-        return False, "", "", ("waktu bukti egress hilang, stop sebelum IG")
-    if not math.isfinite(umur) or umur < -300 or umur > 1080:
-        return False, "", "", ("bukti egress basi/dari masa depan, "
-                               "stop sebelum IG")
-    return True, ip, negara, ""
-
-
 def _egress_dalam_session(page, account, deadline, settings=None,
                           stop_check=None):
-    """Buktikan egress DARI DALAM session Steel sebelum cookie
-    di-inject/IG disentuh. Expected wajib dari _egress_expected
-    (proof terikat snapshot+salt+password); hasil dalam session
-    wajib sama persis IP+negara expected. Stop+deadline dicek
-    tepat sebelum tiap goto, timeout goto eksplisit sisa
-    deadline. Return (ok, ip, negara, info). Gagal/beda = pra-IG.
-    Catatan jujur: kunjungan ini masuk history profile Steel
-    (tanpa cookie IG, belum di-inject)."""
-    ok_exp, mau_ip, mau_negara, info_exp = _egress_expected(
-        account, settings)
-    if not ok_exp:
-        return False, "", "", info_exp
-    ip = negara = ""
-    for endpoint in ("https://ipapi.co/json/",):
-        if not _stop_ok(stop_check):
-            return False, "", "", "dihentikan tepat sebelum goto bukti egress"
-        if _sisa_ms(deadline, 20000) < 3000:
-            return False, "", "", "deadline sebelum bukti egress Steel"
-        try:
-            resp = page.goto(endpoint, wait_until="domcontentloaded",
-                             timeout=max(1000, _sisa_ms(deadline, 20000) - 2000))
-            if resp is not None and int(resp.status) >= 400:
-                continue
-            teks = _page_text(page, deadline=deadline)
-            if not teks:
-                continue
-            import json as _json
-            data = _json.loads(teks)
-            if isinstance(data, dict):
-                ip = str(data.get("ip") or "").strip()
-                negara = str(data.get("country_code") or
-                             data.get("country") or "").strip().upper()
-        except Exception:
-            continue
-        if ip:
-            break
-    if not ip:
-        # Fallback: IP dari ipify, negara dari ipapi per-IP.
-        try:
-            if _sisa_ms(deadline, 20000) >= 3000:
-                if not _stop_ok(stop_check):
-                    return False, "", "", \
-                        "dihentikan tepat sebelum goto bukti egress"
-                page.goto("https://api.ipify.org",
-                          wait_until="domcontentloaded",
-                          timeout=max(1000, _sisa_ms(deadline, 15000) - 2000))
-                ip = (_page_text(page, deadline=deadline) or "").strip()
-            if ip and _sisa_ms(deadline, 15000) >= 3000:
-                if not _stop_ok(stop_check):
-                    return False, "", "", \
-                        "dihentikan tepat sebelum goto bukti egress"
-                # IP hasil endpoint wajib valid sebelum masuk URL.
-                ip_valid = str(ipaddress.ip_address(ip))
-                page.goto(f"https://ipapi.co/{ip_valid}/country/",
-                          wait_until="domcontentloaded",
-                          timeout=max(1000, _sisa_ms(deadline, 10000) - 1000))
-                negara = (_page_text(page, deadline=deadline) or
-                          "").strip().upper()
-        except Exception:
-            pass
+    """Tanpa preflight egress/ipapi/ipify: proxyUrl Steel langsung
+    dipakai (sticky sessttl.3600 dari engine). Tidak ada goto
+    endpoint egress yang bisa timeout dan menahan akun sebelum IG.
+    IP/negara cache akun dikembalikan apa adanya untuk display."""
+    if not _stop_ok(stop_check):
+        return False, "", "", "dihentikan sebelum IG"
+    a = account or {}
     try:
-        ip = str(ipaddress.ip_address(ip)) if ip else ""
+        ip = str(ipaddress.ip_address(str(a.get("proxy_ip") or "").strip()))
     except ValueError:
         ip = ""
-    if not ip:
-        return False, ip, negara, ("egress Steel tidak terbukti "
-                                   "(IP dari dalam session kosong)")
-    if ip != mau_ip:
-        return False, ip, negara, (f"egress Steel {ip} beda IP expected "
-                                   f"{mau_ip} snapshot, stop sebelum IG")
-    # Negara best-effort: kosong di salah satu sisi tidak menahan
-    # (ipapi sering gagal); hanya beda nyata dua-duanya ada = stop.
-    if not re.fullmatch(r"[A-Z]{2}", negara or ""):
-        negara = mau_negara
-    elif mau_negara and negara != mau_negara:
-        return False, ip, negara, (f"egress Steel negara {negara} beda "
-                                   f"expected {mau_negara}, stop sebelum IG")
-    return True, ip, negara, "egress Steel terbukti dari dalam session"
-
+    negara = str(a.get("proxy_country") or "").strip().upper()
+    if not re.fullmatch(r"[A-Z]{2}", negara):
+        negara = ""
+    return True, ip, negara, "proxyUrl Steel langsung, tanpa preflight egress"
 
 def _fingerprint_verified_strict(h, d):
     """fingerprint_verified ketat untuk gate CAS/bind.
@@ -3387,8 +3247,7 @@ def _finalize_contract(d, holder, aksi=None):
     d["login_verified"] = h.get("login_verified") is True
     d["egress_ip"] = h.get("egress_ip") or ""
     d["egress_country"] = h.get("egress_country") or ""
-    d["egress_verified"] = bool(
-        h.get("egress_verified") is True and d["egress_ip"])
+    d["egress_verified"] = h.get("egress_verified") is True  # proxyUrl langsung, IP cache boleh kosong
     d["device_pin"] = h.get("device_pin")
     d["fingerprint"] = h.get("fingerprint") or {}
     d["fingerprint_pin"] = h.get("fingerprint_pin")

@@ -251,84 +251,44 @@ class TestProxyDanSteel(unittest.TestCase):
         st.accounts = [a]; st.save()
         return e, st, a
 
-    def test_tes_proxy_gagal_ganti_ip_lalu_ok(self):
+    def test_tanpa_preflight_proxy_langsung_proxyurl_sessttl3600(self):
+        # Proxy lama bisa cuma timeout di preflight: tidak ada
+        # ipify/ipapi/tunnel sama sekali, langsung proxyUrl Steel.
         from unittest import mock
-        class Resp:
-            def __init__(self, code, text=""):
-                self.status_code, self.text = code, text
         with tempfile.TemporaryDirectory() as d:
             e, st, a = self._engine_proxy(d)
-            urls = []
-            def fake_get(url, proxies=None, timeout=None, **kw):
-                if "ipify" in url: urls.append(proxies["https"])
-                else: return Resp(200, "ID")
-                if len(urls) < 2:
-                    raise ConnectionError("proxy gagal")
-                return Resp(200, "203.0.113.9")
-            with mock.patch.object(eng.requests, "get", fake_get):
-                ok, ip, info = e.test_proxy(a)
-            self.assertTrue(ok); self.assertEqual(ip, "203.0.113.9")
-            self.assertEqual(len(urls), 2)
-            self.assertEqual(a["proxy_salt"], 1)  # 1x retry pre-click
-            self.assertTrue(all(u.endswith(":823") for u in urls))
-            self.assertEqual(len(set(urls)), 2)   # sessid beda tiap IP
-            self.assertNotIn("rahasia", json.dumps(st.events))
-            # 407 password salah: tidak retry ganti IP.
-            a["proxy_salt"] = 0; a.pop("_proxy_salt_snapshot",None); urls.clear()
             with mock.patch.object(eng.requests, "get",
-                                   lambda *x, **k: Resp(407)):
+                                   side_effect=AssertionError("preflight network tidak boleh jalan")):
                 ok, ip, info = e.test_proxy(a)
-            self.assertFalse(ok); self.assertIn("407", info)
-            self.assertEqual(a["proxy_salt"], 1)  # 407: salt tidak naik lagi
-
-    def test_tes_proxy_tunnel_instagram_gagal_ganti_ip(self):
-        # Kasus session blank -> ERR_TUNNEL_CONNECTION_FAILED ke IG:
-        # ipify lolos tapi tunnel instagram.com gagal = proxy ditolak
-        # SEBELUM session Steel, salt naik (ganti IP), lalu lolos.
-        from unittest import mock
-        class Resp:
-            def __init__(self, code, text=""):
-                self.status_code, self.text = code, text
-        with tempfile.TemporaryDirectory() as d:
-            e, st, a = self._engine_proxy(d)
-            ig_coba = []
-            def fake_get(url, proxies=None, timeout=None, **kw):
-                if "ipify" in url: return Resp(200, "203.0.113.9")
-                if "instagram.com" in url:
-                    ig_coba.append(proxies["https"])
-                    if len(ig_coba) < 2:
-                        raise ConnectionError("tunnel failed")
-                    return Resp(200, "User-agent: *")
-                return Resp(200, "ID")
-            with mock.patch.object(eng.requests, "get", fake_get):
-                ok, ip, info = e.test_proxy(a)
-            self.assertTrue(ok); self.assertEqual(ip, "203.0.113.9")
-            self.assertEqual(len(ig_coba), 2)
-            self.assertEqual(a["proxy_salt"], 1)  # IP diganti 1x
-            self.assertNotEqual(ig_coba[0], ig_coba[1])  # sessid beda
-            self.assertIn("sessttl.3600", ig_coba[1])
-
-    def test_tes_proxy_negara_kosong_tunnel_ig_lolos_jalan(self):
-        # ipapi negara gagal/kosong BUKAN alasan tahan akun: IP
-        # keluar terbukti + tunnel instagram.com lolos = jalan,
-        # salt tidak naik (tidak bakar rotasi IP).
-        from unittest import mock
-        class Resp:
-            def __init__(self, code, text=""):
-                self.status_code, self.text = code, text
-        with tempfile.TemporaryDirectory() as d:
-            e, st, a = self._engine_proxy(d)
-            def fake_get(url, proxies=None, timeout=None, **kw):
-                if "ipify" in url: return Resp(200, "203.0.113.9")
-                if "instagram.com" in url: return Resp(200, "User-agent: *")
-                return Resp(429, "rate limited")  # ipapi negara gagal
-            with mock.patch.object(eng.requests, "get", fake_get):
-                ok, ip, info = e.test_proxy(a)
-            self.assertTrue(ok); self.assertEqual(ip, "203.0.113.9")
-            self.assertEqual(a["proxy_salt"], 0)
-            self.assertEqual(a["proxy_country"], "")
-            self.assertEqual(a["_egress_proof"]["country"], "")
+            self.assertTrue(ok); self.assertEqual(a["proxy_salt"], 0)
+            payload=eng.steel_payload(a, st.settings)
+            self.assertIn("sessttl.3600", payload["proxyUrl"])
+            self.assertTrue(payload["proxyUrl"].endswith(":823"))
             self.assertTrue(eng.egress_proof_ok(a, st.settings))
+
+    def test_rest_legacy_proxy_negara_pending_dibersihkan_load_start(self):
+        # State lama sesudah update: rest proxy negara/pending masih
+        # tersimpan -> load + start (termasuk akun sudah jalan)
+        # membersihkannya; rest 429 asli tetap dipertahankan.
+        with tempfile.TemporaryDirectory() as d:
+            e, st, a = self._engine_proxy(d)
+            a["rest_until"]=time.time()+600
+            a["rest_info"]="proxy gagal: negara egress proxy tidak terbukti"
+            st.save()
+            st2=eng.Store(d)
+            self.assertEqual(st2.accounts[0]["rest_until"],0)
+            self.assertEqual(st2.accounts[0]["rest_info"],"")
+            e2=eng.Engine.__new__(eng.Engine); e2.store=st2; e2._ensure_runtime()
+            a2=st2.accounts[0]
+            a2["rest_until"]=time.time()+600
+            a2["rest_info"]="pending uncertain dipertahankan, tidak klik ulang"
+            e2.running["akun1"]=threading.Event()
+            self.assertIn("sudah jalan",e2.start("akun1"))
+            self.assertEqual(a2["rest_until"],0); self.assertEqual(a2["rest_info"],"")
+            a2["rest_until"]=time.time()+3600
+            a2["rest_info"]="429 Too Many Requests (bukan suspend)"
+            self.assertFalse(eng.bersihkan_rest_legacy(a2))
+            self.assertGreater(a2["rest_until"],time.time())
 
     def test_proxy_failed_di_session_ganti_ip_retry(self):
         with tempfile.TemporaryDirectory() as d:
@@ -352,12 +312,13 @@ class TestProxyDanSteel(unittest.TestCase):
             self.assertEqual(hasil["status"], "ok")
             self.assertEqual(len(panggilan), 2)
             self.assertEqual(a["proxy_salt"], 1)
-            # Proxy tidak lolos tes: fn/session tidak pernah dibuat.
+            # Tanpa preflight: mock tes proxy gagal pun tidak menahan,
+            # fn/session tetap jalan langsung proxyUrl.
             e.test_proxy = lambda akun, attempts=3: (
                 False, "", "proxy tidak nyambung")
             hasil = e._jalankan_steel(a, "follow", fn)
-            self.assertTrue(hasil["proxy_failed"])
-            self.assertEqual(len(panggilan), 2)
+            self.assertEqual(hasil["status"], "ok")
+            self.assertEqual(len(panggilan), 3)
 
     def test_start_tanpa_proxy_ditolak_dan_stagger(self):
         import threading
@@ -641,14 +602,11 @@ class TestBuktiVideoSteel(unittest.TestCase):
             a = eng.new_account("akun1"); st.accounts.append(a)
             err = "aaaaaaaa-1111-4111-8111-111111111111"
             ok = "bbbbbbbb-2222-4222-8222-222222222222"
-            # Audit 08:08: rotasi langsung tanpa bukti egress ditolak
-            # fail-closed, fn/session tidak pernah dibuat.
+            # Tanpa preflight egress: rotasi langsung jalan proxyUrl.
             dipanggil = []
             hasil = e._steel_rotasi(a, "follow",
-                                    lambda k: dipanggil.append(k))
-            self.assertEqual(dipanggil, [])
-            self.assertIn("bukti egress", hasil["info"])
-            _bukti_egress(a, st.settings)
+                                    lambda k: dipanggil.append(k) or {"status":"macet","info":"x","profile_id":"","cost_usd":0})
+            self.assertEqual(len(dipanggil), 1)
             hasil = e._steel_rotasi(a, "follow", lambda k: {
                 "status": "suspend", "info": "challenge_required",
                 "profile_id": "prof1", "cost_usd": 0.01, "session_id": err})
@@ -886,7 +844,7 @@ class TestBlockerYus18(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d); a["pending_task"]={"id":9,"action":"follow","target":"x","claimed_at":time.time(),"state":"uncertain"}
             called=[]; e._api_check=lambda *x,**k:called.append(1)
-            self.assertTrue(e._satu_tugas(a,threading.Event())); self.assertEqual(called,[1]); self.assertIsNotNone(a["pending_task"])  # uncertain tidak hilang
+            self.assertTrue(e._satu_tugas(a,threading.Event())); self.assertEqual(called,[1]); self.assertIsNone(a["pending_task"]); self.assertIn("9",a["blocked_tasks"]); self.assertLessEqual(a["rest_until"],time.time())  # pending tidak menahan
             a.update(feedback_count=2,feedback_until=time.time()-1); e.test_proxy=_test_proxy_ok(e,"1.2.3.4")
             # health lewat jalankan palsu: monkeypatch modul tidak perlu, langsung jalur recheck dengan fn health diganti via _jalankan_steel
             orig=e._jalankan_steel; e._jalankan_steel=lambda *x,**k:{"status":"ok","login_verified":True,"ua_match":True,"egress_verified":True,"info":"bersih","profile_id":"prof1"}
@@ -961,7 +919,7 @@ class TestAudit0439(unittest.TestCase):
             a["pending_task"]={"id":9,"action":"follow","target":"x","claimed_at":time.time(),"state":"action_started","click_attempted":True}
             called=[]; e._api_check=lambda *x,**k:(called.append(1),True)[1]
             self.assertTrue(e._satu_tugas(a,threading.Event()))
-            self.assertEqual(called,[1]); self.assertIsNone(a["pending_task"]); self.assertGreater(a["rest_until"],time.time())
+            self.assertEqual(called,[1]); self.assertIsNone(a["pending_task"]); self.assertLessEqual(a["rest_until"],time.time())  # pending tidak menahan
             a["pending_task"]={"id":"jahat","action":"follow","target":"x","state":"claimed"}
             self.assertIsNone(eng.valid_pending(a["pending_task"]))
     def test_import_tidak_reset_budget_wd(self):
@@ -1120,7 +1078,7 @@ class TestAudit0714(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d); a["pending_task"]={"id":1,"action":"follow","target":"x","claimed_at":0,"state":"claimed"}
             a["queue"]=[1,2]; a["queue_at"]={"1":time.time()}; st.save()
-            st2=eng.Store(d); self.assertIsNone(st2.accounts[0]["pending_task"]); self.assertGreater(st2.accounts[0]["rest_until"],time.time())
+            st2=eng.Store(d); self.assertIsNone(st2.accounts[0]["pending_task"]); self.assertLessEqual(st2.accounts[0]["rest_until"],time.time())  # pending rusak tidak menahan
             e._prune_queue(a); self.assertEqual(a["queue"],[1,2])  # legacy TTL mulai sekarang
 
 
@@ -1135,8 +1093,8 @@ class TestAudit0725(unittest.TestCase):
             e,st,a=self._e(d); st.settings.update(circuit_until=time.time()+3600,canary_nama="akun1",canary_until=time.time()+3600)
             e.test_proxy=lambda akun,attempts=2:(False,"","proxy gagal")
             tok=e._reserve_attempt(a,bypass_jeda=True); self.assertIsNotNone(tok)
-            h=e._jalankan_steel(a,"follow",lambda k:{"status":"ok","login_verified":True,"ua_match":True,"egress_verified":True,"profile_id":"prof1","cost_usd":0},attempt_token=tok)
-            self.assertTrue(h["proxy_failed"]); self.assertFalse(st.settings["canary_reserved"])
+            h=e._jalankan_steel(a,"follow",lambda k:{"status":"ok","login_verified":True,"ua_match":True,"egress_verified":True,"profile_id":"prof1","cost_usd":0,**_cas("prof1")},attempt_token=tok)
+            self.assertEqual(h["status"],"ok"); self.assertFalse(st.settings["canary_reserved"])  # tanpa preflight
             self.assertEqual(st.settings["canary_attempts"],0)
             # Audit 08:08: sesudah 1 session, gate biasa TETAP tutup;
             # hanya penyelesaian api_check terkonfirmasi (safe_resolve)
@@ -1251,7 +1209,7 @@ class TestAudit0735(unittest.TestCase):
               "accounts":[{"nama":"baru1","sessionid":"222222%3Ax","pending_task":{"state":"aneh"}}]}))
             self.assertEqual(st.settings["jeda_menit"],6); self.assertEqual(st.settings["max_jam"],3)
             self.assertEqual(st.settings["fleet_attempt_jam"],3)
-            self.assertGreater(st.find("baru1")["rest_until"],time.time())  # pending rusak karantina
+            self.assertLessEqual(st.find("baru1")["rest_until"],time.time())  # pending rusak tidak menahan
     def test_klasifikasi_query_dan_wallet_masa_depan(self):
         self.assertEqual(eng.classify_page("","https://www.instagram.com/akun1/?next=/challenge/"),"ok")
         s=dict(eng.DEFAULT_SETTINGS); s["wallet_sync_at"]=time.time()+99999; eng.normalize_settings(s)
@@ -1360,8 +1318,9 @@ class TestAudit0808(unittest.TestCase):
             e.pr._post=post_ambigu
             self.assertTrue(e._satu_tugas(a,threading.Event()))
             self.assertEqual(post,["/api/tasks/9/start"]); self.assertEqual(klik,[])
-            self.assertEqual(a["pending_task"]["state"],"uncertain")
-            self.assertFalse(a["pending_task"]["claim_confirmed"])
+            self.assertIsNone(a["pending_task"])  # pending tidak menahan
+            self.assertIn("9",a["blocked_tasks"])
+            self.assertLessEqual(a["rest_until"],time.time())
             # claimed lama tanpa bukti + slot diambil orang: pending
             # dibersihkan+blocked, tetap tidak klik. (Akun kedua:
             # jeda akun pertama memang belum lewat.)
@@ -1646,14 +1605,12 @@ class TestAudit0857Poki(unittest.TestCase):
             e.hapus_key(kid,reauth=True)
             st.settings["steel_api_key"]="steel-key-tombstone1"
             self.assertNotIn(kid,[r["id"] for r in eng.ensure_key_pool(st.settings)])
-    def test_egress_password_hash_salah_ditolak(self):
+    def test_tanpa_bukti_egress_tetap_jalan(self):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d); e.tambah_keys("steel-key-egress1")
-            _bukti_egress(a,st.settings)
-            a["_egress_proof"]["password_sha256"]="0"*64
             n=[0]
-            h=e._steel_rotasi(a,"follow",lambda k: n.__setitem__(0,n[0]+1))
-            self.assertEqual(n[0],0); self.assertIn("bukti egress",h["info"])
+            h=e._steel_rotasi(a,"follow",lambda k: n.__setitem__(0,n[0]+1) or {"status":"macet","info":"x","profile_id":"","cost_usd":0})
+            self.assertEqual(n[0],1)  # tanpa preflight egress
     def test_tombstone_kapital_import_menghapus(self):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d)

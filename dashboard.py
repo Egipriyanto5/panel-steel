@@ -708,7 +708,7 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   <button class="btn primary" data-act="simpanSetting">SIMPAN SETTING</button>
   <button class="btn" data-act="set" data-var="tab" data-val="biaya">Stok API Key (${data.biaya.keys.length})</button></article>
   <article class="panel form-card"><h3>Proxy sticky per akun (WAJIB)</h3>
-  <p>Akun tidak jalan tanpa proxy. DataImpulse: host <b>gw.dataimpulse.com</b> port <b>823</b> (port 10000 otomatis dibetulkan ke 823). Username isi login dasar saja, panel yang menambah <b>;sessid.…;sessttl.3600</b> per akun (sessttl = detik, sticky IP 1 jam). Proxy dites sebelum session termasuk tunnel ke instagram.com, lalu egress IP dibuktikan lagi dari dalam session Steel sebelum IG disentuh (negara best-effort, kosong tidak menahan); IP gagal/beda = stop, ganti IP + coba lagi.</p>
+  <p>Akun tidak jalan tanpa proxy. DataImpulse: host <b>gw.dataimpulse.com</b> port <b>823</b> (port 10000 otomatis dibetulkan ke 823). Username isi login dasar saja, panel yang menambah <b>;sessid.…;sessttl.3600</b> per akun (sessttl = detik, sticky IP 1 jam). Tanpa preflight egress/ipapi/tunnel: proxy langsung dikirim ke Steel sebagai proxyUrl sticky sessttl.3600, timeout proxy lama tidak menahan akun.</p>
   <label><input type="checkbox" id="s_proxy_on" class="w-auto" ${s.proxy_on?"checked":""}> Proxy NYALA (wajib)</label>
   <label>Host proxy</label><input id="s_proxy_host" value="${esc(s.proxy_host)}" placeholder="gw.dataimpulse.com">
   <label>Port proxy (DataImpulse = 823)</label><input id="s_proxy_port" type="number" value="${s.proxy_port}">
@@ -1625,16 +1625,13 @@ class Handler(BaseHTTPRequestHandler):
                 if kurang:
                     pesan = ("Setting tersimpan, tapi proxy WAJIB belum lengkap: "
                              + ", ".join(kurang))
-                elif not ENGINE._debit_external(None,"dashboard_proxy_test"):
-                    pesan = "Setting tersimpan. Tes proxy ditahan attempt budget fleet (proxy belum terbukti)."
                 else:
                     url = eng.proxy_url(s, "tes")
-                    ok, ip, info = eng.test_proxy_url(url, timeout=20, debit_hook=lambda: ENGINE._debit_external(None,"dashboard_proxy_country"))
-                    pesan = (f"Setting tersimpan. Tes proxy OK ({s['proxy_host']}:"
-                             f"{s['proxy_port']}), IP keluar {ip}"
+                    ok, ip, info = eng.test_proxy_url(url)
+                    pesan = (f"Setting tersimpan. Proxy siap ({s['proxy_host']}:"
+                             f"{s['proxy_port']}), langsung proxyUrl Steel sessttl.3600 tanpa preflight."
                              if ok else
-                             f"Setting TETAP tersimpan, tes proxy GAGAL: {info}. "
-                             "Akun tetap tidak jalan sampai proxy terbukti.")
+                             f"Setting TETAP tersimpan, proxy belum siap: {info}.")
             elif path == "/api/export":
                 st = ENGINE.store
                 if getattr(st, "state_corrupt_no_backup", False):

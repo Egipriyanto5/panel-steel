@@ -1,6 +1,6 @@
 # Panel Steel
 
-> **Simpel (26 Des 2026): circuit breaker + canary DIHAPUS TOTAL.** Semua akun tab Akun jalan bareng (paralel maks 50, 10/key); incident suspend/feedback/429 tidak menahan fleet. Password hanya login awal.
+> **Simpel (26 Des 2026): circuit breaker + canary DIHAPUS TOTAL.** Semua akun tab Akun jalan bareng (paralel maks 50, 10/key); incident suspend/feedback/429 tidak menahan fleet. Password hanya login awal. Rest legacy proxy negara egress + pending dibersihkan saat load/start; pending yang tidak selesai cukup tugasnya diblokir, akun lanjut tanpa istirahat. Tanpa preflight egress/ipapi/tunnel: proxy langsung proxyUrl Steel sessttl.3600.
 
 
 Panel tugas pr.social (follow + like) model Kernel: aksi Instagram
@@ -8,8 +8,9 @@ dijalankan di **Steel cloud browser**, bukan instagrapi dan bukan
 browser di VPS. Tiap akun punya profile Steel sendiri
 (`persistProfile` + `profileId` per akun), proxy sticky per akun
 (wajib, akun tidak jalan tanpa proxy), session Steel timeout maks 5 menit (dipotong di sisi browser)
-dan di-release sesudah aksi (release gagal = orphan/release_unknown, karantina); egress IP dibuktikan (negara best-effort, kosong tidak menahan selama IP cocok + tunnel instagram.com lolos)
-dari dalam session sebelum IG disentuh.
+dan di-release sesudah aksi (release gagal = orphan/release_unknown, karantina); tanpa preflight egress/ipapi/tunnel (proxy lama bisa cuma timeout
+di situ): proxy langsung dikirim ke Steel sebagai proxyUrl sticky
+sessttl.3600.
 
 Aturan main sama seperti Panel Tugas:
 

@@ -219,6 +219,7 @@ def sanitize_tombstone(v):
     if "valid_pending" in globals():
         _vp=valid_pending(v.get("pending_task"))
         if _vp: out["pending_task"]=_vp
+    if "bersihkan_rest_legacy" in globals(): bersihkan_rest_legacy(out)
     return out
 def credential_fp(a):
     """Fingerprint akun+credential: pending terikat ke pemiliknya,
@@ -259,6 +260,24 @@ def _sanitize_probe(a, now=None):
             and not _finite(a.get("suspend_recheck_at"))):
         a["feedback_probe"]=False
     return a
+
+def bersihkan_rest_legacy(a):
+    """Rest versi lama yang sudah tidak berlaku tidak boleh menahan
+    akun sesudah update: proxy negara egress (sekarang best-effort)
+    dan semua rest karena pending/claim uncertain (pending cukup
+    tugasnya diblokir, akun lanjut). Rest sinyal IG asli
+    (429/feedback/suspend/please wait/karantina) tidak disentuh."""
+    if not isinstance(a,dict): return False
+    info=str(a.get("rest_info") or "").strip().lower()
+    legacy=("negara egress" in info or "pending" in info
+            or info.startswith(("uncertain/action_started","claim ambigu",
+                                "claim task_in_progress","claim kode tidak dikenal",
+                                "bukti claim gagal disimpan","state api_check gagal disimpan",
+                                "api-check gagal")))
+    if not legacy: return False
+    berubah=bool(_finite(a.get("rest_until")) or a.get("rest_info"))
+    a["rest_until"]=0; a["rest_info"]=""
+    return berubah
 
 def _profile_ids(a):
     """Semua profileId yang diklaim akun (per-key + legacy terikat)."""
@@ -392,35 +411,11 @@ def _buang_pin_global(a):
     return a
 
 def egress_proof_ok(a,snap):
-    """Gate engine bukti egress (cermin steel_browser):
-    IP+salt+host/port/user+password_sha256 snapshot+umur+
-    catatan proxy_ip akun wajib cocok. Negara best-effort:
-    ipapi gagal/kosong BUKAN alasan tahan akun selama IP keluar
-    terbukti + tunnel instagram.com lolos di test_proxy."""
-    a=a or {}; snap=snap if isinstance(snap,dict) else {}
-    proof=a.get("_egress_proof") if isinstance(a.get("_egress_proof"),dict) else {}
-    ip=valid_ip(proof.get("ip")) if "valid_ip" in globals() else ""
-    negara=str(proof.get("country") or "").strip().upper()
-    if not ip or (negara and not re.fullmatch(r"[A-Z]{2}",negara)): return False
-    try:
-        if int(proof.get("salt"))!=int(a.get("_proxy_salt_snapshot",a.get("proxy_salt") or 0)): return False
-    except Exception: return False
-    host,port=_proxy_host_port(snap)
-    try: port_proof=int(proof.get("port"))
-    except Exception: return False
-    if str(proof.get("host") or "")!=host or port_proof!=port: return False
-    if _clean(proof.get("user"))!=_clean(snap.get("proxy_user")): return False
-    pw=str(snap.get("proxy_pass") or "").strip()
-    if not pw: return False
-    if str(proof.get("password_sha256") or "").strip().lower()!=hashlib.sha256(pw.encode()).hexdigest(): return False
-    umur=time.time()-_finite(proof.get("time"))
-    if not (0<=umur<900): return False
-    if valid_ip(a.get("proxy_ip"))!=ip: return False
-    if str(a.get("proxy_country") or "").strip().upper()!=negara: return False
-    try:
-        if int(a.get("proxy_ip_salt"))!=int(proof.get("salt")): return False
-    except Exception: return False
-    return True
+    """Tanpa preflight egress/ipapi/tunnel: proxyUrl Steel langsung
+    dipakai. Cukup konfigurasi proxy lengkap (proxyUrl sticky
+    sessttl.3600 dibangun steel_payload); timeout proxy lama tidak
+    menahan akun sebelum session dibuat."""
+    return not proxy_missing(snap if isinstance(snap,dict) else {})
 
 
 def normalize_user_agent(settings):
@@ -600,53 +595,15 @@ def is_proxy_error(text):
 
 
 def test_proxy_url(url, timeout=15, debit_hook=None):
-    """Tes 1 URL proxy: (ok, ip_keluar, info_aman_tanpa_secret).
-    407 = username/password salah (ganti IP tidak menolong)."""
+    """Cek konfigurasi saja, TANPA network/preflight: tidak ada
+    ipify/ipapi/tunnel instagram.com yang bisa timeout dan menahan
+    akun. Proxy langsung dikirim ke Steel sebagai proxyUrl."""
     if not url:
         return False, "", "proxy mati/belum lengkap"
-    try:
-        r = requests.get("https://api.ipify.org", allow_redirects=False,
-                         proxies={"http": url, "https": url},
-                         timeout=timeout)
-    except Exception as e:
-        # Teks exception requests bisa memuat URL proxy+password:
-        # yang dilaporkan hanya nama jenis errornya.
-        return False, "", f"proxy tidak nyambung ({type(e).__name__})"
-    if r.status_code == 407:
-        return False, "", "proxy ditolak 407 (username/password proxy salah)"
-    if r.status_code != 200:
-        return False, "", f"proxy balas HTTP {r.status_code}"
-    ip = valid_ip(r.text)
-    if not ip:
-        return False, "", "proxy balas bukan IP"
-    negara=""
-    try:
-        if debit_hook is None or debit_hook():
-            rc=requests.get("https://ipapi.co/country/", allow_redirects=False,proxies={"http":url,"https":url},timeout=5)
-            _neg=rc.text.strip().upper()
-            if rc.status_code==200 and re.fullmatch(r"[A-Z]{2}",_neg): negara=_neg
-    except Exception: pass
-    # Preflight tunnel ke IG: ipify/ipapi lolos BUKAN bukti proxy
-    # bisa CONNECT instagram.com:443 (kasus blank ->
-    # ERR_TUNNEL_CONNECTION_FAILED di session Steel). Tes di sini,
-    # sebelum session dibuat: gagal = ganti IP (salt baru) di
-    # test_proxy, bukan bakar session Steel + tugas.
-    try:
-        if debit_hook is not None and not debit_hook():
-            return False, ip, "attempt budget penuh sebelum tes tunnel instagram.com"
-        rig = requests.get("https://www.instagram.com/robots.txt",
-                           allow_redirects=False,
-                           proxies={"http": url, "https": url}, timeout=10)
-        if rig.status_code == 407:
-            return False, "", "proxy ditolak 407 (username/password proxy salah)"
-        if rig.status_code not in (200, 301, 302, 403, 429):
-            return False, "", f"proxy gagal tunnel ke instagram.com (HTTP {rig.status_code}), ganti IP"
-    except Exception as e:
-        return False, "", f"proxy gagal tunnel ke instagram.com ({type(e).__name__}), ganti IP"
-    return True, ip, negara  # info=negara egress (best-effort) saat ok
+    if "sessttl.3600" not in str(url):
+        return False, "", "proxyUrl belum sticky sessttl.3600"
+    return True, "", ""
 
-
-# ---------- pool + rotasi API key Steel ----------
 def mask_key(key):
     k = str(key or "").strip()
     return ("••••••••" + k[-4:]) if len(k) >= 4 else "••••"
@@ -1253,6 +1210,8 @@ def merge_restrictive(dst, src):
     for k in ("attempt_history","history","proxy_rotations"):
         dst[k]=[x for x in _hist_bersih(_lst(dst.get(k))+_lst(src.get(k)))
                 if k=="proxy_rotations" or x not in _rel]
+    if _finite(src.get("rest_until"))>=_finite(dst.get("rest_until")) and src.get("rest_info"):
+        dst["rest_info"]=str(src["rest_info"])[:200]
     for k in ("feedback_until","suspend_recheck_at","rest_until","last_action","last_submit","wd_error_time"):
         dst[k]=max(_finite(dst.get(k)),_finite(src.get(k)))
     dst["feedback_count"]=max(int(_finite(dst.get("feedback_count"))),int(_finite(src.get("feedback_count"))))
@@ -1342,6 +1301,7 @@ def merge_restrictive(dst, src):
     dst["restored_at"]=max(_finite(dst.get("restored_at")),_finite(src.get("restored_at")))
     for k in ("steel_profile_id","steel_profile_key_id"):
         if not dst.get(k) and src.get(k): dst[k]=src[k]
+    bersihkan_rest_legacy(dst)  # merge state basi tidak menghidupkan rest legacy
     return dst
 
 def sanitize_wd_log(rows):
@@ -1612,6 +1572,7 @@ class Store:
                     if a.get("steel_profile_id")==_pid: a["steel_profile_id"]=""; a["steel_profile_key_id"]=""
                     a["rest_until"]=max(_finite(a.get("rest_until")),time.time()+QUARANTINE_REST)
                     a["rest_info"]="karantina: profile Steel sama dengan akun lain"
+        for _a in akun: bersihkan_rest_legacy(_a)
         self.accounts=akun
         if self.corrupt_restored:
             # Backup lama bisa kehilangan tombstone/pending/parkir
@@ -2281,6 +2242,7 @@ class Engine:
         if getattr(self.store,"state_corrupt_no_backup",False): return "State korup tanpa backup valid: panel fail-closed, pulihkan state.json dulu."
         a = self.store.find(nama)
         if not a: return f"Akun {nama} tidak ketemu."
+        if bersihkan_rest_legacy(a): self.store.save()
         _th0=getattr(self,"threads",{}).get(nama)
         if nama in getattr(self,"running",{}) or (_th0 is not None and _th0.is_alive()):
             return f"[{nama}] sudah jalan."  # thread lama hidup = tidak spawn dobel
@@ -2400,6 +2362,7 @@ class Engine:
         """JALANKAN ULANG: hanya akun tab Akun yang belum jalan."""
         self._ensure_runtime()
         if self._quiesce_lintas_aktif(): return "Panel lagi mutasi/import, start ditahan sebentar."
+        if any(bersihkan_rest_legacy(a) for a in list(self.store.accounts)): self.store.save()
         belum=[a for a in list(self.store.accounts)
                if account_tab(a)=="akun" and a["nama"] not in self.running and a.get("enabled") is not False]
         hasil=[self.start(a["nama"], manual=False, reauth=reauth, _fleet_ok=True) for a in belum]
@@ -2433,67 +2396,25 @@ class Engine:
         return f"[{nama}] IP proxy diganti, berlaku aksi berikutnya."
 
     def test_proxy(self, a, attempts=2):
-        """Tes proxy akun ini SEBELUM session Steel dibuat.
-        Return (ok, ip_keluar, info). Gagal -> ganti IP (salt baru,
-        sessid baru) lalu tes lagi, maks `attempts` kali. 407
-        (password salah) tidak di-retry. Proxy mati/belum lengkap
-        langsung gagal: session tidak boleh dibuat tanpa proxy."""
+        """Tanpa preflight network: validasi konfigurasi proxy saja,
+        lalu Steel langsung memakai proxyUrl sticky sessttl.3600.
+        Timeout ipify/ipapi/tunnel tidak lagi menahan akun."""
         if isinstance(a.get("_proxy_snapshot"),dict): snap=copy.deepcopy(a["_proxy_snapshot"])
         else:
             with self.store.lock: snap=copy.deepcopy(self.store.settings)
         kurang = proxy_missing(snap)
         if kurang:
             return False, "", "proxy wajib tapi " + ", ".join(kurang)
-        info = ""
-        for percobaan in range(max(1, attempts)):
-            # Salt yang dites = salt snapshot yang akan dipakai session.
-            salt=a.get("_proxy_salt_snapshot", a.get("proxy_salt") or 0)
-            url = proxy_url(snap, a.get("nama"), salt)
-            if not self._debit_external(a,"proxy_test"):
-                return False,"","attempt budget penuh sebelum tes proxy"
-            ok, ip, info = test_proxy_url(url, debit_hook=lambda: self._debit_external(a,"proxy_country",_fleet_only=True))
-            # Negara kosong (ipapi gagal) tidak menahan: yang wajib
-            # IP keluar terbukti + tunnel IG lolos (test_proxy_url).
-            if ok and not re.fullmatch(r"[A-Z]{2}",str(info or "")): info=""
-            if ok:
-                _lain=next((x for x in self.store.accounts
-                            if x["nama"]!=a["nama"] and proxy_ip_cache(x)==ip),None)
-                if _lain is not None:
-                    ok=False; info=f"IP egress sama dengan akun {_lain['nama']}, ditahan/ganti IP"
-            if ok:
-                _snap_ip={k:a.get(k) for k in ("proxy_ip","proxy_ip_time","proxy_ip_salt","proxy_country")}
-                a["proxy_ip"] = ip; a["proxy_ip_time"] = time.time()
-                a["proxy_ip_salt"] = int(salt or 0)
-                a["proxy_country"] = info if len(info)==2 else ""
-                # Bukti egress terikat snapshot+salt yang akan dipakai Steel.
-                a["_egress_proof"]={"ip":ip,"country":info,"salt":int(salt or 0),
-                    "host":_proxy_host_port(snap)[0],"port":_proxy_host_port(snap)[1],
-                    "user":_clean(snap.get("proxy_user")),"time":time.time(),
-                    "password_sha256":hashlib.sha256(str(snap.get("proxy_pass") or "").strip().encode()).hexdigest()}
-                if not self.store.save():
-                    a.update(_snap_ip); a.pop("_egress_proof",None)
-                    return False, "", "state gagal disimpan sesudah tes proxy (fail-closed)"
-                return True, ip, ""
-            if "407" in info:
-                break
-            if percobaan < attempts - 1:
-                now=time.time(); rot=[t for t in a.get("proxy_rotations") or [] if now-t<86400]
-                if len(rot)>=3: break
-                _snap_rot=(list(a.get("proxy_rotations") or []),a.get("proxy_salt"),a.get("proxy_ip"),a.get("proxy_ip_time"))
-                rot.append(now); a["proxy_rotations"]=rot
-                self._bump_proxy_salt(a); a["_proxy_salt_snapshot"]=int(a.get("proxy_salt") or 0)
-                if not self.store.save():
-                    a["proxy_rotations"],a["proxy_salt"],a["proxy_ip"],a["proxy_ip_time"]=_snap_rot
-                    a["_proxy_salt_snapshot"]=int(a.get("proxy_salt") or 0)
-                    return False, "", "state gagal disimpan saat ganti IP proxy (fail-closed)"
-                self.store.log(
-                    f"[{a['nama']}] tes proxy gagal ({info}), "
-                    "ganti IP lalu tes lagi.", "error", account=a["nama"])
-        return False, "", info or "proxy gagal"
+        salt=a.get("_proxy_salt_snapshot", a.get("proxy_salt") or 0)
+        url = proxy_url(snap, a.get("nama"), salt)
+        ok, _ip, info = test_proxy_url(url)
+        if not ok:
+            return False, "", info
+        a.pop("_egress_proof",None)
+        return True, valid_ip(a.get("proxy_ip")), ""
 
     def refresh_proxy_ip(self,a):
-        ok, ip, _info = self.test_proxy(a, attempts=1)
-        return ip if ok else ""
+        return valid_ip(a.get("proxy_ip"))  # tanpa preflight network
 
     def export_data(self):
         # File = akses login akun. API key Steel & password proxy TIDAK ikut.
@@ -2626,6 +2547,7 @@ class Engine:
                 a[_k]=max(-1,min(10**9,int(_finite(a.get(_k),-1))))
             if a.get("wd_intent") is not None and not (isinstance(a["wd_intent"],dict) and _finite(a["wd_intent"].get("amount"))>0 and 0<_finite(a["wd_intent"].get("created_at"))<=time.time()+300):
                 a["wd_intent"]=None; a["rest_until"]=max(_finite(a.get("rest_until")),time.time()+3600); a["rest_info"]="wd_intent import rusak dikarantina"
+            bersihkan_rest_legacy(a)
             _sanitize_probe(a)  # probe tidak bypass cooldown import/tombstone
             keys=identity_keys(a)
             dup=seen_nama.get(nama) or next((seen_sess[k] for k in keys if k in seen_sess),None)
@@ -2747,6 +2669,7 @@ class Engine:
                 _seen={(w.get("time"),w.get("account"),w.get("amount"),w.get("status")) for w in wd_baru}
                 for w in sanitize_wd_log(data.get("wd_log")):
                     if (w.get("time"),w.get("account"),w.get("amount"),w.get("status")) not in _seen: wd_baru.append(w)
+            for _a in akun_baru: bersihkan_rest_legacy(_a)
             # Commit sekali; save gagal = rollback memory.
             self.store.accounts=akun_baru; self.store.settings=settings_baru; self.store.wd_log=wd_baru[-2000:]; self.store.deleted=deleted_baru
             ensure_key_pool(self.store.settings)
@@ -3665,14 +3588,10 @@ class Engine:
             if _dup_awal is not None:
                 h=_batal(f"karantina: profile Steel sama dengan akun {_dup_awal['nama']}, session tidak dibuat")
                 h["quarantine"]="profile_mismatch"; return h
-            # Bukti egress wajib: IP+negara dari tes proxy snapshot+salt ini.
-            _proof=a.get("_egress_proof") if isinstance(a.get("_egress_proof"),dict) else {}
+            # Tanpa preflight egress: proxyUrl langsung ke Steel.
             _snap=a.get("_proxy_snapshot") if isinstance(a.get("_proxy_snapshot"),dict) else self.store.settings
             if not egress_proof_ok(a,_snap):
-                return _batal("bukti egress proxy (IP/negara snapshot) tidak ada/basi, session tidak dibuat")
-            _lain_ip=next((x for x in self.store.accounts if x["nama"]!=a["nama"] and proxy_ip_cache(x)==_proof["ip"]),None)
-            if _lain_ip is not None:
-                return _batal(f"IP egress sama dengan akun {_lain_ip['nama']}, session ditahan")
+                return _batal("proxy wajib tapi mati/belum lengkap, session tidak dibuat")
             if len(dicoba)>1:
                 if self._reserve_attempt(a,bypass_jeda=True,_rotasi=True) is None:
                     return _batal("attempt budget penuh sebelum rotasi key")
@@ -3846,12 +3765,7 @@ class Engine:
             else: tok=attempt_token
             a["_attempt_token"]=tok
             if percobaan==0 and attempt_token is None: a["_debit_count"]=0  # cap per tugas, bukan per retry
-            if not (proxy_sudah_dites and percobaan==0 and a.get("_egress_proof")):
-                ok,_ip,info=self.test_proxy(a)
-                if not ok:
-                    self._release_canary_reservation(a)
-                    return {"status":"macet","profile_id":"","proxy_failed":True,
-                            "info":f"proxy gagal sebelum session: {info}"}
+            # Tanpa preflight proxy: langsung session Steel proxyUrl.
             hasil=self._steel_rotasi(a,action,fn)
             if not hasil.get("session_id") and not hasil.get("release_unknown") and not hasil.get("orphan_possible") and (hasil.get("steel_create_failed") or "budget" in str(hasil.get("info") or "") or "semaphore" in str(hasil.get("info") or "") or "dihentikan" in str(hasil.get("info") or "") or "bukti egress" in str(hasil.get("info") or "") or "IP egress sama" in str(hasil.get("info") or "")):
                 self._release_canary_reservation(a)
@@ -3963,6 +3877,7 @@ class Engine:
                     self._set_status(nama,"berhenti","circuit/canary/stop generation"); break
                 s = self.store.settings
                 now = time.time()
+                if bersihkan_rest_legacy(a): self.store.save()
                 # Rest/sesi mati dicek SEBELUM recheck suspend/feedback:
                 # health-check Steel tidak membuka akun lagi rest.
                 if (a.get("rest_until") or 0) > now:
@@ -4273,32 +4188,30 @@ class Engine:
             # Jalan keluar terminal: tugas lama diblokir, pending
             # dibersihkan, tidak klik/claim ulang tugas itu.
             a.setdefault("blocked_tasks",{})[str(p["id"])]=time.time()+7*86400
-            self._clear_pending(a,p); a["rest_until"]=max(_finite(a.get("rest_until")),time.time()+3600)
-            a["rest_info"]="pending >7 hari diselesaikan terminal, tugas diblokir"
+            self._clear_pending(a,p)  # pending tidak menahan akun
             self.store.save(); self.store.log(f"[{nama}] pending tugas {p['id']} >7 hari, terminal diblokir.","error",account=nama)
             return True
         # action_started = klik mungkin sudah terjadi: JANGAN klik ulang,
         # hanya api-check (sama uncertain).
         if p and p["state"] in ("api_check","uncertain","action_started"):
             if p["state"]!="api_check" and time.time()-p["claimed_at"]>PENDING_TTL:
-                a["rest_until"]=time.time()+6*3600; a["rest_info"]="pending uncertain lama: eskalasi manual, tidak klik ulang"
-                self.store.save(); self.store.log(f"[{nama}] PENDING UNCERTAIN lama tugas {p['id']}, cek manual pr.social.","error",account=nama)
+                a.setdefault("blocked_tasks",{})[str(p["id"])]=time.time()+7*86400
+                self._clear_pending(a,p)
+                self.store.save(); self.store.log(f"[{nama}] PENDING UNCERTAIN lama tugas {p['id']} diblokir, akun lanjut tugas lain.","error",account=nama)
                 return True
             ok=self._api_check(a,p["id"],{},stop,gen,safe_resolve=bool(p["state"]=="api_check" and pending_confirmed(p,a)))
             if not ok:
-                # Pending uncertain TIDAK hilang karena api-check/gate/stop gagal.
-                a["pending_task"]=p; a["rest_until"]=time.time()+600; a["rest_info"]="pending uncertain dipertahankan, tidak klik ulang"
-            else:
-                self._clear_pending(a,p)
-                if p["state"]!="api_check": a["rest_until"]=max(_finite(a.get("rest_until")),time.time()+3600); a["rest_info"]="uncertain/action_started, tidak klik ulang"
+                # Pending tidak menahan akun: tugas ini diblokir
+                # (tidak diklik ulang), akun lanjut tugas berikutnya.
+                a.setdefault("blocked_tasks",{})[str(p["id"])]=time.time()+7*86400
+            self._clear_pending(a,p)
             self.store.save(); return True
         resume=p if p and p["state"] in ("claiming","claimed") and time.time()-p["claimed_at"]<=PENDING_TTL else None
         resume_confirmed=pending_confirmed(resume,a)
         if p and not resume:
             ok=self._api_check(a,p["id"],{},stop,gen)
-            if ok: self._clear_pending(a,p)
-            else: a["pending_task"]=p
-            if not ok: a["rest_until"]=time.time()+600; a["rest_info"]="claimed kedaluwarsa, pending dipertahankan"
+            if not ok: a.setdefault("blocked_tasks",{})[str(p["id"])]=time.time()+7*86400
+            self._clear_pending(a,p)  # pending tidak menahan akun
             self.store.save(); return True
         token=self._reserve_attempt(a)
         a["_attempt_token"]=token
@@ -4308,20 +4221,11 @@ class Engine:
         with self.store.lock:
             a["_proxy_snapshot"]={k:self.store.settings.get(k) for k in ("proxy_on","proxy_host","proxy_port","proxy_user","proxy_pass")}
         a["_proxy_salt_snapshot"]=int(a.get("proxy_salt") or 0)
-        ok, _ip, info = self.test_proxy(a)
-        if not ok:
-            self._release_canary_reservation(a)
-            a["rest_until"] = time.time() + 600
-            a["rest_info"] = f"proxy gagal: {info}"
-            self.store.save()
-            self._set_status(nama, "macet", f"proxy gagal: {info}")
-            a.pop("_proxy_snapshot",None)  # attempt tetap terhitung (eksternal sudah jalan)
-            self.store.log(
-                f"[{nama}] PROXY GAGAL sebelum claim ({info}), "
-                "istirahat 10 menit. Cek Setting proxy "
-                "(DataImpulse: gw.dataimpulse.com port 823).",
-                "error", account=nama)
-            return True
+        _kurang=proxy_missing(a.get("_proxy_snapshot") or {})
+        if _kurang:
+            self._set_status(nama, "macet", "proxy wajib tapi " + ", ".join(_kurang))
+            a.pop("_proxy_snapshot",None)
+            return False
         try:
             if not a.get("account_id"):
                 self.pr.fetch_profile(a)  # debit per request di PrClient
@@ -4374,8 +4278,7 @@ class Engine:
                         a["pending_task"]=resume  # POST terbukti belum dikirim
                         self.store.save(); a.pop("_proxy_snapshot",None); return False
                     except Exception:
-                        a["pending_task"]["state"]="uncertain"; a["rest_until"]=max(_finite(a.get("rest_until")),time.time()+3600)
-                        a["rest_info"]="claim ambigu, tidak claim/klik ulang"; self.store.save()
+                        a.setdefault("blocked_tasks",{})[str(tid)]=time.time()+7*86400; self._clear_pending(a); self.store.save()
                         a.pop("_proxy_snapshot",None); return True
                 if not resume_confirmed and not r.get("ok"):
                     kode = r.get("code") or ""
@@ -4383,13 +4286,10 @@ class Engine:
                         self._clear_pending(a)
                         a.setdefault("blocked_tasks",{})[str(tid)]=time.time()+3600; self.store.save(); continue
                     if kode=="TASK_IN_PROGRESS":
-                        a["pending_task"]["state"]="uncertain"
-                        a.setdefault("blocked_tasks",{})[str(tid)]=time.time()+3600
-                        a["rest_until"]=max(_finite(a.get("rest_until")),time.time()+3600); a["rest_info"]="claim TASK_IN_PROGRESS, pending uncertain tidak klik"
+                        a.setdefault("blocked_tasks",{})[str(tid)]=time.time()+7*86400; self._clear_pending(a)
                         self.store.save(); a.pop("_proxy_snapshot",None); return True
                     if kode!="COOLDOWN":
-                        a["pending_task"]["state"]="uncertain"; a["rest_until"]=max(_finite(a.get("rest_until")),time.time()+3600)
-                        a["rest_info"]=f"claim kode tidak dikenal {kode}, pending uncertain"; self.store.save()
+                        a.setdefault("blocked_tasks",{})[str(tid)]=time.time()+7*86400; self._clear_pending(a); self.store.save()
                         a.pop("_proxy_snapshot",None); return True
                     self._clear_pending(a); self.store.save()
                     if kode == "COOLDOWN":
@@ -4403,9 +4303,9 @@ class Engine:
                 a.setdefault("claimed_at",{})[str(tid)]=claimed_at
                 a["pending_task"]={"id":tid,"action":tugas["action"],"target":target,"claimed_at":claimed_at,"state":"claimed","claim_confirmed":True,"click_attempted":False,"fp":credential_fp(a)}
                 if not self.store.save():
-                    a["pending_task"]["state"]="uncertain"; a["rest_until"]=max(_finite(a.get("rest_until")),time.time()+3600)
-                    a["rest_info"]="bukti claim gagal disimpan, tidak klik"; self._release_canary_reservation(a)
-                    a.pop("_proxy_snapshot",None); return True
+                    a.setdefault("blocked_tasks",{})[str(tid)]=time.time()+7*86400; self._clear_pending(a)
+                    self._release_canary_reservation(a)
+                    a.pop("_proxy_snapshot",None); return False
                 self._set_status(nama, tugas["action"], "", target)
                 if not self._alive(nama,stop,gen) or not self._gate(nama): return True
                 a["pending_task"]["state"]="action_started"; a["pending_task"]["click_attempted"]=True
@@ -4453,10 +4353,10 @@ class Engine:
                 a["please_wait_count"]=0
                 a["pending_task"]["state"]="api_check"
                 if not self.store.save():
-                    a["rest_until"]=time.time()+600; a["rest_info"]="state api_check gagal disimpan, pending dipertahankan"; return True
+                    return False  # pending api_check diproses loop berikut, tanpa rest
                 if not self._api_check(a, tid, r, stop, gen, safe_resolve=True):
-                    a["rest_until"]=time.time()+600; a["rest_info"]="api-check gagal, pending dipertahankan (tidak klik ulang)"
-                    self.store.save(); self._set_status(nama,"macet","api-check belum ketemu"); return True
+                    a.setdefault("blocked_tasks",{})[str(tid)]=time.time()+7*86400; self._clear_pending(a)
+                    self.store.save(); self._set_status(nama,"macet","api-check belum ketemu, tugas diblokir akun lanjut"); return True
                 self._clear_pending(a)
                 if tid not in a.setdefault("queue", []):
                     a["queue"].append(tid); a.setdefault("queue_at",{})[str(tid)]=time.time()
@@ -4501,7 +4401,7 @@ class Engine:
                        a.get("rest_until"),a.get("rest_info"),a.get("pending_cleared_at"),a.get("pending_cleared_id"),
                        copy.deepcopy(a.get("pending_cleared_map")))
                 self._clear_pending(a,p); a.setdefault("blocked_tasks",{})[str(p["id"])]=time.time()+7*86400
-                a["rest_until"]=max(_finite(a.get("rest_until")),time.time()+3600); a["rest_info"]="pending diselesaikan manual, tugas diblokir 7 hari"
+                bersihkan_rest_legacy(a)  # resolve tidak menahan akun
                 if not self.store.save():
                     (a["pending_task"],a["blocked_tasks"],a["rest_until"],a["rest_info"],
                      a["pending_cleared_at"],a["pending_cleared_id"],a["pending_cleared_map"])=_snap
