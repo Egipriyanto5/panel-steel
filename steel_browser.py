@@ -11,10 +11,15 @@ Perbaikan di sini (sederhana, tidak lebih):
   tunggu tombol). Klik yang sudah dicoba dan hasilnya tidak pasti
   (uncertain) TIDAK PERNAH di-retry / diklik ulang.
 - release session SELALU di finally, tiap percobaan
+- goto TIDAK menunggu full load/domcontentloaded (wait_until=commit,
+  timeout pendek): IG sering nyangkut di splash >1 menit lewat proxy
+  lambat. Sesudah commit langsung poll tombol/status; splash/blank
+  >15 detik = timeout sebelum klik, retry session baru (IP rotate berganti)
+  (proxy_salt naik), bukan IP lambat yang sama.
 - log/info jelas: "timeout di tahap goto (percobaan 2/3)" dsb
 - klasifikasi sederhana: blank/login/challenge(suspend)/feedback/
   proxy_failed/rate_limit
-- profile Steel per akun dipakai ulang, proxy sticky per akun
+- profile Steel per akun dipakai ulang, proxy rotate
   kalau diisi, UA per akun konsisten (CDP override, best-effort)
 - creditsUsed dari respons release (kalau Steel mengirimnya)
   dikembalikan untuk tab Biaya Steel; kalau tidak ada, 0.
@@ -33,11 +38,12 @@ from engine import DATA_DIR, STEEL_BASE, classify_page, \
 T_CREATE = (10, 30)      # requests (connect, read)
 T_RELEASE = (5, 15)
 T_CDP_MS = 30_000        # connect_over_cdp
-T_GOTO_MS = 60_000       # page.goto domcontentloaded
+T_GOTO_MS = 20_000       # page.goto wait_until=commit (BUKAN full load)
+T_SPLASH_MS = 15_000     # splash/blank IG sesudah commit -> retry IP baru
 T_TUNGGU_MS = 15_000     # tunggu tombol Follow/Like muncul
 T_KLIK_MS = 15_000       # klik tombol (setting klik_timeout_ms)
 RETRY_MAKS = 2           # retry sesudah percobaan pertama
-BACKOFF = (3, 8)         # detik antar retry
+BACKOFF = (2, 5)         # detik antar retry (IP rotate berganti)
 
 
 class SteelError(Exception):
@@ -179,7 +185,7 @@ def _bukti_login(bukti, settings, profile_id, page=None):
                                or "tidak terbaca"),
               "ds_user_id cocok" if bukti.get("ds_match")
               else "ds_user_id TIDAK cocok",
-              "proxy sticky NYALA" if settings.get("proxy_on")
+              "proxy rotate NYALA" if settings.get("proxy_on")
               else "proxy MATI",
               "profile Steel tersimpan" if profile_id
               else "profile Steel baru"]
@@ -327,6 +333,41 @@ def _tunggu_tombol(page, cari, tunggu_ms, aksi):
         except Exception:
             time.sleep(0.7)
 
+
+
+def _tunggu_siap(page, aksi):
+    """Sesudah goto commit: poll tombol/status, jangan tunggu full load.
+
+    Return status classify_page begitu halaman bermakna (ok/private/
+    login/feedback/dst) atau tombol aksi sudah terlihat. Splash IG
+    (logo saja, teks kosong) > T_SPLASH_MS -> StageTimeout supaya
+    retry session baru IP rotate, bukan nunggu >1 menit."""
+    batas = time.time() + T_SPLASH_MS / 1000
+    dismiss_terakhir = 0.0
+    while True:
+        status = classify_page(_page_text(page), getattr(page, "url", ""))
+        if status != "blank":
+            return status
+        # Tombol bisa muncul walau teks body belum terbaca.
+        if aksi == "follow" and _tombol_ada(
+                page, ("Follow", "Follow Back", "Ikuti", "Ikuti Balik",
+                       "Following", "Requested", "Mengikuti", "Diminta")):
+            return "ok"
+        if aksi == "like" and _ikon_ada(
+                page, ("Like", "Suka", "Unlike", "Batal Suka")):
+            return "ok"
+        if time.time() >= batas:
+            raise StageTimeout(
+                "IG splash/blank",
+                f"halaman tidak kebuka {T_SPLASH_MS // 1000} detik "
+                "sesudah goto (proxy lambat), klik belum terjadi")
+        if time.time() - dismiss_terakhir > 3:
+            dismiss_terakhir = time.time()
+            _dismiss_dialogs(page)
+        try:
+            page.wait_for_timeout(500)
+        except Exception:
+            time.sleep(0.5)
 
 def _label_tombol(page):
     label = []
@@ -535,8 +576,11 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
                         "profile_recreated": profile_recreated}
             page = context.pages[0] if context.pages else context.new_page()
             try:
-                page.goto(url, wait_until="domcontentloaded",
-                          timeout=T_GOTO_MS)
+                # commit = respons pertama diterima. JANGAN
+                # domcontentloaded/load: lewat proxy lambat IG
+                # nyangkut splash >1 menit dan tombol tidak pernah
+                # dicek. Tombol/status di-poll di _tunggu_siap.
+                page.goto(url, wait_until="commit", timeout=T_GOTO_MS)
             except Exception as e:
                 teks = str(e)
                 status = classify_page(teks, url)
@@ -550,29 +594,15 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
                 if _is_timeout_error(e):
                     raise StageTimeout("goto", type(e).__name__)
                 raise
-            page.wait_for_timeout(random.randint(2500, 4500))
+            # Poll tombol/status maks T_SPLASH_MS; splash/blank
+            # lebih lama -> StageTimeout -> retry IP rotate baru.
+            status = _tunggu_siap(page, aksi)
             _dismiss_dialogs(page)
             status = classify_page(_page_text(page), page.url)
             if status == "blank":
-                # IG kadang blank sesaat: tunggu + reload 1x sebelum vonis.
-                page.wait_for_timeout(3000)
-                try:
-                    page.reload(wait_until="domcontentloaded",
-                                timeout=T_GOTO_MS)
-                except Exception:
-                    pass
-                page.wait_for_timeout(2500)
-                _dismiss_dialogs(page)
-                status = classify_page(_page_text(page), page.url)
-                if status == "blank":
-                    return {"status": "blank",
-                            "info": "IG BLANK sesudah tunggu + reload 1x; "
-                                    "tombol tidak muncul, klik belum terjadi; "
-                                    + _bukti_login(bukti, settings,
-                                                   profile_id, page),
-                            "profile_id": profile_id,
-                        "session_id": session_id,
-                        "profile_recreated": profile_recreated}
+                # Teks kosong tapi tombol aksi terlihat (dari
+                # _tunggu_siap): lanjut ke klik, jangan vonis blank.
+                status = "ok"
             if status == "not_found":
                 return {"status": "not_found",
                         "info": "target tidak ditemukan / halaman tidak "
@@ -707,6 +737,15 @@ def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
                                                      RETRY_MAKS))))
     except (TypeError, ValueError):
         retry_maks = RETRY_MAKS
+    def ganti_ip():
+        # Session baru untuk percobaan berikutnya: proxy rotate
+        # memberi IP lain, IP lambat/mati ditinggal. Salt ikut
+        # dikembalikan di hasil supaya engine menyimpannya.
+        try:
+            account["proxy_salt"] = int(account.get("proxy_salt") or 0) + 1
+        except (TypeError, ValueError):
+            account["proxy_salt"] = 1
+
     for percobaan in range(1, retry_maks + 2):
         try:
             # release credits: _attempt_once mengembalikan lewat
@@ -715,6 +754,14 @@ def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
             hasil = attempt_fn(api_key, account, settings, url, aksi,
                                deps)
             total_credits += float(hasil.pop("_credits", 0) or 0)
+            if (hasil.get("status") in ("proxy_failed", "blank")
+                    and not hasil.get("clicked")
+                    and percobaan <= retry_maks):
+                # Proxy gagal / IG blank sebelum klik: jangan jeda
+                # 20 menit dulu — session baru IP rotate lalu coba lagi.
+                ganti_ip()
+                sleep(BACKOFF[min(percobaan - 1, len(BACKOFF) - 1)])
+                continue
             hasil.setdefault("clicked", False)
             hasil.setdefault("uncertain", False)
             hasil["attempts"] = percobaan
@@ -723,6 +770,7 @@ def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
             hasil.setdefault("profile_id", profile_id)
             hasil.setdefault("session_id", "")
             hasil.setdefault("profile_recreated", False)
+            hasil["proxy_salt"] = account.get("proxy_salt") or 0
             if percobaan > 1:
                 hasil["info"] = (f"{hasil.get('info', '')} "
                                  f"(berhasil percobaan {percobaan})").strip()
@@ -733,14 +781,21 @@ def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
                     "uncertain": True, "attempts": percobaan,
                     "credits_used": total_credits}
         except StageTimeout as e:
+            # Timeout sebelum klik (goto/splash/CDP): retry session
+            # baru, proxy rotate memberi IP lain, tidak lewat IP
+            # lambat yang sama. Salt terakhir tetap disimpan
+            # walau retry habis, aksi berikutnya IP baru.
+            ganti_ip()
             if percobaan <= retry_maks:
                 sleep(BACKOFF[min(percobaan - 1, len(BACKOFF) - 1)])
                 continue
             return {"status": "timeout",
-                    "info": f"{e} — gagal sesudah {percobaan} percobaan, "
+                    "info": f"{e} — gagal sesudah {percobaan} percobaan "
+                            "(IP rotate berganti tiap retry), "
                             "klik belum terjadi",
                     "profile_id": profile_id, "clicked": False,
                     "uncertain": False, "attempts": percobaan,
+                    "proxy_salt": account.get("proxy_salt") or 0,
                     "credits_used": total_credits}
         except SteelError as e:
             return {"status": "macet", "info": str(e),

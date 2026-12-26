@@ -134,7 +134,7 @@ function kartu(a){
  <div class="box"><div class="k">Follow / Like hari ini</div><b>${a.follow_hari_ini||0} / ${a.like_hari_ini||0}</b></div>
  <div class="box"><div class="k">Kuota</div><b>${a.kuota===null||a.kuota===undefined?"mati":a.kuota}</b></div></div>
  ${a.rest_sisa_detik?`<div class="warn">Istirahat sisa ${Math.floor(a.rest_sisa_detik/3600)}j ${Math.floor(a.rest_sisa_detik%3600/60)}m</div>`:""}
- <div class="kecil" style="margin-top:8px">Profile Steel ${a.profile_set?"tersimpan":"belum"} · proxy ${a.proxy_gagal?'<b style="color:var(--red)">PROXY GAGAL</b>':a.proxy_cek_ok?("OK"+(a.proxy_ip?" exit "+esc(a.proxy_ip):"")):a.proxy_on?"nyala (sticky, belum dicek)":"MATI — wajib nyala"}${a.proxy_cek_time?" · cek "+new Date(a.proxy_cek_time*1000).toLocaleString("id-ID"):""}${a.proxy_cek_error?" · "+esc(a.proxy_cek_error):""} · sesi Steel ${a.steel_sessions} · credits ${a.steel_credits}${a.steel_last_session_id?` · <a href="https://app.steel.dev/sessions/${encodeURIComponent(a.steel_last_session_id)}" target="_blank" rel="noopener">🎬 Bukti session terakhir</a>`:""}</div>
+ <div class="kecil" style="margin-top:8px">Profile Steel ${a.profile_set?"tersimpan":"belum"} · proxy ${a.proxy_gagal?'<b style="color:var(--red)">PROXY GAGAL</b>':a.proxy_cek_ok?("OK"+(a.proxy_ip?" exit "+esc(a.proxy_ip):"")):a.proxy_on?"nyala (rotate, belum dicek)":"MATI — wajib nyala"}${a.proxy_cek_time?" · cek "+new Date(a.proxy_cek_time*1000).toLocaleString("id-ID"):""}${a.proxy_cek_error?" · "+esc(a.proxy_cek_error):""} · sesi Steel ${a.steel_sessions} · credits ${a.steel_credits}${a.steel_last_session_id?` · <a href="https://app.steel.dev/sessions/${encodeURIComponent(a.steel_last_session_id)}" target="_blank" rel="noopener">🎬 Bukti session terakhir</a>`:""}</div>
  ${a.info?`<div class="warn">! ${esc(a.info)}${a.wake_at&&a.wake_at>Date.now()/1000?`<span data-wake="${a.wake_at}">${sisaDetik(a.wake_at)}</span>`:sisa(a.feedback_until||a.rest_until)}</div>`:""}
  ${a.pending_uncertain?`<div class="warn">! Klik-uncertain lama: tugas diblokir, akun lanjut tugas lain.</div>`:""}
  <div class="acts">${a.running
@@ -318,7 +318,7 @@ function tabSetting(){
  ${chk("s_wd","Auto WD &gt; $0.10",s.wd_auto)}
  <label>Saldo Wallet Steel terakhir $ (manual dari steel.dev)</label>
  <input id="s_wallet" type="number" step="0.01" value="${s.steel_wallet_last||""}">
- <h4>Proxy sticky per akun (WAJIB nyala, tanpa fallback tanpa proxy)</h4>
+ <h4>Proxy rotate (WAJIB nyala, tanpa fallback tanpa proxy)</h4>
  ${chk("s_proxy_on","Proxy NYALA",s.proxy_on)}
  <label>Proxy lengkap (tempel dari provider: user:pass@host:port atau host:port:user:pass atau socks5://user:pass@host:port; kosongkan kalau isi manual di bawah)</label>
  <input id="s_proxy_raw" type="password" autocomplete="off" placeholder="tempel proxy lengkap (tersembunyi)">

@@ -42,20 +42,20 @@ def test_retry_sebelum_klik():
         return {"status": "ok", "info": "klik follow", "clicked": True,
                 "profile_id": "prof-dummy"}
 
-    hasil = sb.do_action("k", AKUN, dict(SETTING, retry_tugas=2), "follow", "target_contoh",
+    hasil = sb.do_action("k", dict(AKUN), dict(SETTING, retry_tugas=2), "follow", "target_contoh",
                          _deps={"attempt_once": attempt,
                                 "sleep": tidur.append})
     cek("timeout goto di-retry sampai berhasil (3 percobaan)",
         hasil["status"] == "ok" and panggilan["n"] == 3
         and hasil["attempts"] == 3)
-    cek("backoff antar retry", tidur == [3, 8])
+    cek("backoff antar retry pendek", tidur == [2, 5])
 
 
 def test_timeout_habis():
     def attempt(*a):
         raise sb.StageTimeout("connect CDP", "TimeoutError")
 
-    hasil = sb.do_action("k", AKUN, dict(SETTING, retry_tugas=2), "follow", "target_contoh",
+    hasil = sb.do_action("k", dict(AKUN), dict(SETTING, retry_tugas=2), "follow", "target_contoh",
                          _deps={"attempt_once": attempt,
                                 "sleep": lambda s: None})
     cek("timeout habis: status timeout, klik belum terjadi, tahap jelas",
@@ -71,7 +71,7 @@ def test_tidak_retry_klik_uncertain():
         panggilan["n"] += 1
         raise sb.ClickUncertain("klik follow uncertain: TimeoutError")
 
-    hasil = sb.do_action("k", AKUN, SETTING, "follow", "target_contoh",
+    hasil = sb.do_action("k", dict(AKUN), SETTING, "follow", "target_contoh",
                          _deps={"attempt_once": attempt,
                                 "sleep": lambda s: None})
     cek("klik uncertain TIDAK di-retry (1 percobaan saja)",
@@ -274,7 +274,12 @@ def test_payload_profile_proxy():
              proxy_port=823, proxy_user="user__cr.id",
              proxy_pass="dummy-pass")
     url = eng.proxy_url(s, "akun_contoh", 0)
-    cek("proxy sticky per akun terbentuk", url and "sessid." in url)
+    cek("proxy rotate tanpa sessid/sessttl",
+        url == "http://user__cr.id:dummy-pass@proxy.contoh:823"
+        and "sessid" not in url and "sessttl" not in url)
+    s_sticky_lama = dict(s, proxy_user="user__cr.id;sessid.abc;sessttl.3600")
+    cek("parameter sticky lama di setting dibuang",
+        eng.proxy_url(s_sticky_lama, "akun_contoh", 0) == url)
     cek("proxy mati = tanpa proxyUrl tapi proxy WAJIB",
         "proxyUrl" not in eng.steel_payload(akun, SETTING)
         and eng.proxy_missing(SETTING)
@@ -290,8 +295,9 @@ def test_payload_profile_proxy():
         set(body2) == {"persistProfile", "timeout", "profileId",
                        "proxyUrl"}
         and body2["timeout"] == 900000
-        and body2["proxyUrl"].startswith("http://user__cr.id;sessid.")
-        and "%3B" not in body2["proxyUrl"])
+        and body2["proxyUrl"].startswith("http://user__cr.id:")
+        and "sessid" not in body2["proxyUrl"]
+        and "sessttl" not in body2["proxyUrl"])
     cek("normalize sessionid label/kutip/cookie lain",
         eng.normalize_sessionid(' sessionid="123%3Aabc"; csrftoken=x ')
         == "123%3Aabc")
@@ -358,14 +364,14 @@ def test_retry_dari_setting():
     def attempt(*a):
         panggilan["n"] += 1
         raise sb.StageTimeout("goto", "TimeoutError")
-    hasil = sb.do_action("k", AKUN, dict(SETTING, retry_tugas=1),
+    hasil = sb.do_action("k", dict(AKUN), dict(SETTING, retry_tugas=1),
                          "follow", "target_contoh",
                          _deps={"attempt_once": attempt,
                                 "sleep": lambda x: None})
     cek("retry_tugas=1 -> total 2 percobaan",
         panggilan["n"] == 2 and hasil["attempts"] == 2)
     panggilan["n"] = 0
-    hasil = sb.do_action("k", AKUN, dict(SETTING, retry_tugas=0),
+    hasil = sb.do_action("k", dict(AKUN), dict(SETTING, retry_tugas=0),
                          "like", "https://www.instagram.com/p/ABC123/",
                          _deps={"attempt_once": attempt,
                                 "sleep": lambda x: None})
@@ -502,8 +508,9 @@ def test_public_status_kartu():
 
 def test_adaptasi_50_akun():
     import base64 as _b64, io as _io, json as _json, zipfile as _zip
-    cek("proxy sticky sessttl.3600",
-        "sessttl.3600" in eng.sticky_user("user__cr.it", "akun1"))
+    cek("username rotate bersih dari sessid/sessttl",
+        eng.proxy_user_bersih("user__cr.it;sessid.x;sessttl.3600")
+        == "user__cr.it")
     keys = eng.steel_keys({"steel_api_keys": "k1\nk2\nk3\nk4\nk5",
                            "steel_api_key": "k1"})
     cek("stok 5 key unik", keys == ["k1", "k2", "k3", "k4", "k5"])
@@ -930,7 +937,8 @@ def test_fix_egi_proxy_dan_pacing():
               proxy_user="user__cr.id", proxy_pass="p@ss:word")
     body = eng.steel_payload(dict(AKUN), sp, "k")
     cek("auth proxy diteruskan ke proxyUrl Steel",
-        body["proxyUrl"].startswith("socks5://user__cr.id;sessid.")
+        body["proxyUrl"].startswith("socks5://user__cr.id:")
+        and "sessid" not in body["proxyUrl"]
         and "p%40ss%3Aword@proxy.contoh:1080" in body["proxyUrl"])
     # tidak ada fallback tanpa proxy: format kotor -> session ditolak
     panggilan = {"n": 0}
@@ -1142,6 +1150,100 @@ def test_stagger_countdown_wake():
 
 
 
+def test_splash_proxy_lambat_retry_ip_baru():
+    # Timeout goto/splash: tiap retry session baru IP rotate (salt naik),
+    # bukan IP lambat yang sama.
+    akun = dict(AKUN, proxy_salt=0)
+    salt_terlihat = []
+    def attempt_timeout(api_key, account, settings, url, aksi, deps):
+        salt_terlihat.append(account.get("proxy_salt"))
+        if len(salt_terlihat) < 3:
+            raise sb.StageTimeout("IG splash/blank", "15 detik")
+        return {"status": "ok", "info": "klik follow", "clicked": True,
+                "profile_id": "prof-dummy"}
+    hasil = sb.do_action("k", akun, dict(SETTING, retry_tugas=2),
+                         "follow", "target_contoh",
+                         _deps={"attempt_once": attempt_timeout,
+                                "sleep": lambda x: None})
+    cek("splash timeout retry IP rotate tiap percobaan",
+        hasil["status"] == "ok" and salt_terlihat == [0, 1, 2]
+        and hasil["proxy_salt"] == 2 and akun["proxy_salt"] == 2)
+    # proxy_failed sebelum klik ikut retry IP baru, bukan langsung jeda
+    akun = dict(AKUN, proxy_salt=5)
+    salt_terlihat.clear()
+    def attempt_proxy(api_key, account, settings, url, aksi, deps):
+        salt_terlihat.append(account.get("proxy_salt"))
+        if len(salt_terlihat) < 3:
+            return {"status": "proxy_failed", "info": "tunnel gagal",
+                    "clicked": False, "profile_id": "prof-dummy"}
+        return {"status": "ok", "info": "klik follow", "clicked": True,
+                "profile_id": "prof-dummy"}
+    hasil = sb.do_action("k", akun, dict(SETTING, retry_tugas=2),
+                         "follow", "target_contoh",
+                         _deps={"attempt_once": attempt_proxy,
+                                "sleep": lambda x: None})
+    cek("proxy_failed retry IP rotate sebelum jeda",
+        hasil["status"] == "ok" and salt_terlihat == [5, 6, 7])
+    # goto wait_until=commit timeout pendek; splash dipotong
+    # T_SPLASH_MS, tidak nunggu full load/domcontentloaded.
+    class LocKosong:
+        def count(self):
+            return 0
+        @property
+        def first(self):
+            return self
+        def filter(self, **kw):
+            return self
+        def nth(self, i):
+            return self
+        def is_visible(self):
+            return False
+    class PageSplash:
+        url = "https://www.instagram.com/target_contoh/"
+        goto_kw = None
+        def goto(self, url, **kw):
+            PageSplash.goto_kw = kw
+        def evaluate(self, js):
+            return ""
+        def get_by_role(self, *a, **kw):
+            return LocKosong()
+        def locator(self, selector):
+            return LocKosong()
+        def wait_for_timeout(self, ms):
+            time.sleep(0.01)
+    class CtxSplash(FakeContext):
+        pages = [PageSplash()]
+    class BrowserSplash:
+        contexts = [CtxSplash()]
+        def close(self):
+            pass
+    splash_asli = sb.T_SPLASH_MS
+    sb.T_SPLASH_MS = 200
+    try:
+        hasil = sb.do_action(
+            "k", dict(AKUN), dict(SETTING, retry_tugas=0),
+            "follow", "target_contoh",
+            _deps={"create_session": lambda *a: {
+                       "id": "sess-dummy", "websocketUrl": "ws://dummy",
+                       "profileId": "prof-dummy"},
+                   "release_session": lambda *a: 0.0,
+                   "connect": lambda s: BrowserSplash(),
+                   "sleep": lambda x: None})
+    finally:
+        sb.T_SPLASH_MS = splash_asli
+    cek("goto commit timeout 20 detik, splash dipotong jadi timeout",
+        PageSplash.goto_kw == {"wait_until": "commit",
+                               "timeout": sb.T_GOTO_MS}
+        and sb.T_GOTO_MS == 20_000 and sb.T_SPLASH_MS == 15_000
+        and hasil["status"] == "timeout" and not hasil["clicked"]
+        and "splash" in hasil["info"])
+    # Tombol muncul walau teks body kosong: langsung siap, tidak
+    # nunggu full load.
+    page = FakeIGPage("", tombol=[FakeBtn("Follow")])
+    cek("tombol follow terlihat = siap walau splash teks kosong",
+        sb._tunggu_siap(page, "follow") == "ok")
+
+
 if __name__ == "__main__":
     test_retry_sebelum_klik()
     test_timeout_habis()
@@ -1170,4 +1272,5 @@ if __name__ == "__main__":
     test_log_profile_backoff_gone_bukti()
     test_fix_egi_proxy_dan_pacing()
     test_stagger_countdown_wake()
+    test_splash_proxy_lambat_retry_ip_baru()
     print(f"\n{LULUS} test lulus, 0 gagal.")

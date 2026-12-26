@@ -251,24 +251,18 @@ STAGGER_DETIK = 2
 STEEL_PER_KEY = 10
 
 
-# ---------- proxy sticky per akun ----------
+# ---------- proxy rotate (BUKAN sticky) ----------
 def _clean(s):
     return re.sub(r"\s+", "", str(s or ""))
 
 
-def sessid_for(nama, salt=0):
-    kunci = (nama or "").lower()
-    if int(salt or 0):
-        kunci = f"{kunci}#{int(salt)}"
-    return hashlib.sha256(kunci.encode()).digest()[:5].hex()
+def proxy_user_bersih(base_user):
+    """Username proxy apa adanya untuk mode rotate.
 
-
-def sticky_user(base_user, nama, salt=0):
-    u = re.sub(r"(__|;)sess(id|ttl)\.[^;_]*", "", _clean(base_user))
-    sid = sessid_for(nama, salt) if nama else "tes"
-    if "__cr." in u:
-        return f"{u};sessid.{sid};sessttl.3600"
-    return f"{u}__sessid.{sid};sessttl.3600"
+    Parameter sticky lama (sessid/sessttl) DIBUANG kalau masih
+    nempel di setting tersimpan: tiap session Steel baru provider
+    memberi IP rotate baru, retry splash/proxy otomatis IP lain."""
+    return re.sub(r"(__|;)sess(id|ttl)\.[^;_]*", "", _clean(base_user))
 
 
 def parse_proxy(teks):
@@ -352,12 +346,12 @@ def proxy_format_error(settings):
 
 
 def proxy_url(settings, nama=None, salt=0):
-    """URL proxy sticky 1 akun / None. Mengandung password: jangan dilog.
+    """URL proxy rotate / None. Mengandung password: jangan dilog.
 
     Format Steel: proxyUrl scheme://user:pass@host:port, auth di
-    dalam URL (bukan field terpisah). Username sticky ';sessid.'
-    MENTAH seperti versi lama yang berhasil — encode %3B bikin
-    provider tidak mengenali parameter sticky."""
+    dalam URL (bukan field terpisah). TANPA sessid/sessttl: mode
+    rotate, tiap session baru IP berganti dari provider. Parameter
+    nama/salt dipertahankan untuk kompatibilitas pemanggil saja."""
     if not settings.get("proxy_on") or proxy_format_error(settings):
         return None
     host = _clean(settings.get("proxy_host"))
@@ -370,7 +364,7 @@ def proxy_url(settings, nama=None, salt=0):
         port = 0
     if not host or not user or not pw or not (0 < port < 65536):
         return None
-    return (f"{scheme}://{quote(sticky_user(user, nama, salt), safe=';._-')}"
+    return (f"{scheme}://{quote(proxy_user_bersih(user), safe=';._-')}"
             f":{quote(pw, safe='')}@{host}:{port}")
 
 
@@ -379,7 +373,7 @@ def proxy_missing(settings):
     # sessionid gampang kena blank/challenge. Tidak ada mode tanpa
     # proxy dan TIDAK ada fallback diam-diam tanpa proxy.
     if not settings.get("proxy_on"):
-        return ["proxy wajib NYALA (Setting > Proxy sticky)"]
+        return ["proxy wajib NYALA (Setting > Proxy rotate)"]
     kurang = []
     err = proxy_format_error(settings)
     if err:
@@ -859,7 +853,7 @@ def ig_cookies(account):
 def steel_payload(account, settings, api_key=""):
     """Body POST /v1/sessions — PERSIS cara lama yang berhasil
     (26 Des 02:32 WIB): hanya persistProfile + timeout 15 menit,
-    profileId kalau sudah ada, proxyUrl sticky kalau proxy nyala.
+    profileId kalau sudah ada, proxyUrl rotate kalau proxy nyala.
     TANPA userAgent, TANPA dimensions/viewport, TANPA
     sessionContext cookies — tiga tambahan v2 itu yang bikin IG
     tampil halaman login/blank. Cookie di-inject Playwright
@@ -1852,6 +1846,19 @@ class Engine:
         return True
 
     def _catat_steel(self, a, hasil, api_key=""):
+        if hasil.get("proxy_salt") is not None:
+            # Retry splash/proxy = session baru, IP rotate berganti
+            # steel_browser): simpan supaya aksi berikutnya tidak
+            # balik ke IP lambat yang sama, cek proxy ikut segar.
+            try:
+                salt = int(hasil["proxy_salt"])
+            except (TypeError, ValueError):
+                salt = None
+            if salt is not None and salt != (a.get("proxy_salt") or 0):
+                a["proxy_salt"] = salt
+                a["proxy_cek_ok"] = None
+                a["proxy_cek_error"] = ""
+                a["proxy_ip"] = ""
         if "profile_id" in hasil:
             pid = hasil.get("profile_id") or ""
             if not pid and hasil.get("profile_recreated"):
@@ -1916,9 +1923,9 @@ class Engine:
             a["proxy_info"] = str(info)[:200]
             a["rest_until"] = max(a.get("rest_until") or 0,
                                   a["proxy_until"])
-            a["rest_info"] = ("proxy gagal, jeda "
-                              f"{PROXY_JEDA_DETIK // 60} menit; "
-                              "Ganti IP lalu coba lagi")
+            a["rest_info"] = ("proxy gagal sesudah retry ganti IP, "
+                              f"jeda {PROXY_JEDA_DETIK // 60} menit; "
+                              "retry berikutnya IP rotate baru")
             self.store.log(
                 f"[{nama}] PROXY GAGAL, akun dijeda "
                 f"{PROXY_JEDA_DETIK // 60} menit (Ganti IP).",

@@ -25,7 +25,7 @@ Di `steel_browser.py`:
   sesudah 3 percobaan, klik belum terjadi`.
 - Klasifikasi sederhana: blank / login / challenge (suspend) /
   feedback / proxy gagal / rate limit.
-- Profile Steel per akun dipakai ulang, proxy sticky per akun
+- Profile Steel per akun dipakai ulang, proxy rotate
   kalau diisi, User-Agent per akun konsisten.
 
 Timeout tidak bisa hilang 100% (jaringan/Steel/IG di luar kendali
@@ -94,7 +94,7 @@ password proxy lama tidak ikut dan harus diisi ulang di Setting).
   sisa perkiraan dari saldo Wallet yang diisi manual. Saldo total
   Steel hanya ada di dashboard steel.dev (Wallet); API tidak bisa
   baca saldo total, jadi angka sisa adalah perkiraan, bukan pasti.
-- **Setting** — API key, paralel/cap/jeda, Auto WD, proxy sticky,
+- **Setting** — API key, paralel/cap/jeda, Auto WD, proxy rotate,
   saldo Wallet manual, backup export/import.
 
 ## Keamanan singkat
