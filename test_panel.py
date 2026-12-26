@@ -1661,6 +1661,81 @@ def test_rotate_key_penuh_kredit_lanjut_tugas_sama():
     e.stop_all(); e2.stop_all(); e3.stop_all()
 
 
+
+def test_playwright_satu_thread_force_release():
+    # Bug live 26 Des: "Playwright Sync API inside the asyncio
+    # loop" — session idle dibuat worker satu, dipakai worker lain,
+    # force release suspend/logout menutup browser dari thread lain.
+    # Semua sentuhan Playwright satu session wajib thread khusus.
+    sb.release_all_pooled()
+    sentuh = []  # (aksi, thread_id)
+    lepas = []
+
+    class PageThread(FakeIGPage):
+        def goto(self, url, **kw):
+            sentuh.append(("goto", threading.get_ident()))
+            self.url = url
+            for b in self.tombol:
+                b.visible = b.text.strip() == "Follow"
+
+    btn_follow = FakeBtn("Follow")
+    btn_following = FakeBtn("Following", visible=False)
+    btn_follow.on_click = lambda: (
+        sentuh.append(("klik", threading.get_ident())),
+        setattr(btn_follow, "visible", False),
+        setattr(btn_following, "visible", True))
+    page = PageThread("profil target",
+                      tombol=[btn_follow, btn_following])
+
+    class CtxThread(FakeContext):
+        pages = [page]
+
+    class BrowserThread:
+        contexts = [CtxThread()]
+
+        def close(self):
+            sentuh.append(("close", threading.get_ident()))
+
+    def connect(session):
+        sentuh.append(("connect", threading.get_ident()))
+        return BrowserThread()
+
+    deps = {"create_session": lambda k, a, st: {
+                "id": "sess-thread", "websocketUrl": "ws://dummy",
+                "profileId": "prof-dummy"},
+            "release_session": lambda k, sid: lepas.append(sid) or 0.01,
+            "connect": connect, "sleep": lambda x: None}
+    akun = dict(AKUN, nama="akun_thread")
+    setting = dict(SETTING, proxy_on=False, jeda_menit=2,
+                   reuse_session_detik=720, retry_tugas=0)
+    hasil = {}
+
+    def kerja(nama, target):
+        hasil[nama] = sb.do_action("k", akun, setting, "follow",
+                                   target, _deps=deps)
+
+    # Tugas 1 worker A, tugas 2 (reuse idle) worker B.
+    t_a = threading.Thread(target=kerja, args=("a", "target_satu"))
+    t_a.start(); t_a.join()
+    t_b = threading.Thread(target=kerja, args=("b", "target_dua"))
+    t_b.start(); t_b.join()
+    # Force release suspend/logout dari thread C.
+    t_c = threading.Thread(
+        target=lambda: sb.release_pooled("akun_thread", paksa=True))
+    t_c.start(); t_c.join()
+    thread_sentuh = {tid for _, tid in sentuh}
+    cek("playwright satu thread: connect/goto/klik/close sama",
+        hasil["a"]["status"] == hasil["b"]["status"] == "ok"
+        and hasil["b"]["session_reused"]
+        and [a for a, _ in sentuh].count("close") == 1
+        and len(thread_sentuh) == 1
+        and thread_sentuh.isdisjoint(
+            {t_a.ident, t_b.ident, t_c.ident,
+             threading.get_ident()})
+        and lepas == ["sess-thread"]
+        and sb.pooled_info("akun_thread") is None)
+
+
 if __name__ == "__main__":
     test_retry_sebelum_klik()
     test_timeout_habis()
@@ -1694,4 +1769,5 @@ if __name__ == "__main__":
     test_session_reuse_idle_dan_suspend_stop_total()
     test_login_stop_logout_stop_total()
     test_rotate_key_penuh_kredit_lanjut_tugas_sama()
+    test_playwright_satu_thread_force_release()
     print(f"\n{LULUS} test lulus, 0 gagal.")

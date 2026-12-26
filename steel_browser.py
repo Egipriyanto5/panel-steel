@@ -31,6 +31,7 @@ Perbaikan di sini (sederhana, tidak lebih):
 - creditsUsed dari respons release (kalau Steel mengirimnya)
   dikembalikan untuk tab Biaya Steel; kalau tidak ada, 0.
 """
+import concurrent.futures
 import hashlib
 import random
 import re
@@ -227,16 +228,34 @@ def _entry_valid(entry, api_key, account, settings, now=None):
         and now - entry["terakhir"] < REUSE_IDLE_DETIK)
 
 
-def _lepas_entry(entry, release_fn=None):
-    """Tutup browser + release session + callback reservasi key.
-    Idempoten; return creditsUsed."""
-    if not entry or entry.get("sudah_lepas"):
-        return 0.0
-    entry["sudah_lepas"] = True
-    with _POOL_LOCK:
-        if _POOL.get(entry["nama"]) is entry:
-            del _POOL[entry["nama"]]
+def _di_thread_entry(entry, fn, tunggu_detik=None):
+    """Jalankan fn di thread khusus entry ini.
+
+    Playwright Sync API terikat thread pembuatnya: memakai/menutup
+    browser dari thread lain = "Sync API inside the asyncio loop"
+    (bug live 26 Des sesudah force release suspend/logout + session
+    idle dipakai worker lain). Semua aksi Playwright satu session
+    (connect, goto, klik, close, pw.stop) wajib satu thread ini."""
+    ex = entry.get("executor")
+    if ex is None or threading.get_ident() == entry.get("thread_id"):
+        return fn()
+
+    def jalan():
+        entry["thread_id"] = threading.get_ident()
+        return fn()
+
+    fut = ex.submit(jalan)
+    if tunggu_detik is None:
+        return fut.result()
+    try:
+        return fut.result(timeout=tunggu_detik)
+    except concurrent.futures.TimeoutError:
+        return None  # antre di belakang aksi jalan; tetap dieksekusi
+
+
+def _tutup_browser(entry):
     browser = entry.get("browser")
+    entry["browser"] = None
     if browser is not None:
         try:
             browser.close()
@@ -248,6 +267,25 @@ def _lepas_entry(entry, release_fn=None):
                 pw.stop()
             except Exception:
                 pass
+
+
+def _lepas_entry(entry, release_fn=None):
+    """Tutup browser + release session + callback reservasi key.
+    Idempoten; return creditsUsed. Tutup browser SELALU di thread
+    khusus entry (force release suspend/logout dari thread lain
+    tidak lagi menyentuh Playwright langsung); release HTTP +
+    callback slot jalan sekarang juga, slot bebas saat itu juga."""
+    if not entry or entry.get("sudah_lepas"):
+        return 0.0
+    entry["sudah_lepas"] = True
+    with _POOL_LOCK:
+        if _POOL.get(entry["nama"]) is entry:
+            del _POOL[entry["nama"]]
+    _di_thread_entry(entry, lambda: _tutup_browser(entry),
+                     tunggu_detik=10)
+    ex = entry.get("executor")
+    if ex is not None:
+        ex.shutdown(wait=False)
     credits = 0.0
     try:
         credits = (release_fn or release_session)(
@@ -730,7 +768,23 @@ def _buat_entry(api_key, account, settings, deps):
         "release_fn": deps.get("release_session", release_session),
         "on_release": deps.get("on_session_release"),
         "browser": None, "context": None, "page": None, "bukti": None,
+        # Thread khusus session ini: Playwright Sync API tidak
+        # boleh dipakai/ditutup dari thread lain.
+        "executor": concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="steel-session"),
+        "thread_id": None,
     }
+    try:
+        _di_thread_entry(entry, lambda: _connect_entry(
+            entry, session, account, deps))
+    except BaseException:
+        _lepas_entry(entry, entry["release_fn"])
+        raise
+    return entry
+
+
+def _connect_entry(entry, session, account, deps):
+    """Connect CDP + inject cookie — jalan di thread entry."""
     try:
         if deps.get("connect"):
             browser = deps["connect"](session)
@@ -757,9 +811,8 @@ def _buat_entry(api_key, account, settings, deps):
         entry["page"] = (context.pages[0] if context.pages
                          else context.new_page())
     except BaseException:
-        _lepas_entry(entry, entry["release_fn"])
+        _tutup_browser(entry)
         raise
-    return entry
 
 
 def _attempt_once(api_key, account, settings, url, aksi, deps):
@@ -797,7 +850,9 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
             _pastikan_reaper()
     credits = 0.0
     try:
-        hasil = _attempt_pakai(entry, account, settings, url, aksi)
+        hasil = _di_thread_entry(
+            entry, lambda: _attempt_pakai(
+                entry, account, settings, url, aksi))
         hasil["session_reused"] = dipakai_ulang
         hasil["sessions_created"] = 0 if dipakai_ulang else 1
         hasil["session_age_detik"] = int(time.time() - entry["dibuat"])
