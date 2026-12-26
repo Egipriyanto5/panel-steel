@@ -11,17 +11,23 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+    pids_limit: 256
+    stop_grace_period: 20s
     env_file: .env
     environment:
       DASHBOARD_BIND: "0.0.0.0"  # di dalam container saja; publish host di bawah
+      PANEL_DATA_DIR: "/app/data"
     volumes:
-      - ./data:/app/data
+      # Data dir host bisa dipindah: PANEL_DATA_DIR=/path/absolut di .env
+      # (installer membuat + mengamankannya; uid 10001 harus bisa menulis).
+      - "${PANEL_DATA_DIR:-./data}:/app/data"
     ports:
       # Host default localhost. DASHBOARD_BIND di .env TIDAK membuka host;
       # membuka publik harus eksplisit: PANEL_HOST_BIND=0.0.0.0 (HTTP polos!).
       - "${PANEL_HOST_BIND:-127.0.0.1}:${DASHBOARD_PORT:-18082}:${DASHBOARD_PORT:-18082}"
     healthcheck:
-      test: ["CMD", "python3", "-c", "import os,urllib.request; urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('DASHBOARD_PORT','18082')+'/',timeout=4)"]
+      # Identitas: /healthz harus mengaku panel-steel.
+      test: ["CMD", "python3", "-c", "import json,os,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('DASHBOARD_PORT','18082')+'/healthz',timeout=4)); assert d.get('app')=='panel-steel' and d.get('ok')"]
       interval: 30s
       timeout: 5s
       start_period: 10s

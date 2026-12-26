@@ -235,12 +235,12 @@ class TestProxyDanSteel(unittest.TestCase):
             self.assertEqual(len(set(urls)), 2)   # sessid beda tiap IP
             self.assertNotIn("rahasia", json.dumps(st.events))
             # 407 password salah: tidak retry ganti IP.
-            a["proxy_salt"] = 0; urls.clear()
+            a["proxy_salt"] = 0; a.pop("_proxy_salt_snapshot",None); urls.clear()
             with mock.patch.object(eng.requests, "get",
                                    lambda *x, **k: Resp(407)):
                 ok, ip, info = e.test_proxy(a)
             self.assertFalse(ok); self.assertIn("407", info)
-            self.assertEqual(a["proxy_salt"], 0)
+            self.assertEqual(a["proxy_salt"], 1)  # 407: salt tidak naik lagi
 
     def test_proxy_failed_di_session_ganti_ip_retry(self):
         with tempfile.TemporaryDirectory() as d:
@@ -470,7 +470,7 @@ class _PrPalsu:
 class TestAutoWd(unittest.TestCase):
     def _engine(self, d, balance):
         st = eng.Store(d); st.settings["wd_auto"] = True
-        a = eng.new_account("akunwd"); a["balance"] = balance
+        a = eng.new_account("akunwd"); a["balance"] = balance; a["cookie_token"]="tok"; a["cookie_kd"]="kd"
         st.accounts = [a]; st.save()
         e = eng.Engine.__new__(eng.Engine); e.store = st
         e.pr = _PrPalsu(balance)
@@ -787,10 +787,12 @@ class TestBlockerYus18(unittest.TestCase):
             def nth(s,i):return s
             def is_visible(s):return s.n>0
             def bounding_box(s):return {"width":10,"height":10}
+            def evaluate(s,*a,**k):return True
+            def scroll_into_view_if_needed(s,timeout=0):pass
         class Page:
             url="https://www.instagram.com/target/"
             def evaluate(s,x,*a):
-                if "nav_profile" in str(x): return {"nav_profile":bool(a and a[0]=="akun1"),"icons":["home","search"],"edit_profile":False,"login_cta":False}
+                if "nav_profile" in str(x): return {"nav_profile":bool(a and a[0]=="akun1"),"icons":["home","search","messages"],"edit_profile":False,"login_cta":False}
                 return 1
             def get_by_role(s,*a,**k):return Btn(1 if k.get("name")=="Following" else 0)
             def locator(s,x):
@@ -802,6 +804,8 @@ class TestBlockerYus18(unittest.TestCase):
                     def nth(q,i): return q
                     def is_visible(q): return True
                     def bounding_box(q): return {"width":10,"height":10}
+                    def evaluate(q,*a,**k): return True
+                    def scroll_into_view_if_needed(q,timeout=0): pass
                     def get_by_role(q,*a,**k): return outer.get_by_role(*a,**k)
                     def locator(q,x): return Btn(0)
                 return Scope()
@@ -870,8 +874,8 @@ class TestAudit0439(unittest.TestCase):
             url="https://www.instagram.com/target/"
             def evaluate(s,x): return {"ua":eng.DEFAULT_USER_AGENT,"platform":"Android","mobile":True,"w":412,"h":915,"touch":5,
               "brands":[{"brand":"Chromium","version":"137"},{"brand":"Google Chrome","version":"137"}],
-              "hi":{"platform":"Android","mobile":True,"architecture":"arm","bitness":"64","model":"Pixel","platformVersion":"10","uaFullVersion":"137.0.0.0","fullVersionList":[{"brand":"Google Chrome","version":"137.0.0.0"}]},
-              "hi_err":"","nav_platform":"Linux armv8l","vendor":"Google Inc.","screen_w":412,"screen_h":915,"dpr":2.0,"coarse":True}
+              "hi":{"platform":"Android","mobile":True,"architecture":"arm","bitness":"64","model":"Pixel","platformVersion":"13.0.0","uaFullVersion":"137.0.0.0","fullVersionList":[{"brand":"Chromium","version":"137.0.0.0"},{"brand":"Google Chrome","version":"137.0.0.0"}]},
+              "hi_err":"","nav_platform":"Linux armv8l","vendor":"Google Inc.","screen_w":412,"screen_h":915,"avail_w":412,"avail_h":915,"orientation":"portrait-primary","dpr":2.0,"coarse":True,"hover_none":True}
         info=sb._ua_readback(Page(),{"nama":"akun1"},dict(eng.DEFAULT_SETTINGS))
         self.assertTrue(info["ua_match"])
         class Btn:
@@ -881,8 +885,11 @@ class TestAudit0439(unittest.TestCase):
             def nth(s,i): return s
             def is_visible(s): return True
             def bounding_box(s): return {"width":10,"height":10}
+            def evaluate(s,*a,**k): return True
+            def scroll_into_view_if_needed(s,timeout=0): pass
             def click(s,timeout=0): raise RuntimeError("klik gagal")
         class P2:
+            url="https://www.instagram.com/target/"
             def evaluate(s,x,*a): return 1
             def locator(s,x):
                 class Scope:
@@ -892,6 +899,8 @@ class TestAudit0439(unittest.TestCase):
                     def nth(q,i): return q
                     def is_visible(q): return True
                     def bounding_box(q): return {"width":10,"height":10}
+                    def evaluate(q,*a,**k): return True
+                    def scroll_into_view_if_needed(q,timeout=0): pass
                     def get_by_role(q,*a,**k): return Btn() if k.get("name")=="Follow" else type("E",(),{"count":lambda x:0,"first":None})()
                 return Scope()
         acc={}
@@ -960,7 +969,7 @@ class TestAudit0714(unittest.TestCase):
             class Page:
                 url="https://www.instagram.com/p/AbC/"
                 def evaluate(s,x,*a):
-                    if "nav_profile" in str(x): return {"nav_profile":True,"icons":["home","search"],"edit_profile":False,"login_cta":False}
+                    if "nav_profile" in str(x): return {"nav_profile":True,"icons":["home","search","messages"],"edit_profile":False,"login_cta":False}
                     return 1
                 def locator(s,x):
                     class Scope:
@@ -970,6 +979,8 @@ class TestAudit0714(unittest.TestCase):
                         def nth(q,i): return q
                         def is_visible(q): return True
                         def bounding_box(q): return {"width":10,"height":10}
+                        def evaluate(q,*a,**k): return True
+                        def scroll_into_view_if_needed(q,timeout=0): pass
                     return Scope()
             self.assertTrue(sb._verify_login_target(Page(),{"nama":"akun1"},"https://www.instagram.com/p/AbC/","like")[0])
             self.assertFalse(sb._verify_login_target(Page(),{"nama":"akun1"},"https://www.instagram.com/p/abc/","like")[0])
@@ -1119,5 +1130,57 @@ class TestAudit0735(unittest.TestCase):
             self.assertIn("JALAN",e.start("akun1",manual=True,reauth=True))
             self.assertTrue(st.settings["fleet_stopped"])  # WD fleet tetap berhenti
 
+
+class TestAudit0749(unittest.TestCase):
+    def _e(self,d):
+        st=eng.Store(d); e=eng.Engine.__new__(eng.Engine); e.store=st; e._ensure_runtime(); e.pr=eng.PrClient(st); e.wd_lock=threading.Lock()
+        e.tambah_keys("steel-key-f1\nsteel-key-f2")
+        st.settings.update(proxy_on=True,proxy_host="gw.dataimpulse.com",proxy_port=823,proxy_user="u",proxy_pass="p",jeda_menit=2,wallet_balance_usd=30,wallet_sync_at=time.time())
+        a=eng.new_account("akun1"); a.update(sessionid="111111%3Aabc",cookie_token="tok1",cookie_kd="kd1"); st.accounts=[a]; st.save(); return e,st,a
+    def test_gate_resolve_bypass_canary_lain_dan_debit_rollback(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d)
+            st.settings.update(canary_nama="lain",canary_until=time.time()+3600,circuit_until=time.time()+3600,fleet_stopped=True)
+            a.update(enabled=False,stopped=True,pending_task={"id":7,"action":"follow","target":"x","claimed_at":time.time()-99999,"state":"uncertain","click_attempted":True})
+            self.assertTrue(e._gate("akun1"))
+            self.assertTrue(e.public_status()["accounts"][0]["pending_manual"])
+            orig=st.save; st.save=lambda:False
+            try: self.assertFalse(e._debit_external(a,"claim"))
+            finally: st.save=orig
+            self.assertEqual(a.get("attempt_history") or [],[])
+    def test_wd_kode_tak_dikenal_intent_bertahan_dan_resolve(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); a["balance"]=1.0
+            e.pr.fetch_wallet=lambda akun:{"balance":1.0,"wallet":"0x"+"1"*40,"blocked":""}
+            e.pr._post=lambda *x,**k:{"ok":False,"code":"ANEH_BARU"}
+            self.assertEqual(e._withdraw(a)["status"],"unknown")
+            self.assertTrue(a["wd_intent"])
+            self.assertIn("reauth",e.resolve_wd_intent("akun1"))
+            self.assertIn("diselesaikan",e.resolve_wd_intent("akun1",reauth=True))
+            self.assertIsNone(a["wd_intent"]); self.assertFalse(a["wd_armed"])
+    def test_import_transitif_probe_cooldown_dan_account_id(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d)
+            e.import_data(json.dumps({"accounts":[
+              {"nama":"b1","sessionid":"222222%3Ax","cookie_token":"token2222","cookie_kd":"k2","account_id":99,"feedback_count":1,"feedback_until":time.time()+3600,"feedback_probe":True},
+              {"nama":"c1","sessionid":"333333%3Ay","cookie_token":"token2222","cookie_kd":"k2"},
+              {"nama":"d1","sessionid":"333333%3Ay","cookie_token":"token9999","cookie_kd":"k9"}]}))
+            nama={x["nama"] for x in st.accounts}
+            self.assertIn("b1",nama); self.assertNotIn("c1",nama); self.assertNotIn("d1",nama)
+            self.assertFalse(st.find("b1")["feedback_probe"]); self.assertEqual(st.find("b1")["account_id"],0)
+    def test_key_in_use_tidak_dihapus_dan_reload_release(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); kid=eng.public_keys(st.settings)[0]["id"]
+            eng.ensure_key_pool(st.settings)[0]["in_use"]=1
+            self.assertIn("dipakai",e.hapus_key(kid,reauth=True))
+            st.settings.update(canary_reserved=True,canary_reserved_at=time.time()-100,canary_released_at=time.time())
+            st.save(); st.settings["canary_reserved"]=True; st.settings["canary_released_at"]=0
+            e._reload_attempts(); self.assertFalse(st.settings["canary_reserved"])
+    def test_state_kosong_tidak_abaikan_backup(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); st.save(); st.save()
+            pathlib.Path(st.path).write_text(json.dumps({"accounts":[],"settings":{}}))
+            st2=eng.Store(d); self.assertEqual(len(st2.accounts),1)
+import pathlib
 
 if __name__=="__main__": unittest.main(verbosity=1)

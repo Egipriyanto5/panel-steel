@@ -5,7 +5,7 @@ Setting, stok+rotasi API key (masked), creditsUsed.
 Circuit/canary/stagger/hard-cap 3 aktif (P0 Yus).
 Secret tidak dikirim ke browser kecuali file export (reauth, tanpa
 API key/password proxy). Key Egi isi sendiri, hidden."""
-import hmac, json, os, secrets, threading, time
+import hashlib, hmac, json, os, secrets, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 import engine as eng
@@ -15,6 +15,36 @@ PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
 PORT = int(os.environ.get("DASHBOARD_PORT", "18082"))
 BIND = os.environ.get("DASHBOARD_BIND", "127.0.0.1")  # default localhost/Tailscale, bukan publik
 LOGIN_GAGAL = {}; REAUTH_GAGAL={}
+# Lockout: maks 10 gagal/15 menit per IP. Selama terkunci, percobaan
+# berikutnya TIDAK dicatat, jadi lockout tidak bisa diperpanjang tanpa
+# batas oleh penyerang (berakhir maks 15 menit sesudah gagal ke-10).
+def _gagal_terkunci(tabel, ip):
+    now = time.time()
+    with LOCK:
+        for k in [k for k, v in tabel.items() if not any(now-t < 900 for t in v)]:
+            tabel.pop(k, None)  # jangan tumbuh tanpa batas
+        gagal = [t for t in tabel.get(ip, []) if now-t < 900]
+        if gagal: tabel[ip] = gagal
+        else: tabel.pop(ip, None)
+        return len(gagal) >= 10
+def _catat_gagal(tabel, ip):
+    if _gagal_terkunci(tabel, ip): return  # terkunci: jangan perpanjang
+    with LOCK: tabel.setdefault(ip, []).append(time.time())
+def _bersihkan_gagal(tabel, ip):
+    with LOCK: tabel.pop(ip, None)
+# Etag form setting: hash field yang tampil di form Setting/Biaya.
+# Form basi (tab lama) ditolak 409, bukan menimpa setting yang lebih baru.
+_ETAG_FIELDS = ("max_jam","max_hari","jeda_menit","paralel","fleet_attempt_jam",
+    "fleet_attempt_hari","proxy_on","proxy_host","proxy_port","proxy_user",
+    "proxy_pass_set","wd_auto","user_agent","wallet_balance_usd",
+    "cost_alert_usd","steel_budget_usd")
+def settings_etag(pub):
+    isi = {k: pub.get(k) for k in _ETAG_FIELDS}
+    return hashlib.sha256(json.dumps(isi, sort_keys=True, default=str).encode()).hexdigest()[:32]
+def _etag_cocok(body):
+    with ENGINE.store.lock:
+        kini = settings_etag(eng.public_settings(ENGINE.store.settings))
+    return hmac.compare_digest(str(body.get("settings_etag") or ""), kini)
 
 HTML = r"""<!doctype html><html lang="id"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -201,7 +231,7 @@ function navGambar(){const st=data.stats,b=data.biaya;
  <div class="big22">${b.sisa_estimasi===null?"belum sync":uang(b.sisa_estimasi)} <span class="kecil">estimasi sisa</span></div>
  <p>Burn ${uang(b.burn_per_hari)}/hari${b.habis_hari!==null?" · habis ±"+b.habis_hari+" hari":""}<br>
  Stok key sehat: <b>${b.keys_sehat}/${b.keys.length}</b> (rotasi otomatis)</p>
- <button class="btn small" class="w-full" data-act="set" data-var="tab" data-val="biaya">Lihat biaya & stok key</button>`;
+ <button class="btn small w-full" data-act="set" data-var="tab" data-val="biaya">Lihat biaya & stok key</button>`;
  $("bawah").innerHTML=`<b>${st.running?"Sistem berjalan":"Sistem berhenti"}</b>${st.aktif} aktif · ${st.feedback} Feedback · ${st.suspend} Suspend`;}
 function gambar(){if(!data||!data.stats)return;navGambar();
  const st=data.stats,b=data.biaya,s=data.settings;
@@ -285,7 +315,7 @@ function gambar(){if(!data||!data.stats)return;navGambar();
    <button class="btn small danger" data-act="keyHapus" data-id="${esc(k.id)}">Hapus</button></td></tr>`).join("")
    ||'<tr><td colspan="7">Belum ada key. Tambah di bawah, bisa 10 sekaligus.</td></tr>'}
   </tbody></table></div>
-  <div class="panel form-card" class="mt16"><h3>Tambah stok API key</h3>
+  <div class="panel form-card mt16"><h3>Tambah stok API key</h3>
   <p>Tempel 1 key per baris, boleh 3, 4, 10, atau lebih sekaligus. Egi isi sendiri di sini, jangan lewat chat. Tersimpan hidden, tidak ditampilkan ulang.</p>
   <label>Label (opsional, buat semua yang ditempel)</label><input id="k_label" placeholder="contoh: stok-desember">
   <label>API key Steel (satu per baris)</label>
@@ -295,7 +325,7 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   const list=data.wd_log.filter(w=>wdFilter==="semua"||w.status===wdFilter);
   h=`<div class="section-head"><div><h3>Log withdraw</h3><p>${judul[1]}</p></div>
   <button class="btn" data-act="exportWd">Export log</button></div>
-  <div class="chips" class="mb12">${["semua","submitted","repeated","error","unknown"]
+  <div class="chips mb12">${["semua","submitted","repeated","error","unknown"]
    .map(f=>`<button class="chip ${wdFilter===f?"on":""}" data-act="set" data-var="wdFilter" data-val="${f}">${f}</button>`).join("")}</div>
   <div class="panel table-wrap"><table class="table"><thead><tr><th>Waktu</th><th>Akun</th><th>Jumlah</th><th>Wallet</th><th>Status</th><th>Pesan</th></tr></thead><tbody>
   ${list.map(w=>`<tr><td>${new Date(w.time*1000).toLocaleString("id-ID")}</td><td>${esc(w.account)}</td>
@@ -305,12 +335,12 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   const cats=[["semua","Semua"],["sukses","Sukses"],["error","Error"],["feedback","Feedback"],["suspend","Suspend"],["wd","WD"],["biaya","Biaya Steel"],["sistem","Sistem"]];
   const list=data.events.filter(e=>(histCat==="semua"||e.cat===histCat)&&(!histCari||(e.text+" "+(e.account||"")).toLowerCase().includes(histCari.toLowerCase())));
   h=`<div class="panel toolbar"><div class="search"><input placeholder="Cari riwayat/akun…" value="${esc(histCari)}" data-input="histCari"></div></div>
-  <div class="chips" class="mb12">${cats.map(([k,n])=>{
+  <div class="chips mb12">${cats.map(([k,n])=>{
    const c=k==="semua"?data.events.length:data.events.filter(e=>e.cat===k).length;
    return `<button class="chip ${histCat===k?"on":""}" data-act="set" data-var="histCat" data-val="${k}">${n} ${c}</button>`;}).join("")}</div>
   <div class="section-head"><div><h3>Session Steel terakhir</h3>
   <p>Tiap tugas/health/recheck tercatat. Klik bukti video buat replay session di app.steel.dev (error ditandai merah).</p></div></div>
-  <div class="panel table-wrap" class="mb16"><table class="table"><thead><tr><th>Waktu</th><th>Akun</th><th>Aksi</th><th>Status</th><th>Session ID</th><th>Bukti</th></tr></thead><tbody>
+  <div class="panel table-wrap mb16"><table class="table"><thead><tr><th>Waktu</th><th>Akun</th><th>Aksi</th><th>Status</th><th>Session ID</th><th>Bukti</th></tr></thead><tbody>
   ${(data.steel_sessions||[]).map(u=>`<tr><td>${u.time?new Date(u.time*1000).toLocaleString("id-ID"):"-"}</td>
    <td>${esc(u.account)}</td><td>${esc(u.action)}</td>
    <td><span class="badge ${u.ok?"green":"rose"}">${esc(u.status||(u.ok?"ok":"error"))}</span>${u.info?`<br><span class="kecil">${esc(u.info)}</span>`:""}</td>
@@ -382,8 +412,8 @@ async function tambahKeys(){const pw=prompt("Password dashboard buat tambah key:
  if(j.pesan)$("k_teks").value="";muat();}
 async function keyAksi(action,id){const pw=prompt("Password dashboard buat aksi key:")||"";if(!pw)return;
  await api("/api/keys",{action,id,reauth_password:pw});muat();}
-async function syncWallet(){const pw=prompt("Password dashboard buat sync Wallet:");if(!pw)return;await api("/api/wallet",{wallet_balance_usd:$("w_saldo").value,cost_alert_usd:$("w_alert").value,steel_budget_usd:$("w_budget").value,reauth_password:pw});muat();}
-function settingBody(){return{paralel:+$("s_paralel").value,max_jam:+$("s_jam").value,
+async function syncWallet(){const pw=prompt("Password dashboard buat sync Wallet:");if(!pw)return;await api("/api/wallet",{wallet_balance_usd:$("w_saldo").value,cost_alert_usd:$("w_alert").value,steel_budget_usd:$("w_budget").value,settings_etag:data.settings_etag||"",reauth_password:pw});muat();}
+function settingBody(){return{settings_etag:data.settings_etag||"",paralel:+$("s_paralel").value,max_jam:+$("s_jam").value,
  max_hari:+$("s_hari").value,jeda_menit:+$("s_jeda").value,fleet_attempt_jam:+$("s_fleet").value,fleet_attempt_hari:+$("s_fleet_hari").value,
  wd_auto:$("s_wd").checked,user_agent:$("s_user_agent").value,
  proxy_on:$("s_proxy_on").checked,proxy_host:$("s_proxy_host").value,
@@ -481,15 +511,43 @@ def _apply_setting_locked(body):
     return f"Setting tersimpan. Stok API key Steel: {n} key (rotasi otomatis)."
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 15  # per-recv; total header/body dibatasi deadline di bawah
     def log_message(self, *a): pass
+    def _https(self):
+        # X-Forwarded-Proto hanya dipercaya dari reverse proxy lokal
+        # (bind loopback) atau bila DASHBOARD_TRUST_PROXY=1 eksplisit;
+        # dari klien publik header itu bisa dipalsukan.
+        if os.environ.get("DASHBOARD_TRUST_PROXY") != "1" and BIND not in ("127.0.0.1", "localhost", "::1"):
+            return False
+        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        return proto == "https"
+    def _cookie_secure(self):
+        return self._https() or os.environ.get("DASHBOARD_COOKIE_SECURE") == "1"
+    def handle_one_request(self):
+        # Slow-drip header: total baca request-line+header maks 30 detik,
+        # bukan 15 detik per byte. Timer dibatalkan saat do_GET/do_POST
+        # mulai (header selesai); body punya deadline total sendiri.
+        timer = threading.Timer(30, self._tutup_paksa); timer.daemon = True
+        self._hdr_timer = timer; timer.start()
+        try: super().handle_one_request()
+        finally: timer.cancel()
+    def _tutup_paksa(self):
+        try: self.connection.shutdown(2)
+        except Exception: pass
+        try: self.connection.close()
+        except Exception: pass
     def _kirim(self, code, body, ctype="application/json", headers=None):
         data = body if isinstance(body, bytes) else body.encode()
         self.send_response(code); self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Panel", "panel-steel")
+        if self._https():
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        nonce=getattr(self,"_nonce","")
+        nonce=getattr(self,"_nonce","") or secrets.token_urlsafe(16)
         self.send_header("Content-Security-Policy",f"default-src 'self'; script-src 'nonce-{nonce}'; script-src-attr 'none'; style-src 'nonce-{nonce}'; style-src-attr 'none'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
         for k, v in (headers or {}).items(): self.send_header(k, v)
         self.end_headers(); self.wfile.write(data)
@@ -505,10 +563,19 @@ class Handler(BaseHTTPRequestHandler):
                         if s: SESSIONS.pop(v,None)
         return None, None
     def do_GET(self):
-        path = urlparse(self.path).path; token, sess = self._session()
+        if getattr(self, "_hdr_timer", None): self._hdr_timer.cancel()
+        path = urlparse(self.path).path
+        if path == "/healthz":  # identitas panel buat healthcheck, tanpa data
+            return self._kirim(200, json.dumps({"app":"panel-steel","ok":True}))
+        token, sess = self._session()
         if path == "/api/status":
             if not sess: return self._kirim(401, json.dumps({"pesan":"login dulu"}))
-            out = ENGINE.public_status(); out["csrf"] = sess["csrf"]
+            # Di bawah store.lock: snapshot konsisten, tidak torn oleh
+            # worker yang mengubah akun/setting di tengah jalan.
+            with ENGINE.store.lock:
+                out = ENGINE.public_status()
+                out["settings_etag"] = settings_etag(out.get("settings") or {})
+            out["csrf"] = sess["csrf"]
             return self._kirim(200, json.dumps(out))
         if not sess:
             self._nonce=secrets.token_urlsafe(16)
@@ -520,6 +587,7 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection=True
         self.send_response_only(417); self.end_headers(); return False
     def do_POST(self):
+        if getattr(self, "_hdr_timer", None): self._hdr_timer.cancel()
         path = urlparse(self.path).path
         if self.headers.get("Transfer-Encoding"):
             self.close_connection=True
@@ -545,26 +613,53 @@ class Handler(BaseHTTPRequestHandler):
         if panjang > batas:
             self.close_connection=True
             return self._kirim(413, json.dumps({"pesan":f"body terlalu besar (maks {batas//1024} KB)"}))
+        # Slow-drip body: deadline TOTAL (bukan per-recv), jadi kirim
+        # 1 byte/14 detik tetap putus. Import besar diberi 180 detik.
+        deadline = time.time() + (180 if path == "/api/import" else 60)
+        potongan = []
+        sisa = panjang
+        while sisa > 0:
+            tunggu = deadline - time.time()
+            if tunggu <= 0:
+                self.close_connection = True
+                return self._kirim(408, json.dumps({"pesan":"body terlalu lambat (timeout total)"}))
+            self.connection.settimeout(min(15, tunggu))
+            try: chunk = self.rfile.read1(min(65536, sisa))
+            except Exception:
+                self.close_connection = True
+                return self._kirim(408, json.dumps({"pesan":"body putus/timeout"}))
+            if not chunk:
+                self.close_connection = True
+                return self._kirim(400, json.dumps({"pesan":"body tidak lengkap"}))
+            potongan.append(chunk); sisa -= len(chunk)
         self.connection.settimeout(30)
-        raw = self.rfile.read(panjang) if panjang else b""
+        raw = b"".join(potongan)
         if path == "/login":
             ip = self.client_address[0]
-            gagal = [t for t in LOGIN_GAGAL.get(ip, []) if time.time()-t < 900]
-            if len(gagal) >= 10:
-                return self._kirim(429, "Terlalu banyak gagal login. Tunggu 15 menit.",
+            if _gagal_terkunci(LOGIN_GAGAL, ip):
+                return self._kirim(429, "Terlalu banyak gagal login. Tunggu maks 15 menit.",
                                    "text/html; charset=utf-8")
             pw = (parse_qs(raw.decode(errors="ignore")).get("password") or [""])[0]
             if PASSWORD and hmac.compare_digest(pw.encode(), PASSWORD.encode()):
-                LOGIN_GAGAL.pop(ip, None)
-                token = secrets.token_urlsafe(32)
+                _bersihkan_gagal(LOGIN_GAGAL, ip)
+                token = secrets.token_urlsafe(32); now = time.time()
                 with LOCK:
-                    while len(SESSIONS)>=5: SESSIONS.pop(next(iter(SESSIONS)),None)
-                    SESSIONS[token] = {"csrf":secrets.token_urlsafe(24),"created":time.time(),"last":time.time()}
+                    # Buang yang kedaluwarsa/idle dulu; sesi AKTIF tidak
+                    # diusir sembarangan — login baru ditolak kalau penuh.
+                    for k in [k for k, s in SESSIONS.items()
+                              if now-s["created"] >= 86400 or now-s.get("last", s["created"]) >= 1800]:
+                        SESSIONS.pop(k, None)
+                    penuh = len(SESSIONS) >= 5
+                    if not penuh:
+                        SESSIONS[token] = {"csrf":secrets.token_urlsafe(24),"created":now,"last":now}
+                if penuh:
+                    return self._kirim(429, "Sesi login penuh (5 aktif). Logout dari sesi lain / tunggu idle 30 menit.",
+                                       "text/html; charset=utf-8")
                 ENGINE.store.log("Login dashboard berhasil.", "sistem")
-                secure = "; Secure" if (self.headers.get("X-Forwarded-Proto") == "https") else ""
+                secure = "; Secure" if self._cookie_secure() else ""
                 return self._kirim(302, b"", headers={"Location":"/",
                     "Set-Cookie":f"panel_steel={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400{secure}"})
-            gagal.append(time.time()); LOGIN_GAGAL[ip] = gagal
+            _catat_gagal(LOGIN_GAGAL, ip)
             ENGINE.store.log("Login dashboard GAGAL.", "sistem")
             time.sleep(1)
             return self._kirim(401, "Password salah. <a href='/'>Coba lagi</a>", "text/html; charset=utf-8")
@@ -588,16 +683,18 @@ class Handler(BaseHTTPRequestHandler):
             except Exception: return self._kirim(400, json.dumps({"pesan":"JSON tidak valid"}))
             if not isinstance(body,dict): return self._kirim(400, json.dumps({"pesan":"body harus objek JSON"}))
         ip=self.client_address[0]
-        gagal=[t for t in REAUTH_GAGAL.get(ip,[]) if time.time()-t<900]
-        reauth = bool(PASSWORD) and len(gagal)<10 and hmac.compare_digest(
+        terkunci = _gagal_terkunci(REAUTH_GAGAL, ip)
+        reauth = bool(PASSWORD) and not terkunci and hmac.compare_digest(
             str(body.get("reauth_password") or "").encode(), PASSWORD.encode())
-        if body.get("reauth_password") and not reauth:
-            gagal.append(time.time()); REAUTH_GAGAL[ip]=gagal
-        elif reauth: REAUTH_GAGAL.pop(ip,None)
+        if body.get("reauth_password") and not reauth and not terkunci:
+            _catat_gagal(REAUTH_GAGAL, ip)  # saat terkunci tidak dicatat: lockout tidak memanjang
+        elif reauth: _bersihkan_gagal(REAUTH_GAGAL, ip)
         try:
             if path == "/api/logout":
                 with LOCK: SESSIONS.pop(token, None)
-                pesan = "Logout."
+                secure = "; Secure" if self._cookie_secure() else ""
+                return self._kirim(200, json.dumps({"pesan":"Logout."}),
+                    headers={"Set-Cookie":f"panel_steel=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}"})
             elif path == "/api/tambah":
                 if not reauth: return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 a = ENGINE.add_account(body.get("nama"), body.get("cookie"), body.get("sessionid"), reauth=reauth)
@@ -628,6 +725,8 @@ class Handler(BaseHTTPRequestHandler):
                 except (TypeError, ValueError):
                     return self._kirim(400, json.dumps({"pesan":"saldo Wallet tidak valid, sync ditolak"}))
                 with ENGINE.store.lock:
+                    if not _etag_cocok(body):
+                        return self._kirim(409, json.dumps({"pesan":"Form Biaya basi (setting berubah di tempat lain). Data dimuat ulang, cek lalu simpan lagi."}))
                     s["wallet_balance_usd"]=saldo; s["cost_alert_usd"]=alert; s["steel_budget_usd"]=budget
                     s["wallet_sync_at"] = time.time()
                     if not ENGINE.store.save(): return self._kirim(500, json.dumps({"pesan":"state gagal disimpan"}))
@@ -646,10 +745,16 @@ class Handler(BaseHTTPRequestHandler):
                          }.get(cmd, lambda:"perintah tidak dikenal")()
             elif path == "/api/setting":
                 if not reauth: return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
-                pesan = apply_setting(body)
+                with ENGINE.store.lock:  # cek etag + simpan atomik thd perubahan lain
+                    if not _etag_cocok(body):
+                        return self._kirim(409, json.dumps({"pesan":"Form Setting basi (setting berubah di tempat lain). Data dimuat ulang, cek lalu simpan lagi."}))
+                    pesan = apply_setting(body)
             elif path == "/api/proxy-save-test":
                 if not reauth: return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
-                apply_setting(body)
+                with ENGINE.store.lock:
+                    if not _etag_cocok(body):
+                        return self._kirim(409, json.dumps({"pesan":"Form Setting basi (setting berubah di tempat lain). Data dimuat ulang, cek lalu simpan lagi."}))
+                    apply_setting(body)
                 s = ENGINE.store.settings
                 kurang = eng.proxy_missing(s)
                 if kurang:
@@ -665,11 +770,29 @@ class Handler(BaseHTTPRequestHandler):
                              if ok else f"Tes proxy GAGAL: {info}")
             elif path == "/api/export":
                 if not reauth: return self._kirim(403, json.dumps({"pesan":"password salah"}))
+                # Tolak export korup/stale: state korup tanpa backup =
+                # data tidak utuh; file state di disk lebih baru dari
+                # memori = proses lain menulis, export bakal ketinggalan.
+                st = ENGINE.store
+                if getattr(st, "state_corrupt_no_backup", False):
+                    return self._kirim(409, json.dumps({"pesan":"Export ditolak: state korup tanpa backup valid. Pulihkan state.json dulu."}))
+                try:
+                    mt = os.path.getmtime(st.path) if os.path.exists(st.path) else 0
+                except OSError: mt = 0
+                if mt and abs(mt - getattr(st, "_disk_mtime", 0)) > 0.001:
+                    return self._kirim(409, json.dumps({"pesan":"Export ditolak: state di disk berubah oleh proses lain (stale). Restart panel lalu export lagi."}))
+                isi = json.dumps(ENGINE.export_data(), indent=1)
+                cek = json.loads(isi)  # validasi hasil sebelum dikirim
+                if cek.get("app") != "panel-steel" or not isinstance(cek.get("accounts"), list) \
+                   or any(not isinstance(a, dict) or not a.get("nama") for a in cek["accounts"]):
+                    return self._kirim(500, json.dumps({"pesan":"Export ditolak: hasil export tidak valid."}))
                 ENGINE.store.log("Export semua akun dari dashboard.", "sistem")
-                return self._kirim(200, json.dumps(ENGINE.export_data(), indent=1),
+                return self._kirim(200, isi,
                     headers={"Content-Disposition":"attachment; filename=panel-steel-backup.json"})
             elif path == "/api/wd-log/export":
                 if not reauth: return self._kirim(403, json.dumps({"pesan":"password salah"}))
+                if getattr(ENGINE.store, "state_corrupt_no_backup", False):
+                    return self._kirim(409, json.dumps({"pesan":"Export ditolak: state korup tanpa backup valid."}))
                 import copy as _cp
                 with ENGINE.store.lock: _wd=_cp.deepcopy(list(reversed(ENGINE.store.wd_log)))
                 return self._kirim(200, json.dumps(_wd, indent=1),

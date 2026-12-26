@@ -137,7 +137,7 @@ yang sama + sessionid baru, parkirnya bersih otomatis.
 - **Suspend** — akun suspend/checkpoint berhenti total 48 jam,
   manual-only (RESET PARKIR / JALANKAN manual, tidak auto-recheck).
 - **Log WD** — catatan withdraw otomatis.
-- **Setting** — API key Steel, proxy, Auto WD, cap, jeda, dan
+- **Setting** — proxy, Auto WD, cap, jeda, dan (stok API key ada di tab Biaya Steel)
   **Custom User-Agent Steel**. Default-nya UA Android Chrome
   `Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36
   (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36`
@@ -351,3 +351,37 @@ default 127.0.0.1 lewat `PANEL_HOST_BIND` terpisah dari bind
 container, read-only, cap_drop ALL, no-new-privileges. README
 diluruskan: bind localhost default, API key di Biaya Steel, sync
 Wallet wajib (tanpa itu session ditahan), reauth aksi sensitif.
+
+## Audit Yus 07:49 (fix dashboard/installer)
+Auth: lockout login + reauth (10 gagal/15 menit per IP) tidak lagi
+diperpanjang oleh percobaan selama terkunci — berakhir maks 15 menit
+sesudah gagal ke-10. Cookie `Secure` + HSTS + `Cache-Control: no-store`
+bila HTTPS terdeteksi dari reverse proxy (`X-Forwarded-Proto=https`
+dipercaya otomatis hanya saat bind loopback; proxy mesin lain set
+`DASHBOARD_TRUST_PROXY=1` di `.env` dan tutup akses langsung ke port
+dashboard, header itu bisa dipalsukan). Logout menghapus cookie.
+Sesi maks 5: yang kedaluwarsa/idle dibuang dulu, sesi aktif tidak
+diusir — login baru ditolak kalau 5 sesi aktif. Slow-drip: total baca
+header maks 30 detik, body maks 60 detik (import 180 detik), bukan
+per-byte. Form Setting/Biaya memakai etag: form basi (setting berubah
+di tab/proses lain) ditolak 409 dan data dimuat ulang, bukan menimpa.
+Export ditolak kalau state korup tanpa backup valid atau state di
+disk berubah oleh proses lain (stale); hasil export divalidasi sebelum
+dikirim. `/api/status` diambil di bawah lock (snapshot konsisten,
+tidak torn). `/healthz` mengaku `{"app":"panel-steel"}` dan dipakai
+healthcheck installer/Docker/compose — aplikasi lain di port yang sama
+tidak lagi diklaim berhasil.
+Installer: zip extract bersarang/rata di home dimigrasi ke
+`~/panel-steel` (folder asal tidak di-chmod/dihapus, data/.env lama
+ikut hanya kalau target belum punya); download ke staging, divalidasi
+compile, disalin atomik per file; proses lama (systemd/docker/manual
+dari folder panel) distop sebelum file diganti; pin commit diverifikasi
+HEAD-nya; data dir (`PANEL_DATA_DIR`) dibuat 700, symlink data/.env
+ditolak, state di-backup `state.json.pre-install-*` sebelum update;
+installer via sudo menaruh panel di home user panel dan file tidak
+tertinggal milik root (data Docker tetap uid 10001); unit systemd
+di-generate langsung dengan path ter-quote (tanpa sed), `Restart=
+on-failure` (nilai lama `unless-stopped` tidak valid di systemd) +
+hardening. Dependency: pip tidak di-upgrade, `--only-binary`, hash-lock
+dipakai bila `requirements.lock` ada — file itu saat ini belum ada,
+jadi dependency transitif jujur belum ter-hash.
