@@ -1736,6 +1736,126 @@ def test_playwright_satu_thread_force_release():
         and sb.pooled_info("akun_thread") is None)
 
 
+
+def test_full_cookie_ig_profile_tetap_tanpa_reinject():
+    # Export cookie-editor: semua cookie IG dipertahankan,
+    # domain lain dibuang, kedaluwarsa dibuang, sameSite dinormalkan.
+    penuh_json = json.dumps([
+        {"name": "sessionid", "value": "123%3Adummy",
+         "domain": ".instagram.com", "path": "/", "secure": True,
+         "httpOnly": True, "sameSite": "no_restriction",
+         "expirationDate": 4102444800},
+        {"name": "ds_user_id", "value": "123",
+         "domain": ".instagram.com", "path": "/", "secure": True},
+        {"name": "csrftoken", "value": "csrf-dummy",
+         "domain": ".instagram.com", "path": "/", "secure": True},
+        {"name": "mid", "value": "mid-dummy",
+         "domain": ".instagram.com", "path": "/", "secure": True},
+        {"name": "ig_did", "value": "did-dummy",
+         "domain": "www.instagram.com", "path": "/", "secure": True},
+        {"name": "datr", "value": "datr-dummy",
+         "domain": ".instagram.com", "path": "/", "secure": True},
+        {"name": "jahat", "value": "x", "domain": ".contoh.com",
+         "path": "/"},
+        {"name": "kedaluwarsa", "value": "x",
+         "domain": ".instagram.com", "path": "/",
+         "expirationDate": 1000000000},
+    ])
+    e, store = buat_engine()
+    a = e.add_account(
+        "akun_full", '[{"name":"token","value":"t"},'
+        '{"name":"kd","value":"k"}]', "",
+        steel_profile_id="prof-tetap", ig_cookie_text=penuh_json)
+    nama_cookie = eng.ig_cookie_names(a)
+    cek("full cookie IG JSON: semua cookie tersimpan, sessionid ikut",
+        a["sessionid"] == "123%3Adummy"
+        and {"sessionid", "ds_user_id", "csrftoken", "mid",
+             "ig_did", "datr"} <= set(nama_cookie)
+        and "jahat" not in nama_cookie
+        and "kedaluwarsa" not in nama_cookie
+        and eng.account_state(a) == "LENGKAP")
+    kue = {c["name"]: c for c in eng.ig_cookies(a)}
+    cek("full cookie format Playwright domain/sameSite/expires",
+        kue["ig_did"]["domain"] == ".instagram.com"
+        and kue["sessionid"]["sameSite"] == "None"
+        and kue["sessionid"]["secure"] is True
+        and kue["sessionid"]["expires"] == 4102444800)
+    # Sesi 1 profile kosong: inject SEMUA sekali + marker tersimpan.
+    ctx = FakeContext()
+    ctx._cookies = []
+    tambah = []
+    asli_add = ctx.add_cookies
+    ctx.add_cookies = lambda cs: (tambah.append(list(cs)),
+                                  asli_add(cs))[1]
+    bukti1 = sb._inject_cookies(ctx, a, profile_id="prof-tetap",
+                                api_key="key1")
+    cek("profile baru/kosong: full cookie di-inject semua sekali",
+        bukti1["injected"] and len(tambah) == 1
+        and {c["name"] for c in tambah[0]} >= {
+            "sessionid", "csrftoken", "mid", "ig_did", "datr"}
+        and bukti1["sessionid_ada"] and bukti1["ds_match"]
+        and a["ig_cookie_profiles"]["prof-tetap"]
+        == eng.ig_cookie_fingerprint(a))
+    # Sesi 2+ profile tetap yang sama: cookie profile dipakai,
+    # TIDAK reinject sessionid/full cookie lagi.
+    bukti2 = sb._inject_cookies(ctx, a, profile_id="prof-tetap",
+                                api_key="key1")
+    bukti3 = sb._inject_cookies(ctx, a, profile_id="prof-tetap",
+                                api_key="key1")
+    cek("sesi berikutnya profile tetap: tanpa reinject",
+        not bukti2["injected"] and not bukti3["injected"]
+        and len(tambah) == 1 and bukti2["sessionid_ada"])
+    teks = sb._bukti_login(bukti2, SETTING, "prof-tetap")
+    cek("bukti tanpa reinject + tanpa nilai cookie",
+        "tanpa reinject" in teks and "csrf-dummy" not in teks
+        and "123%3Adummy" not in teks)
+    # Cookie berubah: inject sekali lagi ke profile yang sama.
+    a["ig_cookies"] = eng.parse_ig_cookies(
+        penuh_json.replace("csrf-dummy", "csrf-baru"))
+    bukti4 = sb._inject_cookies(ctx, a, profile_id="prof-tetap",
+                                api_key="key1")
+    cek("full cookie berubah: inject ulang sekali",
+        bukti4["injected"] and len(tambah) == 2)
+    # Profile dibuat ulang (expired/org lain): inject ke profile baru.
+    ctx2 = FakeContext()
+    ctx2._cookies = []
+    bukti5 = sb._inject_cookies(ctx2, a, profile_id="prof-baru",
+                                api_key="key1",
+                                profile_recreated=True)
+    cek("profile baru hasil recreate: full cookie di-inject",
+        bukti5["injected"] and bukti5["sessionid_ada"])
+    # Marker hasil aksi dipersist engine (profile tetap berikutnya).
+    e._catat_steel(a, {"profile_id": "prof-tetap",
+                       "ig_cookie_marker": bukti2["marker"],
+                       "sessions_created": 0})
+    cek("marker inject tersimpan per profile",
+        a["ig_cookie_profiles"]["prof-tetap"]
+        == bukti2["marker"]["fingerprint"])
+    # Status publik: jumlah/nama saja, nilai cookie tidak bocor.
+    kartu = [x for x in e.public_status()["accounts"]
+             if x["nama"] == "akun_full"][0]
+    cek("kartu full cookie tanpa nilai secret",
+        kartu["ig_full_cookie"] and kartu["ig_cookie_count"] >= 6
+        and "csrftoken" in kartu["ig_cookie_names"]
+        and "csrf-baru" not in str(kartu))
+    # Full cookie tanpa sessionid ditolak jelas.
+    try:
+        e.add_account("akun_rusak", "", "",
+                      ig_cookie_text='[{"name":"mid","value":"x",'
+                      '"domain":".instagram.com"}]')
+        cek("full cookie tanpa sessionid ditolak", False)
+    except ValueError as err:
+        cek("full cookie tanpa sessionid ditolak",
+            "tidak ada sessionid" in str(err))
+    # Dashboard: kotak full cookie dimasker + dikirim ke API.
+    dash = pathlib.Path(__file__).with_name("dashboard.py").read_text()
+    cek("dashboard full cookie IG dimasker + terkirim",
+        'id="f_ig_cookie" type="password"' in dash
+        and "ig_cookie:$" in dash
+        and "tanpa reinject" in dash
+        or "tidak di-reinject" in dash)
+    e.stop_all()
+
 if __name__ == "__main__":
     test_retry_sebelum_klik()
     test_timeout_habis()
@@ -1770,4 +1890,5 @@ if __name__ == "__main__":
     test_login_stop_logout_stop_total()
     test_rotate_key_penuh_kredit_lanjut_tugas_sama()
     test_playwright_satu_thread_force_release()
+    test_full_cookie_ig_profile_tetap_tanpa_reinject()
     print(f"\n{LULUS} test lulus, 0 gagal.")

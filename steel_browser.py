@@ -26,7 +26,10 @@ Perbaikan di sini (sederhana, tidak lebih):
 - log/info jelas: "timeout di tahap goto (percobaan 2/3)" dsb
 - klasifikasi sederhana: blank/login/challenge(suspend)/feedback/
   proxy_failed/rate_limit
-- profile Steel per akun dipakai ulang, proxy rotate
+- profile Steel per akun dipakai ulang (tetap): full cookie IG
+  di-inject SEKALI per profile, sesi berikutnya cookie profile
+  dipakai apa adanya — sessionid tidak di-reinject tiap sesi
+  (inject lagi hanya profile baru/kosong/cookie berubah), proxy rotate
   kalau diisi, UA per akun konsisten (CDP override, best-effort)
 - creditsUsed dari respons release (kalau Steel mengirimnya)
   dikembalikan untuk tab Biaya Steel; kalau tidak ada, 0.
@@ -42,7 +45,7 @@ import requests
 
 from engine import DATA_DIR, STEEL_BASE, classify_page, \
     classify_proxy_error, ds_user_id_from_sessionid, ig_cookies, \
-    proxy_missing, redact_secret, steel_key_id, steel_payload
+    ig_cookie_fingerprint, proxy_missing, redact_secret, steel_key_id, steel_payload
 
 # timeout per tahap (detik, kecuali klik/tunggu dalam ms untuk Playwright)
 T_CREATE = (10, 30)      # requests (connect, read)
@@ -121,8 +124,8 @@ def create_session(api_key, account, settings):
                          + ", ".join(kurang)
                          + " — lengkapi atau matikan proxy di Setting")
     if not ig_cookies(account):
-        raise SteelError("sessionid kosong — cookie IG tidak bisa "
-                         "di-inject, session tidak dibuat")
+        raise SteelError("sessionid/full cookie IG kosong — cookie "
+                         "IG tidak bisa di-inject, session tidak dibuat")
     akun = account
     for percobaan in range(2):
         body = steel_payload(akun, settings, api_key)
@@ -212,8 +215,9 @@ def reuse_detik(settings):
 
 
 def _sid_fingerprint(account):
-    sid = str((account or {}).get("sessionid") or "")
-    return hashlib.sha256(sid.encode()).hexdigest()[:16] if sid else ""
+    # Set cookie IG utuh: full cookie berubah = session idle lama
+    # tidak valid, buat session baru + inject sekali ke profile.
+    return ig_cookie_fingerprint(account)
 
 
 def _entry_valid(entry, api_key, account, settings, now=None):
@@ -368,25 +372,75 @@ def _pastikan_reaper():
     threading.Thread(target=_reaper_loop, daemon=True).start()
 
 
-def _inject_cookies(context, account):
-    """Cara lama yang berhasil: langsung add_cookies sessionid +
-    ds_user_id ke context profile, TANPA clear_cookies dulu
-    (clear di v2 menghapus cookie profile dan IG tampil login).
-    Return bukti tanpa secret: nama cookie terbaca + ds cocok."""
+def _inject_cookies(context, account, profile_id="", api_key="",
+                    profile_recreated=False):
+    """Inject cookie IG ke profile Steel TETAP — sekali saja.
+
+    Full cookie JSON = SEMUA cookie di-inject (sessionid,
+    ds_user_id, csrftoken, mid, ig_did, datr, dst), bukan
+    sessionid doang. Sesi berikutnya dengan profile yang sama:
+    cookie yang sudah ada di profile dipakai apa adanya, TIDAK
+    add_cookies/reinject lagi (itu yang bikin IG menghitung sesi
+    baru terus). Inject lagi hanya kalau profile baru/dibuat
+    ulang, cookie di profile kosong/hilang, atau set cookie
+    berubah (fingerprint beda dari marker profile ini).
+    TANPA clear_cookies (menghapus cookie profile = IG login).
+    Return bukti tanpa secret: nama cookie + injected/tidak."""
     cookies = ig_cookies(account)
-    context.add_cookies(cookies)
-    nama, ds_cocok = [], False
+    fp = ig_cookie_fingerprint(account)
+    marker_key = str(profile_id or "").strip() or (
+        "key:" + steel_key_id(api_key) if api_key else "")
+    markers = account.get("ig_cookie_profiles")
+    if not isinstance(markers, dict):
+        markers = {}
+        account["ig_cookie_profiles"] = markers
+    terbaca, baca_gagal = [], False
     try:
-        terbaca = context.cookies("https://www.instagram.com/")
-        nama = sorted({c.get("name") for c in terbaca if c.get("name")})
-        ds = ds_user_id_from_sessionid(account.get("sessionid"))
-        ds_cocok = bool(ds) and any(
-            c.get("name") == "ds_user_id" and str(c.get("value")) == ds
-            for c in terbaca)
+        terbaca = context.cookies("https://www.instagram.com/") or []
     except Exception:
-        nama = [c["name"] for c in cookies]
-    return {"cookie_names": nama, "ds_match": ds_cocok,
-            "sessionid_ada": "sessionid" in nama}
+        baca_gagal = True
+    ada = {c.get("name"): str(c.get("value"))
+           for c in terbaca if c.get("name")}
+    # Semua cookie yang mau dipakai sudah persis ada di profile?
+    lengkap = bool(cookies) and all(
+        ada.get(c["name"]) == str(c["value"]) for c in cookies)
+    marker_cocok = bool(marker_key and fp
+                        and markers.get(marker_key) == fp)
+    perlu_inject = bool(cookies) and (
+        profile_recreated or not lengkap)
+    if baca_gagal and marker_cocok and not profile_recreated:
+        # Cookie profile tidak bisa dibaca tapi marker bilang set
+        # ini sudah pernah di-inject ke profile tetap ini: percaya
+        # profile, jangan reinject.
+        perlu_inject = False
+        lengkap = True
+    injected = False
+    if perlu_inject:
+        context.add_cookies(cookies)
+        injected = True
+        try:
+            terbaca = context.cookies(
+                "https://www.instagram.com/") or terbaca
+            ada = {c.get("name"): str(c.get("value"))
+                   for c in terbaca if c.get("name")}
+        except Exception:
+            ada = {c["name"]: str(c["value"]) for c in cookies}
+    if marker_key and fp and (injected or lengkap):
+        markers[marker_key] = fp
+    nama = sorted(ada) or [c["name"] for c in cookies]
+    ds = ds_user_id_from_sessionid(
+        next((c["value"] for c in cookies
+              if c["name"] == "sessionid"), ""))
+    return {"cookie_names": nama,
+            "ds_match": bool(ds) and ada.get("ds_user_id") == ds,
+            "sessionid_ada": "sessionid" in ada or lengkap,
+            "injected": injected,
+            "cookie_count": len(cookies),
+            "full_cookie": len(account.get("ig_cookies") or []) > 2,
+            "marker": ({"profile": marker_key, "fingerprint": fp}
+                       if marker_key and fp and (injected or lengkap)
+                       else None)}
+
 
 def _bukti_login(bukti, settings, profile_id, page=None):
     """String bukti login tanpa secret untuk log/status."""
@@ -397,7 +451,10 @@ def _bukti_login(bukti, settings, profile_id, page=None):
               "proxy rotate NYALA" if settings.get("proxy_on")
               else "proxy MATI",
               "profile Steel tersimpan" if profile_id
-              else "profile Steel baru"]
+              else "profile Steel baru",
+              (f"full cookie {bukti.get('cookie_count')} di-inject sekali"
+               if bukti.get("injected")
+               else "cookie profile dipakai, tanpa reinject")]
     if page is not None:
         try:
             from urllib.parse import urlparse
@@ -807,7 +864,10 @@ def _connect_entry(entry, session, account, deps):
         context = (browser.contexts[0] if browser.contexts
                    else browser.new_context())
         entry["context"] = context
-        entry["bukti"] = _inject_cookies(context, account)
+        entry["bukti"] = _inject_cookies(
+            context, account, profile_id=entry.get("profile_id") or "",
+            api_key=entry.get("api_key") or "",
+            profile_recreated=bool(entry.get("profile_recreated")))
         entry["page"] = (context.pages[0] if context.pages
                          else context.new_page())
     except BaseException:
@@ -896,11 +956,13 @@ def _attempt_pakai(entry, account, settings, url, aksi):
     def hasil(status, info, clicked=False):
         return {"status": status, "info": info, "clicked": clicked,
                 "profile_id": profile_id, "session_id": session_id,
-                "profile_recreated": profile_recreated}
+                "profile_recreated": profile_recreated,
+                "ig_cookie_injected": bool(bukti.get("injected")),
+                "ig_cookie_marker": bukti.get("marker")}
 
     if not bukti.get("sessionid_ada"):
         return hasil("login",
-                     "cookie sessionid tidak terbaca sesudah inject; "
+                     "cookie sessionid tidak terbaca di profile; "
                      + _bukti_login(bukti, settings, profile_id))
     try:
         # commit = respons pertama diterima. JANGAN

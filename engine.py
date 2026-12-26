@@ -19,6 +19,10 @@ Aturan aman yang dipertahankan (sederhana):
   recheck MANUAL saja (tombol COBA LAGI), tidak ada auto-recheck
 - Halaman login IG (Log in/Sign up/Open Instagram): langsung
   tab STOP/LOGOUT + berhenti total, perbaiki sessionid di tab itu
+- Full cookie IG JSON (cookie-editor): SEMUA cookie di-inject
+  SEKALI ke profile Steel tetap per akun; sesi berikutnya profile
+  yang sama dipakai, sessionid TIDAK di-reinject tiap sesi
+  (inject lagi hanya profile baru/kosong atau cookie berubah)
 - pending task yang kliknya uncertain tidak pernah diklik ulang
 - Auto WD > $0.10: intent disimpan sebelum POST, status unknown
   tidak pernah di-submit ulang
@@ -550,6 +554,18 @@ def clear_pending_lama(a, now=None):
 def normalize_account(a, now=None):
     """Migrasi state lama: pending/claimed awet -> blokir berjangka."""
     now = time.time() if now is None else now
+    # Full cookie IG tersimpan: bersihkan ke format Playwright,
+    # sessionid ikut dari cookie itu kalau field lama kosong.
+    if a.get("ig_cookies"):
+        a["ig_cookies"] = parse_ig_cookies(a["ig_cookies"])
+        sid = next((c["value"] for c in a["ig_cookies"]
+                    if c["name"] == "sessionid"), "")
+        if sid and not a.get("sessionid"):
+            a["sessionid"] = sid
+    else:
+        a["ig_cookies"] = []
+    if not isinstance(a.get("ig_cookie_profiles"), dict):
+        a["ig_cookie_profiles"] = {}
     a["history"] = clean_history(a.get("history"), now)
     blocked_ids(a, now)
     for tid in list(a.get("claimed") or []) + list(a.get("queue") or []):
@@ -630,6 +646,7 @@ _SECRET_LOG = [
     (re.compile(r"\b\d{5,}%3A[A-Za-z0-9_\-]{8,}(?:%3A\d+)?(?:%3A[A-Za-z0-9_\-]{8,})?", re.I), "•••sessionid•••"),
     (re.compile(r"\b\d{5,}:[A-Za-z0-9_\-]{8,}:\d+:[A-Za-z0-9_\-]{8,}"), "•••sessionid•••"),
     (re.compile(r"((?:token|kd|api[_ -]?key|password|cookie)\s*[:=]\s*)\S+", re.I), r"\1•••"),
+    (re.compile(r"((?:csrftoken|ds_user_id|mid|ig_did|datr|rur|ig_nrcb|wd)\s*[:=]\s*)\S+", re.I), r"\1•••"),
     (re.compile(r"((?:https?|socks5)://[^:/\s]+:)[^@/\s]+@"), r"\1•••@"),
 ]
 
@@ -891,22 +908,140 @@ def normalize_sessionid(raw):
     return v.split(";")[0].strip().strip('"').strip("'")
 
 
+def _ig_domain_ok(domain):
+    d = str(domain or "").strip().lower().lstrip(".")
+    return not d or d == "instagram.com" or d.endswith(".instagram.com")
+
+
+def parse_ig_cookies(raw):
+    """Parse FULL cookie IG -> list format Playwright add_cookies.
+
+    Terima export cookie-editor JSON (list {name,value,domain,path,
+    secure,httpOnly,sameSite,expirationDate}), dict {"cookies":[...]},
+    dict nama->nilai, list tersimpan panel, atau header "a=b; c=d".
+    Hanya domain instagram.com; domain kosong = .instagram.com.
+    Semua cookie dipertahankan (sessionid, ds_user_id, csrftoken,
+    mid, ig_did, datr, rur, dll) — bukan sessionid doang, supaya
+    device/session IG konsisten di profile Steel tetap. Cookie
+    kedaluwarsa dibuang; dedupe nama+domain+path (terakhir menang).
+    """
+    items = []
+    if isinstance(raw, (list, tuple)):
+        items = list(raw)
+    elif isinstance(raw, dict):
+        if isinstance(raw.get("cookies"), list):
+            items = raw["cookies"]
+        else:
+            items = [{"name": k, "value": v} for k, v in raw.items()]
+    elif isinstance(raw, str) and raw.strip():
+        teks = raw.strip()
+        try:
+            return parse_ig_cookies(json.loads(teks))
+        except Exception:
+            items = [{"name": k.strip(), "value": v.strip()}
+                     for k, v in (p.split("=", 1) for p in
+                                  teks.replace("\n", ";").split(";")
+                                  if "=" in p)]
+    out, posisi = [], {}
+    now = time.time()
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        nama = str(item.get("name") or "").strip()
+        nilai = item.get("value")
+        if not nama or nilai is None or str(nilai) == "":
+            continue
+        domain = str(item.get("domain") or ".instagram.com").strip()
+        if not _ig_domain_ok(domain):
+            continue
+        if not domain.startswith("."):
+            domain = "." + domain.lstrip(".")
+            if domain == ".www.instagram.com":
+                domain = ".instagram.com"
+        path = str(item.get("path") or "/")
+        if not path.startswith("/"):
+            path = "/" + path
+        cookie = {"name": nama, "value": str(nilai),
+                  "domain": domain, "path": path,
+                  "secure": bool(item.get("secure", True)),
+                  "httpOnly": bool(item.get("httpOnly",
+                                            item.get("http_only", False)))}
+        ss = str(item.get("sameSite") or item.get("same_site")
+                 or "").strip().lower().replace("-", "_")
+        ss = {"lax": "Lax", "strict": "Strict", "none": "None",
+              "no_restriction": "None", "unspecified": ""}.get(ss, "")
+        if ss:
+            cookie["sameSite"] = ss
+            if ss == "None":
+                cookie["secure"] = True
+        exp = item.get("expires", item.get("expirationDate",
+                                           item.get("expiry")))
+        try:
+            exp = float(exp) if exp not in (None, "", -1) else 0
+        except (TypeError, ValueError):
+            exp = 0
+        if exp > 1e12:      # milidetik -> detik
+            exp = exp / 1000
+        if exp:
+            if exp <= now:
+                continue    # sudah kedaluwarsa, jangan inject
+            cookie["expires"] = exp
+        kunci = (nama, domain, path)
+        if kunci in posisi:
+            out[posisi[kunci]] = cookie
+        else:
+            posisi[kunci] = len(out)
+            out.append(cookie)
+    return out
+
+
 def ig_cookies(account):
-    """Cookie IG untuk injeksi Playwright sesudah connect CDP.
-    Domain .instagram.com path / secure; ds_user_id dari prefix
-    sessionid. Tanpa nilai ini di log (nama saja yang dilog)."""
-    sid = normalize_sessionid(account.get("sessionid"))
-    cookies = []
-    if sid:
-        cookies.append({"name": "sessionid", "value": sid,
+    """Cookie IG untuk injeksi Playwright ke profile Steel tetap.
+
+    Full cookie JSON tersimpan = SEMUA cookie itu. Tanpa full
+    cookie, fallback lama sessionid + ds_user_id. ds_user_id
+    ditambah dari prefix sessionid kalau full cookie tidak punya.
+    Nilai tidak pernah dilog (nama saja)."""
+    cookies = parse_ig_cookies((account or {}).get("ig_cookies"))
+    sid = normalize_sessionid((account or {}).get("sessionid"))
+    ada = {c["name"] for c in cookies}
+    if sid and "sessionid" not in ada:
+        cookies.insert(0, {"name": "sessionid", "value": sid,
+                           "domain": ".instagram.com", "path": "/",
+                           "secure": True, "httpOnly": True})
+        ada.add("sessionid")
+    elif sid:
+        # Field sessionid lebih baru dari full cookie lama: pakai itu.
+        for c in cookies:
+            if c["name"] == "sessionid" and c["value"] != sid:
+                c["value"] = sid
+    sid_final = next((c["value"] for c in cookies
+                      if c["name"] == "sessionid"), "")
+    ds = ds_user_id_from_sessionid(sid_final)
+    if ds and "ds_user_id" not in ada:
+        cookies.append({"name": "ds_user_id", "value": ds,
                         "domain": ".instagram.com", "path": "/",
-                        "secure": True, "httpOnly": True})
-        ds = ds_user_id_from_sessionid(sid)
-        if ds:
-            cookies.append({"name": "ds_user_id", "value": ds,
-                            "domain": ".instagram.com", "path": "/",
-                            "secure": True})
+                        "secure": True})
     return cookies
+
+
+def ig_cookie_fingerprint(account):
+    """Sidik jari set cookie IG (tanpa nilai di log/status).
+
+    Dipakai menandai profile Steel mana yang sudah di-inject set
+    cookie ini: fingerprint sama + profile sama = jangan reinject.
+    Cookie berubah = fingerprint berubah = inject sekali lagi."""
+    cookies = ig_cookies(account)
+    if not cookies:
+        return ""
+    bahan = json.dumps(
+        sorted((c["name"], c["value"], c["domain"], c["path"])
+               for c in cookies), separators=(",", ":"))
+    return hashlib.sha256(bahan.encode()).hexdigest()[:24]
+
+
+def ig_cookie_names(account):
+    return sorted({c["name"] for c in ig_cookies(account)})
 
 
 def steel_payload(account, settings, api_key=""):
@@ -959,7 +1094,7 @@ def account_tab(a, now=None):
 def account_state(a):
     if a.get("logout_parked") or a.get("sesi_mati"):
         return "LOGOUT"
-    if not a.get("sessionid"):
+    if not a.get("sessionid") and "sessionid" not in ig_cookie_names(a):
         return "BELUM SESSIONID"
     if not (a.get("cookie_kd") and a.get("cookie_token")):
         return "BELUM COOKIE PR"
@@ -1148,7 +1283,8 @@ class Store:
 
 
 def new_account(nama):
-    return {"nama": nama, "sessionid": "", "cookie_door": "new",
+    return {"nama": nama, "sessionid": "", "ig_cookies": [],
+            "ig_cookie_profiles": {}, "cookie_door": "new",
             "cookie_token": "", "cookie_kd": "", "account_id": 0,
             "steel_profile_id": "", "steel_profiles": {}, "proxy_salt": 0, "ua": "",
             "history": [], "queue": [], "claimed": [], "pending": None,
@@ -1689,7 +1825,7 @@ class Engine:
                 f"saldo ${st['saldo']:.4f}.")
 
     # ----- tambah / hapus / parkir -----
-    def add_account(self, nama, pr_cookie_text, sessionid, steel_profile_id="", ua=""):
+    def add_account(self, nama, pr_cookie_text, sessionid, steel_profile_id="", ua="", ig_cookie_text=""):
         nama = str(nama or "").strip().lstrip("@")
         if not re.match(r"^[A-Za-z0-9._]{1,30}$", nama):
             raise ValueError("username IG tidak valid")
@@ -1712,8 +1848,40 @@ class Engine:
                 a["steel_profile_id"] = str(steel_profile_id).strip()
             if str(ua or "").strip():
                 a["ua"] = str(ua).strip()
+            if str(ig_cookie_text or "").strip():
+                # Full cookie IG JSON: simpan SEMUA cookie, inject
+                # sekali ke profile Steel tetap pada sesi berikutnya
+                # (marker profile dibersihkan), sesudah itu profile
+                # dipakai apa adanya tanpa reinject sessionid.
+                penuh = parse_ig_cookies(ig_cookie_text)
+                sid_penuh = next((c["value"] for c in penuh
+                                  if c["name"] == "sessionid"), "")
+                if not sid_penuh:
+                    raise ValueError(
+                        "full cookie IG tidak ada sessionid — export "
+                        "cookie-editor JSON dari instagram.com saat "
+                        "sudah login, tempel semua cookie-nya")
+                a["ig_cookies"] = penuh
+                a["sessionid"] = normalize_sessionid(sid_penuh)
+                a["ig_cookie_profiles"] = {}
+                a["sesi_mati"] = False
+                a["logout_parked"] = False
+                a["logout_info"] = ""
+                a["feedback_until"] = a["feedback_count"] = 0
+                a["feedback_info"] = ""
+                a["suspend_parked"] = False
+                a["suspend_info"] = ""
+                a["rest_until"] = 0
+                clear_pending_lama(a)
             if str(sessionid or "").strip():
-                a["sessionid"] = normalize_sessionid(sessionid)
+                sid_baru = normalize_sessionid(sessionid)
+                if sid_baru != a.get("sessionid"):
+                    # Sessionid saja yang baru: full cookie lama
+                    # sudah tidak sepasang, buang + inject ulang
+                    # sekali ke profile pada sesi berikutnya.
+                    a["ig_cookies"] = []
+                    a["ig_cookie_profiles"] = {}
+                a["sessionid"] = sid_baru
                 a["sesi_mati"] = False
                 a["logout_parked"] = False
                 a["logout_info"] = ""
@@ -1885,6 +2053,23 @@ class Engine:
                     if row.get(lama) not in (None, ""):
                         a[baru_k] = row[lama]
                 a["sessionid"] = normalize_sessionid(a.get("sessionid"))
+                # Full cookie IG dari backup/import (beberapa nama field)
+                for kunci_ig in ("ig_cookie", "ig_cookies_json",
+                                 "instagram_cookies", "full_cookie",
+                                 "cookie_ig"):
+                    if row.get(kunci_ig) and not a.get("ig_cookies"):
+                        mentah = row[kunci_ig]
+                        a["ig_cookies"] = parse_ig_cookies(
+                            mentah if isinstance(mentah, (list, dict))
+                            else str(mentah))
+                        break
+                a["ig_cookies"] = parse_ig_cookies(a.get("ig_cookies"))
+                sid_ig = next((c["value"] for c in a["ig_cookies"]
+                               if c["name"] == "sessionid"), "")
+                if sid_ig and not a["sessionid"]:
+                    a["sessionid"] = normalize_sessionid(sid_ig)
+                if not isinstance(a.get("ig_cookie_profiles"), dict):
+                    a["ig_cookie_profiles"] = {}
                 # cookie pr.social: terima token/kd langsung atau
                 # string cookie utuh, jangan sampai tertukar/kosong
                 if not a.get("cookie_token") and row.get("token"):
@@ -1915,6 +2100,15 @@ class Engine:
                         a["steel_profile_id"] = old.get("steel_profile_id") or ""
                     if not a.get("steel_profiles"):
                         a["steel_profiles"] = old.get("steel_profiles") or {}
+                    # Import format lama tanpa full cookie: jangan
+                    # hilangkan full cookie + marker profile yang
+                    # sudah ter-inject (kalau sessionid sama).
+                    if not a.get("ig_cookies") and old.get("ig_cookies") \
+                            and a.get("sessionid") == old.get("sessionid"):
+                        a["ig_cookies"] = old["ig_cookies"]
+                    if not a.get("ig_cookie_profiles"):
+                        a["ig_cookie_profiles"] = \
+                            old.get("ig_cookie_profiles") or {}
                     self.store.accounts[self.store.accounts.index(old)] = a
                     ganti += 1
                 else:
@@ -2186,6 +2380,13 @@ class Engine:
                     profiles[steel_key_id(api_key)] = pid
                 else:
                     profiles.pop(steel_key_id(api_key), None)
+        marker = hasil.get("ig_cookie_marker")
+        if isinstance(marker, dict) and marker.get("profile") \
+                and marker.get("fingerprint"):
+            # Profile ini sudah memegang set cookie IG ini:
+            # sesi berikutnya jangan reinject sessionid/full cookie.
+            a.setdefault("ig_cookie_profiles", {})[
+                str(marker["profile"])] = str(marker["fingerprint"])
         if hasil.get("session_id"):
             a["steel_last_session_id"] = str(hasil["session_id"])[:80]
         # Session idle dipakai ulang bukan session baru: hitung
@@ -3113,6 +3314,9 @@ class Engine:
                     and istirahat_proxy(a))
                     else a.get("rest_until") or 0,
                 "profile_set": bool(a.get("steel_profile_id")),
+                "ig_cookie_count": len(ig_cookies(a)),
+                "ig_cookie_names": ig_cookie_names(a),
+                "ig_full_cookie": len(a.get("ig_cookies") or []) > 2,
                 "proxy_on": bool(self.store.settings.get("proxy_on")),
                 "proxy_cek_ok": a.get("proxy_cek_ok")
                     if self.store.settings.get("proxy_on") else None,

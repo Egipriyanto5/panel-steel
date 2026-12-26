@@ -87,8 +87,17 @@ IP+password.
 
 Tab **Akun → Tambah / Perbaiki Akun**: username IG, cookie
 pr.social (export cookie-editor JSON, harus ada `token` + `kd`),
-sessionid IG. Simpan, lalu **JALANKAN** per akun / **JALANKAN
-SEMUA**. STOP per akun / semua (dengan konfirmasi) juga ada.
+lalu **FULL COOKIE IG JSON** (disarankan): export cookie-editor
+dari `instagram.com` saat sudah login, tempel **semua** cookie-nya
+(`sessionid`, `ds_user_id`, `csrftoken`, `mid`, `ig_did`, `datr`,
+dst) di kotak `<<< TEMPEL FULL COOKIE IG JSON DI SINI >>>`.
+Semua cookie itu di-inject **sekali** ke profile Steel tetap per
+akun; sesi berikutnya profile yang sama dipakai dan cookie di
+profile dipakai apa adanya — **sessionid tidak di-reinject tiap
+sesi** (inject lagi hanya kalau profile baru/kosong atau cookie
+diganti). Sessionid saja tetap diterima sebagai fallback.
+Simpan, lalu **JALANKAN** per akun / **JALANKAN SEMUA**.
+STOP per akun / semua (dengan konfirmasi) juga ada.
 Import backup dari panel lama: Setting → Backup → IMPORT
 (file export lama format `accounts` diterima; API key Steel &
 password proxy lama tidak ikut dan harus diisi ulang di Setting).
@@ -108,7 +117,7 @@ password proxy lama tidak ikut dan harus diisi ulang di Setting).
 
 ## Keamanan singkat
 
-- `data/` berisi cookie pr.social, sessionid IG, API key Steel,
+- `data/` berisi cookie pr.social, full cookie IG/sessionid, API key Steel,
   password proxy. **Jangan kirim folder `data/` atau `.env`.**
   Zip rilis tidak mengandung keduanya.
 - Jangan jalankan akun yang sama bersamaan di panel lain
