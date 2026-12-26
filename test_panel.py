@@ -93,7 +93,13 @@ class FakeContext:
     pages = [FakePage()]
 
     def add_cookies(self, cookies):
-        pass
+        self._cookies = cookies
+
+    def clear_cookies(self, **kw):
+        self._cookies = []
+
+    def cookies(self, url=None):
+        return getattr(self, "_cookies", [])
 
     def new_page(self):
         return FakePage()
@@ -186,6 +192,9 @@ def buat_engine():
     tmp = tempfile.mkdtemp(prefix="panel-steel-eng-")
     store = eng.Store(tmp)
     store.settings["steel_api_key"] = "dummy"
+    store.settings.update(proxy_on=True, proxy_host="proxy.contoh",
+                          proxy_port=823, proxy_user="user__cr.id",
+                          proxy_pass="dummy-pass")
     return eng.Engine(store, wd_loop=False), store
 
 
@@ -263,8 +272,52 @@ def test_payload_profile_proxy():
              proxy_pass="dummy-pass")
     url = eng.proxy_url(s, "akun_contoh", 0)
     cek("proxy sticky per akun terbentuk", url and "sessid." in url)
-    cek("proxy mati = tanpa proxyUrl",
-        "proxyUrl" not in eng.steel_payload(akun, SETTING))
+    cek("proxy mati = tanpa proxyUrl tapi proxy WAJIB",
+        "proxyUrl" not in eng.steel_payload(akun, SETTING)
+        and eng.proxy_missing(SETTING)
+        and "wajib" in eng.proxy_missing(SETTING)[0])
+    body2 = eng.steel_payload(akun, s, "key-dummy")
+    kue = {c["name"]: c for c in body2["sessionContext"]["cookies"]}
+    cek("sessionContext cookie IG domain/path/secure + ds",
+        kue["sessionid"]["domain"] == ".instagram.com"
+        and kue["sessionid"]["path"] == "/"
+        and kue["sessionid"]["secure"] is True
+        and kue["ds_user_id"]["value"] == "123")
+    cek("UA mobile cocok viewport mobile Steel",
+        body2["userAgent"] == eng.UA_DEFAULT
+        and body2["dimensions"] == {"width": 508, "height": 1074}
+        and body2["proxyUrl"].startswith("http://"))
+    cek("normalize sessionid label/kutip/cookie lain",
+        eng.normalize_sessionid(' sessionid="123%3Aabc"; csrftoken=x ')
+        == "123%3Aabc")
+    try:
+        sb.create_session("k", akun, SETTING)
+        cek("create session tanpa proxy ditolak", False)
+    except sb.SteelError as e:
+        cek("create session tanpa proxy ditolak",
+            "proxy wajib" in str(e))
+    # injeksi: cookie lama dibersihkan, bukti tanpa secret
+    ctx = FakeContext()
+    ctx._cookies = [{"name": "sessionid", "value": "lama"}]
+    bukti = sb._inject_cookies(ctx, akun)
+    teks_bukti = sb._bukti_login(bukti, s, "prof-dummy")
+    cek("inject bersih + bukti nama cookie/ds/proxy tanpa secret",
+        bukti["sessionid_ada"] and bukti["ds_match"]
+        and "sessionid,ds_user_id" in teks_bukti.replace(" ", "")
+        or ("ds_user_id" in teks_bukti and "sessionid" in teks_bukti))
+    cek("bukti login tidak memuat nilai sessionid",
+        "123%3Adummy" not in teks_bukti
+        and "dummy-pass" not in teks_bukti)
+    # cookie pr.social token/kd: parse + header tidak tertukar
+    c = eng.parse_pr_cookie('[{"name":"kd","value":"KD1"},'
+                            '{"name":"token","value":"TK1"},'
+                            '{"name":"door","value":"new"}]')
+    hdr = eng.PrClient(SETTING)._headers(
+        {"cookie_door": c["cookie_door"],
+         "cookie_token": c["cookie_token"],
+         "cookie_kd": c["cookie_kd"]})
+    cek("cookie pr.social token/kd tidak tertukar di header",
+        hdr["cookie"] == "door=new; token=TK1; kd=KD1")
 
 
 # ---------- v2: setting Render ----------
@@ -404,6 +457,9 @@ def test_batal_macet_dan_reset_setting():
                     "uncertain": False, "time": time.time() - 9999}
     a["claimed"] = [111]
     store.settings["steel_api_key"] = "dummy"
+    store.settings.update(proxy_on=True, proxy_host="proxy.contoh",
+                          proxy_port=823, proxy_user="user__cr.id",
+                          proxy_pass="dummy-pass")
     # start akan spawn worker; tahan dengan cap penuh? cukup cek
     # pembatalan terjadi sebelum worker jalan jauh, lalu stop.
     pesan = e.start("akun_contoh")

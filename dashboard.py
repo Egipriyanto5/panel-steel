@@ -130,7 +130,7 @@ function kartu(a){
  <div class="box"><div class="k">Follow / Like hari ini</div><b>${a.follow_hari_ini||0} / ${a.like_hari_ini||0}</b></div>
  <div class="box"><div class="k">Kuota</div><b>${a.kuota===null||a.kuota===undefined?"mati":a.kuota}</b></div></div>
  ${a.rest_sisa_detik?`<div class="warn">Istirahat sisa ${Math.floor(a.rest_sisa_detik/3600)}j ${Math.floor(a.rest_sisa_detik%3600/60)}m</div>`:""}
- <div class="kecil" style="margin-top:8px">Profile Steel ${a.profile_set?"tersimpan":"belum"} · proxy ${a.proxy_on?"nyala (sticky)":"mati"} · sesi Steel ${a.steel_sessions} · credits ${a.steel_credits}</div>
+ <div class="kecil" style="margin-top:8px">Profile Steel ${a.profile_set?"tersimpan":"belum"} · proxy ${a.proxy_on?"nyala (sticky)":"MATI — wajib nyala"} · sesi Steel ${a.steel_sessions} · credits ${a.steel_credits}</div>
  ${a.info?`<div class="warn">! ${esc(a.info)}${sisa(a.feedback_until||a.rest_until)}</div>`:""}
  ${a.pending_uncertain?`<div class="warn">! Ada tugas klik-uncertain: tidak akan diklik ulang.</div>`:""}
  <div class="acts">${a.running
@@ -312,7 +312,7 @@ function tabSetting(){
  ${chk("s_wd","Auto WD &gt; $0.10",s.wd_auto)}
  <label>Saldo Wallet Steel terakhir $ (manual dari steel.dev)</label>
  <input id="s_wallet" type="number" step="0.01" value="${s.steel_wallet_last||""}">
- <h4>Proxy sticky per akun (opsional)</h4>
+ <h4>Proxy sticky per akun (WAJIB nyala)</h4>
  ${chk("s_proxy_on","Proxy NYALA",s.proxy_on)}
  <label>Host proxy</label><input id="s_phost" value="${esc(s.proxy_host)}">
  <label>Port proxy</label><input id="s_pport" type="number" value="${s.proxy_port}">

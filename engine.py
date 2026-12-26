@@ -40,7 +40,7 @@ DATA_DIR = os.environ.get("PANEL_DATA_DIR") or os.path.join(
 
 DEFAULT_SETTINGS = {
     "max_jam": 10, "max_hari": 240, "jeda_menit": 6, "paralel": 50,
-    "steel_api_key": "", "steel_api_keys": [], "proxy_on": False, "proxy_host": "",
+    "steel_api_key": "", "steel_api_keys": [], "proxy_on": True, "proxy_host": "",
     "proxy_port": 823, "proxy_user": "", "proxy_pass": "",
     "wd_auto": True, "ua": UA_DEFAULT,
     "steel_wallet_last": 0, "steel_wallet_baseline": 0,
@@ -280,11 +280,13 @@ def proxy_url(settings, nama=None, salt=0):
 
 
 def proxy_missing(settings):
+    # Proxy WAJIB: tanpa proxy Steel jalan dari IP Steel bersama dan
+    # sessionid gampang kena blank/challenge. Tidak ada mode tanpa proxy.
     if not settings.get("proxy_on"):
-        return []
+        return ["proxy wajib NYALA (Setting > Proxy sticky)"]
     kurang = []
     if not _clean(settings.get("proxy_host")):
-        kurang.append("host proxy kosong")
+        kurang.append("proxy wajib: host proxy kosong")
     if not _clean(settings.get("proxy_user")):
         kurang.append("username proxy kosong")
     if not str(settings.get("proxy_pass") or "").strip():
@@ -604,12 +606,48 @@ def cabinet_wallet_info(r):
 
 
 # ---------- Steel payload ----------
+def normalize_sessionid(raw):
+    """Bersihkan sessionid tempelan: buang label sessionid=, kutip,
+    spasi, dan cookie lain sesudah ';'. Nilai %3A dipertahankan
+    (bentuk cookie IG di browser memang ter-encode)."""
+    v = str(raw or "").strip().strip('"').strip("'")
+    m = re.search(r"sessionid\s*=\s*([^;\s]+)", v, re.I)
+    if m:
+        v = m.group(1)
+    return v.split(";")[0].strip().strip('"').strip("'")
+
+
+def ig_cookies(account):
+    """Cookie IG untuk sessionContext Steel + injeksi Playwright.
+    Domain .instagram.com path / secure; ds_user_id dari prefix
+    sessionid. Tanpa nilai ini di log (nama saja yang dilog)."""
+    sid = normalize_sessionid(account.get("sessionid"))
+    cookies = []
+    if sid:
+        cookies.append({"name": "sessionid", "value": sid,
+                        "domain": ".instagram.com", "path": "/",
+                        "secure": True, "httpOnly": True})
+        ds = ds_user_id_from_sessionid(sid)
+        if ds:
+            cookies.append({"name": "ds_user_id", "value": ds,
+                            "domain": ".instagram.com", "path": "/",
+                            "secure": True})
+    return cookies
+
+
 def steel_payload(account, settings, api_key=""):
     try:
         idle_ms = int(float(settings.get("idle_session_detik") or 900) * 1000)
     except (TypeError, ValueError):
         idle_ms = STEEL_TIMEOUT_MS
-    body = {"persistProfile": True, "timeout": max(60000, idle_ms)}
+    # UA mobile harus cocok viewport mobile Steel (min 508x1074);
+    # UA Android + viewport desktop 1920 bikin IG blank home.
+    ua = (account.get("ua") or settings.get("ua") or UA_DEFAULT).strip()
+    body = {"persistProfile": True, "timeout": max(60000, idle_ms),
+            "dimensions": {"width": 508, "height": 1074},
+            "sessionContext": {"cookies": ig_cookies(account)}}
+    if ua:
+        body["userAgent"] = ua
     profiles = account.get("steel_profiles") or {}
     profile = profiles.get(steel_key_id(api_key)) if api_key else ""
     if not profile and not profiles:
@@ -972,9 +1010,6 @@ class Engine:
             return f"[{nama}] belum lengkap: {account_state(a)}."
         if not steel_keys(self.store.settings):
             return "API key Steel belum diisi di Setting."
-        kurang = proxy_missing(self.store.settings)
-        if kurang:
-            return "Proxy nyala tapi belum lengkap: " + ", ".join(kurang)
         if a.get("suspend_parked"):
             return f"[{nama}] parkir Suspend — pakai COBA LAGI (recheck manual)."
         if (a.get("feedback_until") or 0) > time.time():
@@ -983,6 +1018,9 @@ class Engine:
                 any(n != nama for n in self.running):
             return (f"[{nama}] mode Satu akun: akun lain sedang jalan, "
                     "stop dulu atau ganti mode di Setting.")
+        kurang = proxy_missing(self.store.settings)
+        if kurang:
+            return "Proxy wajib, belum lengkap: " + ", ".join(kurang)
         if self.store.settings.get("batalkan_macet_awal"):
             pend = a.get("pending")
             if isinstance(pend, dict) and not pend.get("uncertain"):
@@ -1081,7 +1119,7 @@ class Engine:
             if str(ua or "").strip():
                 a["ua"] = str(ua).strip()
             if str(sessionid or "").strip():
-                a["sessionid"] = str(sessionid).strip()
+                a["sessionid"] = normalize_sessionid(sessionid)
                 a["sesi_mati"] = False
                 a["feedback_until"] = a["feedback_count"] = 0
                 a["feedback_info"] = ""
@@ -1236,6 +1274,23 @@ class Engine:
                                      ("proxySalt", "proxy_salt")):
                     if row.get(lama) not in (None, ""):
                         a[baru_k] = row[lama]
+                a["sessionid"] = normalize_sessionid(a.get("sessionid"))
+                # cookie pr.social: terima token/kd langsung atau
+                # string cookie utuh, jangan sampai tertukar/kosong
+                if not a.get("cookie_token") and row.get("token"):
+                    a["cookie_token"] = str(row["token"]).strip()
+                if not a.get("cookie_kd") and row.get("kd"):
+                    a["cookie_kd"] = str(row["kd"]).strip()
+                if not (a.get("cookie_token") and a.get("cookie_kd")):
+                    for kunci in ("cookie", "pr_cookie", "cookies"):
+                        if row.get(kunci):
+                            c = parse_pr_cookie(
+                                row[kunci] if isinstance(row[kunci], str)
+                                else json.dumps(row[kunci]))
+                            a["cookie_token"] = a.get("cookie_token") or c["cookie_token"]
+                            a["cookie_kd"] = a.get("cookie_kd") or c["cookie_kd"]
+                            a["cookie_door"] = c["cookie_door"]
+                            break
                 if row.get("suspend_recheck_at"):
                     a["suspend_parked"] = True
                 old = self.store.find(a["nama"])

@@ -26,7 +26,8 @@ import time
 import requests
 
 from engine import DATA_DIR, STEEL_BASE, UA_DEFAULT, classify_page, \
-    ds_user_id_from_sessionid, redact_secret, steel_payload
+    ds_user_id_from_sessionid, ig_cookies, proxy_missing, \
+    redact_secret, steel_payload
 
 # timeout per tahap (detik, kecuali klik/tunggu dalam ms untuk Playwright)
 T_CREATE = (10, 30)      # requests (connect, read)
@@ -73,6 +74,13 @@ def _is_timeout_error(e):
 def create_session(api_key, account, settings):
     if not api_key:
         raise SteelError("API key Steel belum diisi di Setting")
+    kurang = proxy_missing(settings)
+    if kurang:
+        raise SteelError("proxy wajib: " + ", ".join(kurang)
+                         + " — session Steel TIDAK dibuat tanpa proxy")
+    if not ig_cookies(account):
+        raise SteelError("sessionid kosong — cookie IG tidak bisa "
+                         "di-inject, session tidak dibuat")
     try:
         r = requests.post(
             STEEL_BASE + "/v1/sessions",
@@ -118,15 +126,53 @@ def release_session(api_key, session_id):
 
 
 def _inject_cookies(context, account):
-    cookies = [{"name": "sessionid", "value": account["sessionid"],
-                "domain": ".instagram.com", "path": "/",
-                "httpOnly": True, "secure": True}]
-    ds = ds_user_id_from_sessionid(account["sessionid"])
-    if ds:
-        cookies.append({"name": "ds_user_id", "value": ds,
-                        "domain": ".instagram.com", "path": "/",
-                        "secure": True})
+    """Hapus cookie IG lama dari profile tersimpan (bisa session
+    akun lain/logged-out yang menimpa), lalu inject sessionid +
+    ds_user_id akun ini. Return bukti tanpa secret: nama cookie
+    yang terbaca balik + ds cocok prefix sessionid atau tidak."""
+    cookies = ig_cookies(account)
+    try:
+        context.clear_cookies(domain=".instagram.com")
+    except TypeError:
+        try:
+            context.clear_cookies()
+        except Exception:
+            pass
+    except Exception:
+        pass
     context.add_cookies(cookies)
+    nama, ds_cocok = [], False
+    try:
+        terbaca = context.cookies("https://www.instagram.com/")
+        nama = sorted({c.get("name") for c in terbaca if c.get("name")})
+        ds = ds_user_id_from_sessionid(account.get("sessionid"))
+        ds_cocok = bool(ds) and any(
+            c.get("name") == "ds_user_id" and str(c.get("value")) == ds
+            for c in terbaca)
+    except Exception:
+        nama = [c["name"] for c in cookies]
+    return {"cookie_names": nama, "ds_match": ds_cocok,
+            "sessionid_ada": "sessionid" in nama}
+
+
+def _bukti_login(bukti, settings, profile_id, page=None):
+    """String bukti login tanpa secret untuk log/status."""
+    bagian = ["cookie IG: " + (",".join(bukti.get("cookie_names") or [])
+                               or "tidak terbaca"),
+              "ds_user_id cocok" if bukti.get("ds_match")
+              else "ds_user_id TIDAK cocok",
+              "proxy sticky NYALA" if settings.get("proxy_on")
+              else "proxy MATI",
+              "profile Steel tersimpan" if profile_id
+              else "profile Steel baru"]
+    if page is not None:
+        try:
+            from urllib.parse import urlparse
+            u = urlparse(page.url or "")
+            bagian.append(f"halaman {u.netloc}{u.path}"[:90])
+        except Exception:
+            pass
+    return "bukti: " + "; ".join(bagian)
 
 
 def _set_ua(page, account, settings):
@@ -431,7 +477,13 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
                        else browser.new_context())
             if settings.get("hemat_media", True):
                 _hemat_media(context)
-            _inject_cookies(context, account)
+            bukti = _inject_cookies(context, account)
+            if not bukti.get("sessionid_ada"):
+                return {"status": "login",
+                        "info": "cookie sessionid tidak terbaca sesudah "
+                                "inject; " + _bukti_login(
+                                    bukti, settings, profile_id),
+                        "profile_id": profile_id}
             page = context.pages[0] if context.pages else context.new_page()
             _set_ua(page, account, settings)
             try:
@@ -465,7 +517,9 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
                 if status == "blank":
                     return {"status": "blank",
                             "info": "IG BLANK sesudah tunggu + reload 1x; "
-                                    "tombol tidak muncul, klik belum terjadi",
+                                    "tombol tidak muncul, klik belum terjadi; "
+                                    + _bukti_login(bukti, settings,
+                                                   profile_id, page),
                             "profile_id": profile_id}
             if status == "not_found":
                 return {"status": "not_found",
@@ -479,10 +533,15 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
                         "profile_id": profile_id}
             if status not in ("ok", "private"):
                 return {"status": status,
-                        "info": f"halaman IG: {status} di {page.url[:80]}",
+                        "info": f"halaman IG: {status}; "
+                                + _bukti_login(bukti, settings,
+                                               profile_id, page),
                         "profile_id": profile_id}
             if aksi is None:
-                return {"status": "ok", "info": "halaman IG bersih",
+                return {"status": "ok",
+                        "info": "login IG terbukti, halaman bersih; "
+                                + _bukti_login(bukti, settings,
+                                               profile_id, page),
                         "profile_id": profile_id}
             if aksi == "follow" and settings.get(
                     "screenshot_sebelum_follow"):
@@ -521,7 +580,9 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
                 return {"status": status, "clicked": True,
                         "info": f"sesudah {hasil}: {status}",
                         "profile_id": profile_id}
-            return {"status": "ok", "info": hasil, "clicked": True,
+            return {"status": "ok", "clicked": True,
+                    "info": hasil + "; " + _bukti_login(
+                        bukti, settings, profile_id, page),
                     "profile_id": profile_id}
         finally:
             try:
