@@ -1618,7 +1618,7 @@ class Store:
         if self.corrupt_restored:
             # Backup lama bisa kehilangan tombstone/pending/parkir
             # terbaru: jangan auto-jalan, operator buka STOP sadar
-            # lewat Jalankan Semua + reauth sesudah cek dashboard.
+            # lewat Jalankan Semua sesudah cek dashboard.
             self.settings["fleet_stopped"]=True
             self.settings["fleet_stopped_at"]=time.time()
             for _a in akun: _a["stopped"]=True; _a["stopped_at"]=time.time()
@@ -2364,12 +2364,6 @@ class Engine:
                         return "State gagal disimpan (fail-closed), canary tidak dibuat."
             elif canary==nama and canary_until>now and (int(self.store.settings.get("canary_attempts") or 0)>=1 or self.store.settings.get("canary_failed")):
                 return "Canary sudah 1 attempt/gagal: observasi 24 jam, tidak jalan lagi."
-            if (self.store.settings.get("fleet_stopped") or a.get("stopped")) and manual and not reauth:
-                return f"[{nama}] STOP persisten: buka STOP butuh password dashboard (reauth)."
-            if self.store.settings.get("fleet_stopped") and not manual and not _fleet_ok:
-                return "STOP SEMUA persisten: buka lewat Jalankan Semua + password dashboard."
-            if a.get("stopped") and not manual and not reauth:
-                return f"[{nama}] STOP per-akun: Jalankan Semua tanpa reauth tidak membukanya."
             if not delay:
                 delay=self._reserve_stagger()
                 if delay is None:
@@ -2436,8 +2430,6 @@ class Engine:
         self._ensure_runtime()
         if self._quiesce_lintas_aktif(): return "Panel lagi mutasi/import, start ditahan sebentar."
         if getattr(self.store,"state_corrupt_no_backup",False): return "State korup tanpa backup valid: panel fail-closed."
-        if self.store.settings.get("fleet_stopped") and not reauth:
-            return "STOP SEMUA persisten: Jalankan Semua butuh password dashboard (reauth)."
         if self._circuit_aktif(): return "Circuit breaker AKTIF: fleet ditahan, coba 1 akun manual sebagai canary."
         # Fleet TIDAK dibuka di sini: start() pertama yang benar-benar
         # spawn yang membukanya (_fleet_ok), semua gagal = tetap STOP.
@@ -2485,7 +2477,7 @@ class Engine:
         if self._circuit_aktif(): return "Circuit breaker AKTIF: fleet ditahan, coba 1 akun manual sebagai canary."
         belum=[a for a in list(self.store.accounts)
                if account_tab(a)=="akun" and a["nama"] not in self.running and a.get("enabled") is not False]
-        hasil=[self.start(a["nama"], manual=False, reauth=reauth) for a in belum]
+        hasil=[self.start(a["nama"], manual=False, reauth=reauth, _fleet_ok=True) for a in belum]
         return " | ".join(hasil) or "Tidak ada akun belum jalan."
 
     def _bump_proxy_salt(self, a):

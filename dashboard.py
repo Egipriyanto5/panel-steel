@@ -739,7 +739,7 @@ function gambarDaftar(){let list=data.accounts.filter(a=>a.tab==="akun"&&a.nama.
  if(urut==="saldo")list.sort((x,y)=>(y.balance||0)-(x.balance||0));
  if(urut==="status")list.sort((x,y)=>(y.running-x.running)||x.nama.localeCompare(y.nama));
  $("daftar").innerHTML=`<div class="grid">${list.map(kartu).join("")||'<div class="panel empty">Tidak ada akun.</div>'}</div>`;}
-async function aksi(cmd,nama){let pw="";if(["toggle","ganti_ip","start_all","start_ulang","start","resolve_pending","resolve_wd"].includes(cmd)){pw=prompt("Password dashboard buat aksi ini:")||"";if(!pw)return;}await api("/api/aksi",{cmd,nama:nama||"",reauth_password:pw});muat();}
+async function aksi(cmd,nama){let pw="";if(["toggle","ganti_ip","resolve_pending","resolve_wd"].includes(cmd)){pw=prompt("Password dashboard buat aksi ini:")||"";if(!pw)return;}await api("/api/aksi",{cmd,nama:nama||"",reauth_password:pw});muat();}
 async function resolvePending(d){if(!confirm("Resolve pending "+d.nama+" tugas #"+d.pid+" state "+d.state+"? Syarat: sudah cek pr.social sendiri DAN tidak ada panel/proses lain yang menjalankan akun ini. Tugas tidak diklik ulang dan diblokir 7 hari. Kalau pending berubah sejak layar dimuat, server menolak."))return;
  const pw=prompt("Password dashboard buat resolve pending:");if(pw)await api("/api/aksi",{cmd:"resolve_pending",nama:d.nama,confirm:"RESOLVE_PENDING",expected:{id:+d.pid,state:d.state,claimed_at:+d.claimed},reauth_password:pw});muat();}
 async function resolveWd(d){if(!confirm("Resolve WD "+d.nama+" $"+Number(d.amount||0).toFixed(2)+"? Syarat: sudah cek saldo/wallet (WD mungkin sudah terkirim) DAN tidak ada panel/proses lain yang menjalankan akun ini. Sesudah resolve, WD tidak armed sampai saldo turun. Kalau wd_intent berubah sejak layar dimuat, server menolak."))return;
@@ -1463,7 +1463,7 @@ class Handler(BaseHTTPRequestHandler):
                 if nama and (not isinstance(nama, str) or
                              not _NAMA_RE.fullmatch(nama.strip())):
                     return self._kirim(400, json.dumps({"pesan":"nama akun tidak valid"}))
-                if cmd in ("toggle","ganti_ip","start_all","start_ulang","start","hapus","reset","resolve_pending","resolve_wd","resolve_orphan","enrollment_approve","enrollment_clear") and not reauth:
+                if cmd in ("toggle","ganti_ip","hapus","reset","resolve_pending","resolve_wd","resolve_orphan","enrollment_approve","enrollment_clear") and not reauth:
                     return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 nama = nama.strip().lower() if isinstance(nama, str) else ""
                 # --- safe-resolve eksplisit: confirm token + expected

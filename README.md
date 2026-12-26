@@ -457,7 +457,7 @@ termasuk profile/UA/proxy salt. Semua aksi eksternal debit fleet budget
 (token tugas tidak menutup banyak request; api-check debit per POST, clamp
 attempts). Paralel mengikuti setting (1 = 1 slot), stagger antar-session
 global, slot/lock heartbeat + takeover hanya pid mati. Buka STOP persisten
-butuh reauth (start/start_all/start_ulang/tambah akun). Pending uncertain
+butuh reauth (tambah akun; start/start_all/start_ulang TANPA password, praktis). Pending uncertain
 lama eskalasi manual, claim ambigu tercatat sebelum POST, merge pending
 memilih state terberat, queue legacy TTL mulai sekarang. Scope klik
 header/article terikat target, login wajib indikator home, klasifikasi
