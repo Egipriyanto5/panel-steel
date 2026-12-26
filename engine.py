@@ -56,6 +56,7 @@ DEFAULT_SETTINGS = {
     "max_jam": 10, "max_hari": 240, "jeda_menit": 2, "paralel": 50,
     "steel_api_key": "", "steel_api_keys": [], "proxy_on": False, "proxy_host": "",
     "migrasi_proxy_opsional": False, "migrasi_session_reuse": False,
+    "migrasi_pacing_pr": False,
     "reuse_session_detik": 720,   # session idle dipakai ulang maks 12mnt
     "proxy_port": 823, "proxy_user": "", "proxy_pass": "",
     "proxy_scheme": "http",
@@ -81,7 +82,7 @@ DEFAULT_SETTINGS = {
     "kuota_follow": 1.0, "kuota_like": 0.5, "kuota_min_like": 2.0,
     "tahan_tugas_detik": 60, "jeda_aman_detik": 10,
     "jeda_cek_kosong_detik": 60,
-    "stagger_detik": 15, "pacing_global_detik": 1,
+    "stagger_detik": 15, "pacing_global_detik": 4,
     "klik_timeout_ms": 15000,
     "auto_start": False, "auto_restart": False,
     "jeda_restart_detik": 5, "batas_log": 2000,
@@ -119,7 +120,7 @@ _NUM_SPEC = {
 _FLOAT_KEYS = {k for k in _NUM_SPEC if k.startswith("kuota_")
                or k in ("offset_timezone_jam", "steel_wallet_last",
                         "steel_wallet_baseline")}
-_BOOL_KEYS = {"proxy_on", "migrasi_proxy_opsional", "migrasi_session_reuse", "wd_auto", "batalkan_macet_awal", "hemat_media",
+_BOOL_KEYS = {"proxy_on", "migrasi_proxy_opsional", "migrasi_session_reuse", "migrasi_pacing_pr", "wd_auto", "batalkan_macet_awal", "hemat_media",
               "screenshot_sebelum_follow", "lanjut_otomatis", "kuota_aktif",
               "auto_start", "auto_restart", "unfollow_aktif",
               "surfing_aktif"}
@@ -1180,6 +1181,7 @@ class Store:
             # reuse720, migrasi tidak perlu menimpa pilihan pertama Egi.
             self.settings["migrasi_proxy_opsional"] = True
             self.settings["migrasi_session_reuse"] = True
+            self.settings["migrasi_pacing_pr"] = True
             return
         if isinstance(data.get("settings"), dict):
             rahasia = {k: data["settings"].get(k) or ""
@@ -1217,6 +1219,18 @@ class Store:
                 except (TypeError, ValueError):
                     self.settings["stagger_detik"] = 15
                 self.settings["migrasi_session_reuse"] = True
+            # Migrasi sekali (26 Des): pacing POST pr.social 1->4 dtk.
+            # Panel lama 11 akun jeda 6mnt tidak kena Too many
+            # requests; panel baru 22 akun jeda 2mnt + pacing 1 dtk
+            # = start/api-check terlalu rapat dari IP VPS yang sama.
+            # 4 dtk = maks 15 POST/mnt, tetap cukup cap 10/jam/akun.
+            if not self.settings.get("migrasi_pacing_pr"):
+                try:
+                    if int(self.settings.get("pacing_global_detik") or 0) < 4:
+                        self.settings["pacing_global_detik"] = 4
+                except (TypeError, ValueError):
+                    self.settings["pacing_global_detik"] = 4
+                self.settings["migrasi_pacing_pr"] = True
             # Paralel di atas maks ter-clamp + diperingatkan.
             # Paralel 50 tetap jalan.
             try:
@@ -1357,6 +1371,7 @@ class PrClient:
         # tetap per akun sesudahnya; claim tetap dicek server.
         self._task_cache = {}
         self._task_cache_lock = threading.Lock()
+        self._task_fetch_locks = {}  # kunci -> Lock (single-flight)
         self.last_fetch_info = {}
 
     @property
@@ -1418,21 +1433,29 @@ class PrClient:
 
     def _task_rows(self, a, action, page):
         kunci = (action, page)
-        now = time.time()
+        # Single-flight: cache kedaluwarsa + 22 akun fetch halaman
+        # sama bersamaan = stampede GET ke pr.social (Too many
+        # requests). Satu akun fetch, yang lain tunggu lalu pakai
+        # cache yang sama.
         with self._task_cache_lock:
-            entri = self._task_cache.get(kunci)
-            if entri and now - entri[0] < TASK_PAGE_CACHE_DETIK:
-                return list(entri[1])
-        r = self._get(
-            a, f"/api/cabinet/tasks/list?sort=reward&p={page}"
-               f"&net=instagram&action={action}")
-        rows = ((r.get("list") or {}).get("rows")) or []
-        if not isinstance(rows, list):
-            rows = []
-        rows = [x for x in rows if isinstance(x, dict)]
-        with self._task_cache_lock:
-            self._task_cache[kunci] = (now, list(rows))
-        return rows
+            lock = self._task_fetch_locks.setdefault(
+                kunci, threading.Lock())
+        with lock:
+            now = time.time()
+            with self._task_cache_lock:
+                entri = self._task_cache.get(kunci)
+                if entri and now - entri[0] < TASK_PAGE_CACHE_DETIK:
+                    return list(entri[1])
+            r = self._get(
+                a, f"/api/cabinet/tasks/list?sort=reward&p={page}"
+                   f"&net=instagram&action={action}")
+            rows = ((r.get("list") or {}).get("rows")) or []
+            if not isinstance(rows, list):
+                rows = []
+            rows = [x for x in rows if isinstance(x, dict)]
+            with self._task_cache_lock:
+                self._task_cache[kunci] = (time.time(), list(rows))
+            return rows
 
     def fetch_tasks(self, a, terlarang):
         """Tugas bersih left>500, cari dalam s.d. MAX_TASK_PAGE.
@@ -1493,7 +1516,14 @@ class PrClient:
             raise gagal
         return bersih
 
-    def fetch_wallet(self, a):
+    def fetch_wallet(self, a, paksa=False):
+        # Jangan fetch wallet tiap tugas sukses (22 akun = banjir
+        # GET). Saldo <2 menit lalu cukup; WD/manual paksa=True.
+        if not paksa and time.time() - float(
+                a.get("balance_time") or 0) < 120 \
+                and (a.get("balance") or -1) >= 0:
+            return {"balance": a.get("balance"), "wallet": "",
+                    "blocked": ""}
         r = self._get(a, "/api/cabinet/wallet", referer="/wallet")
         if not r.get("ok"):
             raise Exception("cabinet/wallet ditolak: "
@@ -1755,7 +1785,7 @@ class Engine:
             if not a or account_state(a) != "LENGKAP":
                 continue
             try:
-                self.pr.fetch_wallet(a)
+                self.pr.fetch_wallet(a, paksa=True)
                 ok += 1
                 self.maybe_auto_wd(a)
             except Exception:
@@ -2281,7 +2311,7 @@ class Engine:
         if time.time() - (a.get("wd_error_time") or 0) < 3600:
             return {"status": "skip", "message": f"[{nama}] WD cooldown error."}
         try:
-            info = self.pr.fetch_wallet(a)
+            info = self.pr.fetch_wallet(a, paksa=True)
         except Exception as e:
             a["wd_error_time"] = time.time()
             self.store.save()
@@ -2812,9 +2842,9 @@ class Engine:
             return True
         try:
             v = self.store.settings.get("pacing_global_detik")
-            gap = max(0, min(30, int(1 if v is None else v)))
+            gap = max(0, min(30, int(4 if v is None else v)))
         except (TypeError, ValueError):
-            gap = 1
+            gap = 4
         if gap <= 0:
             return True     # pacing mati; backoff di atas tetap jalan
         geser = (sum(nama.encode()) % 20) / 100.0  # anti bangun serempak
@@ -2973,12 +3003,11 @@ class Engine:
         now = time.time()
         with self.lock:
             if self.start_backoff_until > now:
-                # Kena lagi saat backoff aktif: perpanjang satu level.
-                level = min(self.start_backoff_level + 1,
-                            len(START_BACKOFF) - 1)
-                self.start_backoff_level = level
-                self.start_backoff_until = max(
-                    self.start_backoff_until, now + START_BACKOFF[level])
+                # Request in-flight yang gagal saat backoff sudah
+                # aktif BUKAN pelanggaran baru: jangan perpanjang.
+                # Dulu 22 akun gagal bersamaan menaikkan 60->120->
+                # 300 dtk sendiri. Level naik hanya kalau kena
+                # lagi SESUDAH backoff habis.
                 return max(1, int(self.start_backoff_until - now))
             level = min(self.start_backoff_level,
                         len(START_BACKOFF) - 1)

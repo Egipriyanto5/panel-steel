@@ -864,10 +864,10 @@ def test_log_profile_backoff_gone_bukti():
 
 def test_fix_egi_proxy_dan_pacing():
     d = eng.DEFAULT_SETTINGS
-    cek("default Egi paralel50 stagger15 proxy mati cap10 jeda2 reuse720 pacing1",
+    cek("default Egi paralel50 stagger15 proxy mati cap10 jeda2 reuse720 pacing4",
         d["paralel"] == 50 and d["stagger_detik"] == 15
         and d["proxy_on"] is False
-        and d["pacing_global_detik"] == 1
+        and d["pacing_global_detik"] == 4
         and d["max_jam"] == 10 and d["jeda_menit"] == 2
         and d["reuse_session_detik"] == 720
         and d["tahan_tugas_detik"] == 60
@@ -880,10 +880,12 @@ def test_fix_egi_proxy_dan_pacing():
     tmp = tempfile.mkdtemp()
     st0 = eng.Store(tmp)
     st0.settings.update(paralel=50, stagger_detik=2, proxy_on=True,
-                        jeda_menit=6, reuse_session_detik=0)
+                        jeda_menit=6, reuse_session_detik=0,
+                        pacing_global_detik=1)
     # file live lama: belum ada flag migrasi
     st0.settings.pop("migrasi_proxy_opsional", None)
     st0.settings.pop("migrasi_session_reuse", None)
+    st0.settings.pop("migrasi_pacing_pr", None)
     st0.save()
     st1 = eng.Store(tmp)
     cek("migrasi lama: paralel50 proxy mati stagger15 jeda2 reuse720 cap10",
@@ -893,15 +895,18 @@ def test_fix_egi_proxy_dan_pacing():
         and st1.settings["reuse_session_detik"] == 720
         and st1.settings["max_jam"] == 10
         and st1.settings["proxy_on"] is False
+        and st1.settings["pacing_global_detik"] == 4
         and not any("di-clamp" in e["text"] for e in st1.events))
     # sesudah migrasi, pilihan Egi dihormati (nyalakan lagi boleh)
-    st1.settings.update(proxy_on=True, stagger_detik=2, jeda_menit=6)
+    st1.settings.update(proxy_on=True, stagger_detik=2, jeda_menit=6,
+                        pacing_global_detik=1)
     st1.save()
     st2 = eng.Store(tmp)
     cek("sesudah migrasi pilihan proxy/stagger Egi tetap",
         st2.settings["proxy_on"] is True
         and st2.settings["stagger_detik"] == 2
-        and st2.settings["jeda_menit"] == 6)
+        and st2.settings["jeda_menit"] == 6
+        and st2.settings["pacing_global_detik"] == 1)
     # start_all stagger: delay i*15, bukan serentak
     e_st, store_st = buat_engine()
     store_st.settings.update(proxy_on=False, stagger_detik=15)
@@ -957,8 +962,12 @@ def test_fix_egi_proxy_dan_pacing():
     e._catat_start_rate_limit("a")
     sampai1 = e.start_backoff_until
     e._catat_start_rate_limit("b")
-    cek("backoff diperpanjang saat kena lagi",
-        e.start_backoff_until > sampai1)
+    cek("backoff tidak diperpanjang request in-flight bersamaan",
+        e.start_backoff_until == sampai1)
+    e.start_backoff_until = time.time() - 1
+    e._catat_start_rate_limit("c")
+    cek("kena lagi sesudah backoff habis naik level 120",
+        e.start_backoff_until > time.time() + 100)
     e.start_backoff_until = 0
     for _ in range(eng.CIRCUIT_BATAS):
         e._catat_start_error("a", "dummy")
@@ -1147,6 +1156,43 @@ def test_fix_egi_proxy_dan_pacing():
         and "DASHBOARD_BIND=0.0.0.0" in inst
         and "CEK PROXY" in dash and "PROXY GAGAL" in dash
         and "dummy-pass" not in dash)
+
+
+def test_pacing_pr_anti_too_many():
+    # GET daftar tugas single-flight: 10 akun bersamaan halaman sama
+    # = 1 fetch nyata, sisanya pakai cache (anti stampede).
+    pr = eng.PrClient({})
+    hit = {"n": 0}
+    def fake_get(a, path, referer="/tasks"):
+        hit["n"] += 1
+        time.sleep(0.05)
+        return {"list": {"rows": [{"id": 1}]}}
+    pr._get = fake_get
+    ths = [threading.Thread(target=pr._task_rows,
+                            args=({"nama": f"a{i}"}, "follow", 1))
+           for i in range(10)]
+    [t.start() for t in ths]; [t.join() for t in ths]
+    cek("GET tugas single-flight 10 akun 1 fetch", hit["n"] == 1)
+    # Wallet tidak fetch tiap sukses: saldo segar <2mnt dilewati,
+    # paksa tetap fetch.
+    pr2 = eng.PrClient({})
+    hit2 = {"n": 0}
+    pr2._get = lambda a, path, referer="/wallet": hit2.__setitem__(
+        "n", hit2["n"] + 1) or {"ok": True, "balance": 0.05}
+    akun = {"nama": "w", "balance": 0.05, "balance_time": time.time()}
+    pr2.fetch_wallet(akun)
+    cek("wallet segar tidak fetch ulang", hit2["n"] == 0)
+    pr2.fetch_wallet(akun, paksa=True)
+    cek("wallet paksa tetap fetch", hit2["n"] == 1)
+    # Rotate key maks 10/key: 25 reservasi akun tersebar 10/10/5,
+    # akun ke-26 menunggu (tidak ada key ke-4) bukan tembus 11.
+    e, store = buat_engine()
+    store.settings["steel_api_key"] = ""
+    store.settings["steel_api_keys"] = ["k1", "k2", "k3"]
+    keys = [e.acquire_key_akun(f"akun{i}") for i in range(30)]
+    from collections import Counter
+    cek("rotate key maks 10 browser/key (30 akun 3 key)",
+        sorted(Counter(keys).values()) == [10, 10, 10])
 
 
 def test_stagger_countdown_wake():
@@ -1579,6 +1625,7 @@ def test_rotate_key_penuh_kredit_lanjut_tugas_sama():
         and sb._key_habis_pesan("Too many requests", 429) == "penuh"
         and sb._key_habis_pesan("profile not found") == "")
     e, store = buat_engine()
+    store.settings["steel_api_key"] = ""
     store.settings["steel_api_keys"] = ["k1", "k2", "k3"]
     store.settings["steel_api_key"] = "k1"
     a = e.add_account("akun_rotate", '[ {"name":"token","value":"t"},'
@@ -1974,6 +2021,7 @@ if __name__ == "__main__":
     test_pending_penuh_cap_lanjut()
     test_log_profile_backoff_gone_bukti()
     test_fix_egi_proxy_dan_pacing()
+    test_pacing_pr_anti_too_many()
     test_stagger_countdown_wake()
     test_splash_proxy_lambat_retry_ip_baru()
     test_sisa_istirahat_proxy_lama_bangun()

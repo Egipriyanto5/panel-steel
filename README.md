@@ -33,6 +33,18 @@ panel) — sekarang ditangani retry + log jelas, bukan macet diam.
 
 ## Aturan main
 
+- Pacing POST pr.social **4 detik antar start/api-check global**
+  (migrasi sekali dari 1 detik; panel lama 11 akun jeda 6 menit
+  tidak kena Too many requests, panel baru 22 akun jeda 2 menit
+  pacing 1 detik terlalu rapat dari IP VPS yang sama). GET daftar
+  tugas single-flight + cache 45 detik antar akun, wallet tidak
+  di-fetch tiap tugas sukses (saldo <2 menit dipakai). Backoff
+  Too many requests tidak diperpanjang request in-flight yang
+  gagal bersamaan; level naik hanya kalau kena lagi sesudah
+  backoff habis. Stagger Jalankan Semua tetap 15 detik/akun.
+- Rotate API key Steel otomatis maks **10 browser/key** (session
+  idle ikut makan slot); key penuh/kredit habis rotate ke key
+  berikutnya, tugas yang sama dilanjut tidak di-skip.
 - Cap default **10/jam + 240/24 jam**, jeda **2 menit** (Setting;
   10 follow/jam selesai ~20 menit). **Session Steel dipakai ulang
   idle antar tugas maks 12 menit** per akun (tidak bikin session

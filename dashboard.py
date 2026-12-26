@@ -271,7 +271,7 @@ function tabSetting(){
  ${sel("s_jenis","Jenis tugas IG",s.jenis_tugas,[["semua","Semua (Follow + Like)"],["follow","Hanya Follow"],["like","Hanya Like"]])}
  ${num("s_paralel","Paralel akun (1-50, bawaan 50)",s.paralel,1,50)}
  ${num("s_stagger","Stagger antar akun saat Jalankan Semua (detik, bawaan 15 — jangan serentak)",s.stagger_detik,0,120)}
- ${num("s_pacing","Pacing global start pr.social (detik antar start, bawaan 1; 0=mati)",s.pacing_global_detik,0,30)}
+ ${num("s_pacing","Pacing global start pr.social (detik antar start, bawaan 4; 0=mati)",s.pacing_global_detik,0,30)}
  ${num("s_jam","Cap per jam (maks 10)",s.max_jam,1,10)}
  ${num("s_hari","Cap per 24 jam (maks 240)",s.max_hari,1,240)}
  ${num("s_jeda","Jeda antar aksi (menit, bawaan 2 — cap 10/jam selesai ~20 menit)",s.jeda_menit,0,1440)}
