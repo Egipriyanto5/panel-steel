@@ -34,7 +34,7 @@ else
     cp "$TARGET/.env" "$ENV_BACKUP"
   fi
   if [ -d "$TARGET/.git" ] && command -v git >/dev/null; then
-    git -C "$TARGET" pull --ff-only || echo "==> git pull gagal, pakai file yang sudah ada"
+    git -C "$TARGET" pull --ff-only || { echo "ERROR: git pull gagal, update dibatalkan (file lama tidak dicampur)." >&2; exit 1; }
   elif command -v git >/dev/null && [ -z "$(ls -A "$TARGET" 2>/dev/null | grep -vx -e data -e .env -e venv || true)" ]; then
     # Folder masih kosong (selain data/.env/venv): clone bersih.
     TMP_CLONE="$(mktemp -d)"
@@ -90,9 +90,9 @@ if [ "${RESET_PASSWORD:-0}" = "1" ] || [ ! -f .env ] || grep -q 'ISI_PASSWORD' .
   cat > .env <<EOF
 DASHBOARD_PASSWORD=$PW1
 DASHBOARD_PORT=18082
-# 0.0.0.0 = buka langsung http://IP-VPS:18082 (tidak terenkripsi).
-# Lebih aman: 127.0.0.1 + HTTPS reverse proxy / SSH tunnel / Tailscale.
-DASHBOARD_BIND=0.0.0.0
+# Default aman: 127.0.0.1 + HTTPS reverse proxy / SSH tunnel / Tailscale.
+# Ganti 0.0.0.0 hanya kalau sadar HTTP publik tidak terenkripsi.
+DASHBOARD_BIND=127.0.0.1
 EOF
   chmod 600 .env
   echo "==> .env tersimpan"

@@ -39,17 +39,17 @@ def _credits(data):
     durasi $0.10/jam di _jalankan, ditandai credits_used None."""
     if not isinstance(data, dict):
         return None
-    for k in ("creditsUsed", "credits_used", "costUsd", "cost_usd", "cost"):
-        try:
-            if data.get(k) is not None:
-                return float(data[k])
-        except (TypeError, ValueError):
-            pass
-    for v in data.values():
-        if isinstance(v, dict):
-            c = _credits(v)
-            if c is not None:
-                return c
+    # Hanya field biaya eksplisit level atas / billing; jangan rekursi
+    # ke angka acak. NaN/Infinity/negatif ditolak.
+    import math
+    for src in (data, data.get("billing") if isinstance(data.get("billing"),dict) else {}):
+        for k in ("creditsUsed", "credits_used", "costUsd", "cost_usd"):
+            try:
+                if src.get(k) is not None:
+                    v=float(src[k])
+                    if math.isfinite(v) and 0<=v<10000: return v
+            except (TypeError, ValueError):
+                pass
     return None
 
 
@@ -114,7 +114,7 @@ def _scoped_text(page):
     boleh memicu klasifikasi suspend/feedback."""
     try:
         return page.evaluate("""() => {
-          const sel='[role=dialog],[role=alertdialog],h1,h2,button';
+          const sel='[role=dialog],[role=alertdialog],[role=banner],header h1,header h2,h1,h2';
           return [...document.querySelectorAll(sel)]
             .filter(e=>e.offsetParent!==null)
             .map(e=>e.innerText||e.getAttribute('aria-label')||'').join('\\n');
@@ -132,6 +132,8 @@ def _ua_readback(page, account, settings):
     from engine import account_user_agent
     mau=account_user_agent(account,settings)
     d["ua_match"]=(d.get("ua")==mau)
+    if "Android" in mau:
+        d["ua_match"]=bool(d["ua_match"] and (not d.get("platform") or "Android" in str(d.get("platform"))) and d.get("mobile") is not False and int(d.get("touch") or 0)>0 and int(d.get("w") or 9999)<=600)
     return d
 def _dismiss_dialogs(page):
     for teks in ("Not Now", "Nanti Saja", "Allow all cookies",
@@ -149,11 +151,14 @@ def _visible(loc):
     try: return bool(loc.count() and loc.first.is_visible())
     except Exception: return False
 def _klik_follow(page, account=None):
+    # Scope header profil target saja: tombol rekomendasi/komentar
+    # di luar header tidak boleh diklik/dianggap sukses.
+    scope=page.locator("header").first
     for teks in ("Following", "Requested", "Mengikuti", "Diminta"):
-        if _visible(page.get_by_role("button", name=teks, exact=True)):
+        if _visible(scope.get_by_role("button", name=teks, exact=True)):
             return "sudah follow"
     for teks in ("Follow", "Follow Back", "Ikuti", "Ikuti Balik"):
-        btn = page.get_by_role("button", name=teks, exact=True)
+        btn = scope.get_by_role("button", name=teks, exact=True)
         if _visible(btn):
             if account is not None: account["_click_attempted"]=True
             btn.first.click(timeout=5000)  # exception = uncertain, JANGAN klik tombol lain
@@ -162,11 +167,12 @@ def _klik_follow(page, account=None):
 
 
 def _klik_like(page, account=None):
+    scope=page.locator("article").first
     for label in ("Unlike", "Batal Suka"):
-        if _visible(page.locator(f'svg[aria-label="{label}"]')):
+        if _visible(scope.locator(f'svg[aria-label="{label}"]')):
             return "sudah like"
     for label in ("Like", "Suka"):
-        ikon = page.locator(f'svg[aria-label="{label}"]')
+        ikon = scope.locator(f'svg[aria-label="{label}"]')
         if _visible(ikon):
             if account is not None: account["_click_attempted"]=True
             ikon.first.click(timeout=5000)
@@ -185,20 +191,22 @@ def _verify_login_target(page,account,url,aksi):
     if nama and not any(h.rstrip("/")=="/"+nama for h in hrefs):
         return False,"login IG tidak terverifikasi (link profil sendiri tidak ada)"
     from urllib.parse import urlparse
-    seg=[x.lower() for x in urlparse(page.url or "").path.split("/") if x]
-    if aksi=="follow":
+    seg_raw=[x for x in urlparse(page.url or "").path.split("/") if x]
+    seg=[x.lower() for x in seg_raw]
+    if aksi=="follow" or aksi is None:
         target=url.rstrip("/").split("/")[-1].lower()
         if seg!=[target]: return False,"target follow tidak cocok URL"
     if aksi=="like":
-        code=url.rstrip("/").split("/")[-1].lower()
-        if len(seg)<2 or seg[0] not in ("p","reel","reels","tv") or seg[1]!=code:
+        code=url.rstrip("/").split("/")[-1]  # shortcode case-sensitive
+        if len(seg_raw)<2 or seg[0] not in ("p","reel","reels","tv") or seg_raw[1]!=code:
             return False,"target like tidak cocok URL"
     return True,""
 def _state_sesudah(page,aksi):
     labels=("Following","Requested","Mengikuti","Diminta") if aksi=="follow" else ("Unlike","Batal Suka")
+    scope=page.locator("header").first if aksi=="follow" else page.locator("article").first
     for teks in labels:
-        loc=(page.get_by_role("button",name=teks,exact=True) if aksi=="follow"
-             else page.locator(f'svg[aria-label="{teks}"]'))
+        loc=(scope.get_by_role("button",name=teks,exact=True) if aksi=="follow"
+             else scope.locator(f'svg[aria-label="{teks}"]'))
         try:
             first=getattr(loc,"first",loc)
             if loc.count() and (not hasattr(first,"is_visible") or first.is_visible()): return True
@@ -218,7 +226,7 @@ def _jalankan(api_key, account, settings, url, aksi=None):
         profile_id = session.get("profileId") or ""  # jangan fallback profile key lain
         from playwright.sync_api import sync_playwright
         with sync_playwright() as pw:
-            browser = pw.chromium.connect_over_cdp(session["websocketUrl"])
+            browser = pw.chromium.connect_over_cdp(session["websocketUrl"], timeout=30000)
             try:
                 context = (browser.contexts[0] if browser.contexts
                            else browser.new_context())
@@ -226,6 +234,15 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                 page = context.pages[0] if context.pages else context.new_page()
                 try: page.set_viewport_size({"width":412,"height":915})
                 except Exception: pass
+                try: page.set_default_timeout(15000)
+                except Exception: pass
+                account["_click_attempted"]=False
+                # UA readback SEBELUM IG: mismatch = stop, jangan sentuh IG.
+                try: page.goto("about:blank", timeout=15000)
+                except Exception: pass
+                ua_info=_ua_readback(page,account,settings)
+                if ua_info.get("ua") and ua_info.get("ua_match") is False:
+                    return selesai({"status":"macet","info":"UA efektif tidak cocok pin profile, stop sebelum IG","profile_id":profile_id,"clicked":False,"ua_effective":ua_info.get("ua",""),"ua_match":False})
                 if account.get("_stop_check") and not account["_stop_check"]():
                     return selesai({"status":"macet","info":"dihentikan sebelum buka IG","profile_id":profile_id,"clicked":False})
                 try:
@@ -249,10 +266,10 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                             "info": "proxy failed di session Steel "
                                     f"(halaman error browser {page.url[:60]})",
                             "profile_id": profile_id})
-                ua_info=_ua_readback(page,account,settings)
                 teks_awal=_page_text(page)
-                # Klasifikasi SEBELUM dialog ditutup, scope dialog/heading.
-                status = classify_page(_scoped_text(page) or teks_awal[:3000], page.url)
+                # Klasifikasi scope dialog/banner/heading saja, BUKAN
+                # teks penuh (caption/bio/komentar tidak memicu).
+                status = classify_page(_scoped_text(page), page.url)
                 if status=="ok" and not teks_awal.strip():
                     return selesai({"status":"blank_render","info":"halaman IG blank (render kosong) sebelum klik","profile_id":profile_id,"clicked":False})
                 if status != "ok":
@@ -265,11 +282,13 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                 if not okv:
                     return selesai({"status":"login" if "login" in infov else "macet","info":infov,"profile_id":profile_id,"clicked":False})
                 if aksi is None:
-                    return selesai({"status": "ok", "info": "halaman IG bersih, login terverifikasi",
+                    return selesai({"status": "ok", "login_verified": True, "info": "halaman IG bersih, login terverifikasi",
                             "profile_id": profile_id,
                             "ua_effective":ua_info.get("ua",""),"ua_match":ua_info.get("ua_match")})
                 if account.get("_stop_check") and not account["_stop_check"]():
                     return selesai({"status":"macet","info":"dihentikan sebelum klik","profile_id":profile_id,"clicked":False})
+                if time.time()-mulai>180:
+                    return selesai({"status":"macet","info":"deadline session 180 detik sebelum klik","profile_id":profile_id,"clicked":False})
                 account["_click_attempted"]=False
                 try:
                     hasil = _klik_follow(page,account) if aksi == "follow" else _klik_like(page,account)
@@ -313,12 +332,13 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                         "key_error": e.key_error})
     except Exception as e:
         teks = f"{type(e).__name__}: {e}"
+        if account.get("_click_attempted"):
+            # Proxy exception SESUDAH klik = uncertain, bukan retry IP.
+            return selesai({"status":"uncertain","uncertain":True,"clicked":True,"info":f"exception sesudah klik, tidak retry: {teks[:140]}","profile_id":""})
         if is_proxy_error(teks):
             return selesai({"status": "macet", "proxy_failed": True,
                     "info": teks[:200], "profile_id": ""})
         status = classify_page(teks)
-        if account.get("_click_attempted"):
-            return selesai({"status":"uncertain","uncertain":True,"clicked":True,"info":f"click_attempted exception, tidak retry: {teks[:140]}","profile_id":""})
         if aksi and session and status=="ok":
             return selesai({"status":"uncertain","uncertain":True,"clicked":True,"info":f"exception fase tidak pasti, tidak retry: {teks[:140]}","profile_id":""})
         return selesai({"status": status if status != "ok" else "macet",
@@ -327,6 +347,8 @@ def _jalankan(api_key, account, settings, url, aksi=None):
         credits = release_session(api_key, session.get("id")) if session else None
         if kotak:
             d = kotak[0]
+            if session and credits is None:
+                d["release_unknown"]=True  # orphan mungkin, timeout Steel pengaman
             d["session_id"] = (session or {}).get("id") or ""
             d["credits_used"] = credits
             durasi = max(0.0, time.time() - mulai)

@@ -13,8 +13,8 @@ import engine as eng
 ENGINE = eng.Engine(); SESSIONS = {}; LOCK = threading.Lock()
 PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
 PORT = int(os.environ.get("DASHBOARD_PORT", "18082"))
-BIND = os.environ.get("DASHBOARD_BIND", "0.0.0.0")
-LOGIN_GAGAL = {}
+BIND = os.environ.get("DASHBOARD_BIND", "127.0.0.1")  # default localhost/Tailscale, bukan publik
+LOGIN_GAGAL = {}; REAUTH_GAGAL={}
 
 HTML = r"""<!doctype html><html lang="id"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -216,7 +216,7 @@ function gambar(){if(!data||!data.stats)return;navGambar();
    ["Suspend",st.suspend,"Checkpoint terparkir","#e879f9","suspend"]]
    .map(([n,v,d,c,t])=>`<button class="panel kpi" onclick="tab='${t}';gambar()"><span class="label"><span class="dot" style="background:${c}"></span>${n}</span><b>${v}</b><span>${d}</span></button>`).join("")}</div>
   <div class="alerts">
-  ${data.corrupt_restored?`<div class="alert rose"><div><h3>State korup dipulihkan dari backup</h3><p>Cek akun/parkir/pending sebelum jalan.</p></div></div>`:""}
+  ${data.state_corrupt_no_backup?`<div class="alert rose"><div><h3>State korup tanpa backup valid — panel fail-closed</h3><p>Pulihkan state.json, akun tidak jalan.</p></div></div>`:""}${data.corrupt_restored?`<div class="alert rose"><div><h3>State korup dipulihkan dari backup</h3><p>Cek akun/parkir/pending sebelum jalan.</p></div></div>`:""}
   ${b.budget_stop?`<div class="alert rose"><div><h3>Budget/sisa kredit Steel habis</h3><p>Session baru ditahan sampai sync/top-up.</p></div></div>`:""}
   ${b.alert?`<div class="alert amber"><div><h3>Estimasi kredit Steel menipis</h3><p>Sisa ${uang(b.sisa_estimasi)} · burn ${uang(b.burn_per_hari)}/hari. Tambah stok API key / top-up.</p></div><button class="btn small" onclick="tab='biaya';gambar()">Biaya Steel</button></div>`:""}
   ${b.keys_sehat===0?`<div class="alert rose"><div><h3>Tidak ada API key Steel sehat</h3><p>Semua key habis/cooldown. Tambah key baru di Biaya Steel.</p></div><button class="btn small" onclick="tab='biaya';gambar()">Tambah key</button></div>`:""}
@@ -278,7 +278,7 @@ function gambar(){if(!data||!data.stats)return;navGambar();
    .map(f=>`<button class="chip ${wdFilter===f?"on":""}" onclick="wdFilter='${f}';gambar()">${f}</button>`).join("")}</div>
   <div class="panel table-wrap"><table class="table"><thead><tr><th>Waktu</th><th>Akun</th><th>Jumlah</th><th>Wallet</th><th>Status</th><th>Pesan</th></tr></thead><tbody>
   ${list.map(w=>`<tr><td>${new Date(w.time*1000).toLocaleString("id-ID")}</td><td>${esc(w.account)}</td>
-   <td>$${w.amount}</td><td>${esc(w.wallet_masked)}</td><td><span class="badge ${w.status==="submitted"?"green":"amber"}">${esc(w.status)}</span></td>
+   <td>$${esc(Number(w.amount||0).toFixed(2))}</td><td>${esc(w.wallet_masked)}</td><td><span class="badge ${w.status==="submitted"?"green":"amber"}">${esc(w.status)}</span></td>
    <td>${esc(w.message)}</td></tr>`).join("")||'<tr><td colspan="6">Belum ada WD.</td></tr>'}</tbody></table></div>`;
  }else if(tab==="riwayat"){
   const cats=[["semua","Semua"],["sukses","Sukses"],["error","Error"],["feedback","Feedback"],["suspend","Suspend"],["wd","WD"],["biaya","Biaya Steel"],["sistem","Sistem"]];
@@ -352,29 +352,29 @@ function gambarDaftar(){let list=data.accounts.filter(a=>a.tab==="akun"&&a.nama.
  if(urut==="saldo")list.sort((x,y)=>(y.balance||0)-(x.balance||0));
  if(urut==="status")list.sort((x,y)=>(y.running-x.running)||x.nama.localeCompare(y.nama));
  $("daftar").innerHTML=`<div class="grid">${list.map(kartu).join("")||'<div class="panel empty">Tidak ada akun.</div>'}</div>`;}
-async function aksi(cmd,nama){await api("/api/aksi",{cmd,nama:nama||""});muat();}
+async function aksi(cmd,nama){let pw="";if(["toggle","ganti_ip","start_all","start_ulang"].includes(cmd)){pw=prompt("Password dashboard buat aksi ini:")||"";if(!pw)return;}await api("/api/aksi",{cmd,nama:nama||"",reauth_password:pw});muat();}
 async function resetParkir(nama){const pw=prompt("Password dashboard buat reset parkir:");if(pw)await api("/api/aksi",{cmd:"reset",nama,reauth_password:pw});muat();}
 async function hapusAkun(nama){if(!confirm("Hapus "+nama+"?"))return;const pw=prompt("Password dashboard buat hapus akun:");if(pw)await api("/api/aksi",{cmd:"hapus",nama,reauth_password:pw});muat();}
 async function tambah(){let pw="";if($("f_sessionid").value)pw=prompt("Password dashboard (perbaiki sessionid):")||"";
  await api("/api/tambah",{nama:$("f_nama").value,cookie:$("f_cookie").value,sessionid:$("f_sessionid").value,reauth_password:pw});muat();}
-async function tambahKeys(){const j=await api("/api/keys",{action:"add",teks:$("k_teks").value,label:$("k_label").value});
+async function tambahKeys(){const pw=prompt("Password dashboard buat tambah key:");if(!pw)return;const j=await api("/api/keys",{action:"add",teks:$("k_teks").value,label:$("k_label").value,reauth_password:pw});
  if(j.pesan)$("k_teks").value="";muat();}
-async function keyAksi(action,id){let pw="";if(action==="hapus")pw=prompt("Password dashboard buat hapus key:")||"";
+async function keyAksi(action,id){const pw=prompt("Password dashboard buat aksi key:")||"";if(!pw)return;
  await api("/api/keys",{action,id,reauth_password:pw});muat();}
-async function syncWallet(){await api("/api/wallet",{wallet_balance_usd:$("w_saldo").value,cost_alert_usd:$("w_alert").value,steel_budget_usd:$("w_budget").value});muat();}
+async function syncWallet(){const pw=prompt("Password dashboard buat sync Wallet:");if(!pw)return;await api("/api/wallet",{wallet_balance_usd:$("w_saldo").value,cost_alert_usd:$("w_alert").value,steel_budget_usd:$("w_budget").value,reauth_password:pw});muat();}
 function settingBody(){return{paralel:+$("s_paralel").value,max_jam:+$("s_jam").value,
  max_hari:+$("s_hari").value,jeda_menit:+$("s_jeda").value,fleet_attempt_jam:+$("s_fleet").value,fleet_attempt_hari:+$("s_fleet_hari").value,
  wd_auto:$("s_wd").checked,user_agent:$("s_user_agent").value,
  proxy_on:$("s_proxy_on").checked,proxy_host:$("s_proxy_host").value,
  proxy_port:+$("s_proxy_port").value,proxy_user:$("s_proxy_user").value,proxy_pass:$("s_proxy_pass").value};}
-async function simpanSetting(){await api("/api/setting",settingBody());muat();}
-async function tesProxy(){await api("/api/proxy-save-test",settingBody());muat();}
+async function simpanSetting(){const pw=prompt("Password dashboard buat simpan setting:");if(!pw)return;const b=settingBody();b.reauth_password=pw;await api("/api/setting",b);muat();}
+async function tesProxy(){const pw=prompt("Password dashboard buat simpan+tes proxy:");if(!pw)return;const b=settingBody();b.reauth_password=pw;await api("/api/proxy-save-test",b);muat();}
 async function unduh(path,nama,pw){const r=await fetch(path,{method:"POST",
  headers:{"Content-Type":"application/json","X-CSRF":csrf},body:JSON.stringify({reauth_password:pw||""})});
  if(!r.ok){alert("Gagal ("+r.status+")");return;}
  const b=await r.blob(),a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=nama;a.click();}
 async function exportAkun(){const pw=prompt("Password dashboard buat export:");if(pw)unduh("/api/export","panel-steel-backup.json",pw);}
-async function exportWd(){unduh("/api/wd-log/export","panel-steel-wd-log.json","");}
+async function exportWd(){const pw=prompt("Password dashboard buat export log WD:");if(pw)unduh("/api/wd-log/export","panel-steel-wd-log.json",pw);}
 function ukuran(n){return n>=1048576?(n/1048576).toFixed(2)+" MB":Math.max(1,Math.round(n/1024))+" KB";}
 function setImpStatus(t,err){impStatus=t;impErr=!!err;const el=$("imp_status");
  if(el){el.textContent=t;el.className=err?"err":"";}}
@@ -476,7 +476,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         try: panjang = int(self.headers.get("Content-Length") or 0)
-        except ValueError: panjang = 0
+        except ValueError: return self._kirim(400, json.dumps({"pesan":"Content-Length tidak valid"}))
+        if panjang < 0: return self._kirim(400, json.dumps({"pesan":"Content-Length negatif"}))
         if panjang > 32*1024*1024:
             return self._kirim(413, json.dumps({"pesan":"file terlalu besar (maks 32 MB)"}))
         raw = self.rfile.read(panjang) if panjang else b""
@@ -517,8 +518,14 @@ class Handler(BaseHTTPRequestHandler):
         else:
             try: body = json.loads(raw or b"{}")
             except Exception: return self._kirim(400, json.dumps({"pesan":"JSON tidak valid"}))
-        reauth = bool(PASSWORD) and hmac.compare_digest(
+            if not isinstance(body,dict): return self._kirim(400, json.dumps({"pesan":"body harus objek JSON"}))
+        ip=self.client_address[0]
+        gagal=[t for t in REAUTH_GAGAL.get(ip,[]) if time.time()-t<900]
+        reauth = bool(PASSWORD) and len(gagal)<10 and hmac.compare_digest(
             str(body.get("reauth_password") or ""), PASSWORD)
+        if body.get("reauth_password") and not reauth:
+            gagal.append(time.time()); REAUTH_GAGAL[ip]=gagal
+        elif reauth: REAUTH_GAGAL.pop(ip,None)
         try:
             if path == "/api/logout":
                 with LOCK: SESSIONS.pop(token, None)
@@ -527,6 +534,7 @@ class Handler(BaseHTTPRequestHandler):
                 a = ENGINE.add_account(body.get("nama"), body.get("cookie"), body.get("sessionid"), reauth=reauth)
                 pesan = f"[{a['nama']}] tersimpan ({eng.account_state(a)})."
             elif path == "/api/keys":
+                if not reauth: return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 act = body.get("action")
                 if act == "add":
                     baru, total = ENGINE.tambah_keys(body.get("teks"), body.get("label"))
@@ -541,11 +549,13 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     pesan = "perintah key tidak dikenal"
             elif path == "/api/wallet":
+                if not reauth: return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 s = ENGINE.store.settings
                 try:
+                    import math
                     saldo=float(body.get("wallet_balance_usd")); alert=float(body.get("cost_alert_usd"))
                     budget=float(body.get("steel_budget_usd") or 0)
-                    if saldo<0 or alert<0 or budget<0: raise ValueError
+                    if not all(math.isfinite(x) for x in (saldo,alert,budget)) or saldo<0 or alert<0 or budget<0 or saldo>1e9: raise ValueError
                 except (TypeError, ValueError):
                     return self._kirim(400, json.dumps({"pesan":"saldo Wallet tidak valid, sync ditolak"}))
                 s["wallet_balance_usd"]=saldo; s["cost_alert_usd"]=alert; s["steel_budget_usd"]=budget
@@ -554,6 +564,8 @@ class Handler(BaseHTTPRequestHandler):
                 pesan = f"Saldo Wallet tersync. Estimasi sisa kredit ${b['sisa_estimasi']:.4f}."
             elif path == "/api/aksi":
                 cmd, nama = body.get("cmd"), body.get("nama") or ""
+                if cmd in ("toggle","ganti_ip","start_all","start_ulang","hapus","reset") and not reauth:
+                    return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 pesan = {"start":lambda:ENGINE.start(nama),"stop":lambda:ENGINE.stop(nama),
                          "start_all":ENGINE.start_all,"start_ulang":ENGINE.start_ulang,
                          "stop_all":ENGINE.stop_all,"hapus":lambda:ENGINE.delete_account(nama,reauth=reauth),
@@ -562,8 +574,10 @@ class Handler(BaseHTTPRequestHandler):
                          "ganti_ip":lambda:ENGINE.ganti_ip(nama),"cek":ENGINE.cek,
                          }.get(cmd, lambda:"perintah tidak dikenal")()
             elif path == "/api/setting":
+                if not reauth: return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 pesan = apply_setting(body)
             elif path == "/api/proxy-save-test":
+                if not reauth: return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 apply_setting(body)
                 s = ENGINE.store.settings
                 kurang = eng.proxy_missing(s)
@@ -582,6 +596,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._kirim(200, json.dumps(ENGINE.export_data(), indent=1),
                     headers={"Content-Disposition":"attachment; filename=panel-steel-backup.json"})
             elif path == "/api/wd-log/export":
+                if not reauth: return self._kirim(403, json.dumps({"pesan":"password salah"}))
                 return self._kirim(200, json.dumps(list(reversed(ENGINE.store.wd_log)), indent=1),
                     headers={"Content-Disposition":"attachment; filename=panel-steel-wd-log.json"})
             elif path == "/api/import":

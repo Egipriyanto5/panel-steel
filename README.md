@@ -250,3 +250,29 @@ Key invalid (401/403) bukan habis permanen (reset manual). State backup .bak +
 restore korup + banner, schema/clamp semua jalur, CSP + onclick JSON-escaped,
 reauth repair/hapus akun/hapus key, toggle enabled + STOP persisten,
 api-check gagal tidak dicatat OK (pending dipertahankan).
+
+## Audit Yus 07:14 (fix semua)
+Canary end-to-end 1 session (reservasi tidak deadlock gate sendiri, attempts
+dikonsumsi saat session mulai, kedaluwarsa boleh diganti canary sehat baru,
+observasi 24 jam maks 1 session). Identitas canonical lowercase + dedupe
+session sama + tombstone hapus-readd (parkir/budget/enabled/WD tidak reset).
+State/gate lintas proses: save flock + merge ketat proses lain, semaphore
+slot file maks 3, stagger file, WD file lock. Stop semua persisten termasuk
+WD loop. Pending uncertain tidak hilang saat api-check/gate/stop gagal,
+pending rusak dikarantina, queue TTL. Attempt token tidak dilepas sesudah
+aksi eksternal; fetch/claim/api-check/WD/proxy standalone debit budget.
+Klik follow scope header, like scope article, shortcode case-sensitive.
+Proxy exception sesudah klik = uncertain (bukan retry IP). Snapshot proxy
+utuh + salt yang dites = yang dipakai session, rotasi maks 3/24 jam tercatat.
+UA pin profile menang atas snapshot, readback sebelum buka IG, mismatch
+(platform/mobile/touch/viewport) stop sebelum IG. Klasifikasi scope
+dialog/banner/heading saja; health ok wajib login terverifikasi. Feedback
+probe tepat 1 aksi klik pelaku ("sudah follow/like" tidak reset count),
+recheck 429/PleaseWait jadi incident+eskalasi. Import atomik + schema ketat,
+settings sensitif tidak dari file, wd_log amount XSS dibuang, account_id
+stale direset. State korup tanpa backup valid = fail-closed (tidak menimpa).
+Key 403 polos = cooldown (bukan invalid permanen), reservasi budget Steel
+per session, creditsUsed hanya field eksplisit finite. Dashboard bind
+default 127.0.0.1, reauth aksi sensitif + lockout, body validation,
+Wallet NaN/Infinity ditolak. Lock akun stale takeover atomik (rename).
+Requirements dipin; installer git pull gagal = update batal.

@@ -5,8 +5,8 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      DASHBOARD_BIND: "0.0.0.0"
+      DASHBOARD_BIND: "0.0.0.0"  # di dalam container; publish host di bawah default localhost
     volumes:
       - ./data:/app/data
     ports:
-      - "${DASHBOARD_BIND:-0.0.0.0}:${DASHBOARD_PORT:-18082}:${DASHBOARD_PORT:-18082}"
+      - "${DASHBOARD_BIND:-127.0.0.1}:${DASHBOARD_PORT:-18082}:${DASHBOARD_PORT:-18082}"

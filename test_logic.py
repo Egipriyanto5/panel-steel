@@ -360,7 +360,7 @@ class TestState(unittest.TestCase):
             # Reload dari disk: secret tetap ada lokal, setting utuh.
             store2 = eng.Store(d)
             self.assertEqual(store2.settings["steel_api_key"], "KEY-RAHASIA")
-            self.assertEqual(store2.accounts[0]["nama"], "AkunSatu")
+            self.assertEqual(store2.accounts[0]["nama"], "akunsatu")  # canonical lowercase
 
 
 
@@ -441,7 +441,7 @@ class TestImportMultipartDanBesar(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             st = eng.Store(d)
             e = eng.Engine.__new__(eng.Engine); e.store = st
-            akun = [{"nama": f"akun{i}", "sessionid": "s" * 200,
+            akun = [{"nama": f"akun{i}", "sessionid": f"s{i}"+"s"*200,
                      "cookie_token": "t" * 100, "cookie_kd": "k" * 100}
                     for i in range(1500)]
             teks = json.dumps({"app": "panel-steel", "accounts": akun})
@@ -767,7 +767,7 @@ class TestBlockerYus18(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d); a["pending_task"]={"id":9,"action":"follow","target":"x","claimed_at":time.time(),"state":"uncertain"}
             called=[]; e._api_check=lambda *x,**k:called.append(1)
-            self.assertTrue(e._satu_tugas(a,threading.Event())); self.assertEqual(called,[1]); self.assertIsNone(a["pending_task"])
+            self.assertTrue(e._satu_tugas(a,threading.Event())); self.assertEqual(called,[1]); self.assertIsNotNone(a["pending_task"])  # uncertain tidak hilang
             a.update(feedback_count=2,feedback_until=time.time()-1); e.test_proxy=lambda akun,attempts=2:(True,"1.2.3.4","")
             # health lewat jalankan palsu: monkeypatch modul tidak perlu, langsung jalur recheck dengan fn health diganti via _jalankan_steel
             orig=e._jalankan_steel; e._jalankan_steel=lambda *x,**k:{"status":"ok","info":"bersih","profile_id":"p"}
@@ -785,7 +785,14 @@ class TestBlockerYus18(unittest.TestCase):
             url="https://www.instagram.com/target/"
             def evaluate(s,x):return ["/akun1/"]
             def get_by_role(s,*a,**k):return Btn(1 if k.get("name")=="Following" else 0)
-            def locator(s,x):return Btn(0)
+            def locator(s,x):
+                outer=s
+                class Scope:
+                    first=None
+                    def __init__(q): q.first=q
+                    def get_by_role(q,*a,**k): return outer.get_by_role(*a,**k)
+                    def locator(q,x): return Btn(0)
+                return Scope()
         self.assertTrue(sb._verify_login_target(Page(),{"nama":"akun1"},"https://www.instagram.com/target/","follow")[0])
         self.assertFalse(sb._verify_login_target(Page(),{"nama":"lain"},"https://www.instagram.com/target/","follow")[0])
         self.assertTrue(sb._state_sesudah(Page(),"follow"))
@@ -803,12 +810,16 @@ class TestAudit0439(unittest.TestCase):
             self.assertIn("bukan akun sehat",e.start("akun1",manual=True))
             a["feedback_count"]=0; e._worker=lambda *x,**k:None
             self.assertIn("JALAN",e.start("akun1",manual=True))
-            self.assertIsNotNone(e._reserve_attempt(a,bypass_jeda=True))
+            tok=e._reserve_attempt(a,bypass_jeda=True); self.assertIsNotNone(tok)
+            self.assertTrue(e._gate("akun1"))  # reservasi sendiri boleh ke session (anti deadlock)
             a["last_action"]=0
-            self.assertIsNone(e._reserve_attempt(a,bypass_jeda=True))  # attempt ke-2
-            self.assertFalse(e._gate("akun1"))
+            self.assertIsNone(e._reserve_attempt(a,bypass_jeda=True))  # reservasi ke-2 ditolak
+            self.assertTrue(e._canary_consume(a))
+            a.pop("_canary_active",None)
+            self.assertFalse(e._gate("akun1"))  # sesudah 1 session observasi
             st.settings["canary_until"]=time.time()-1
-            self.assertIn("kedaluwarsa",e.start("akun1",manual=True))
+            e.stop("akun1"); a["stopped"]=False
+            self.assertIn("JALAN",e.start("akun1",manual=True))  # kedaluwarsa tidak blokir canary baru
     def test_incident_unik_bukan_kejadian(self):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d)
@@ -855,7 +866,12 @@ class TestAudit0439(unittest.TestCase):
             def is_visible(s): return True
             def click(s,timeout=0): raise RuntimeError("klik gagal")
         class P2:
-            def get_by_role(s,*a,**k): return Btn() if k.get("name")=="Follow" else type("E",(),{"count":lambda x:0,"first":None})()
+            def locator(s,x):
+                class Scope:
+                    first=None
+                    def __init__(q): q.first=q
+                    def get_by_role(q,*a,**k): return Btn() if k.get("name")=="Follow" else type("E",(),{"count":lambda x:0,"first":None})()
+                return Scope()
         acc={}
         with self.assertRaises(RuntimeError): sb._klik_follow(P2(),acc)
         self.assertTrue(acc["_click_attempted"])
@@ -874,6 +890,69 @@ class TestAudit0439(unittest.TestCase):
             e.add_account("akun1","","sessionid-baru",reauth=True)
             self.assertEqual(st.find("akun1")["sessionid"],"sessionid-baru")
             self.assertIn("reauth",e.delete_account("akun1"))
+
+
+class TestAudit0714(unittest.TestCase):
+    def _e(self,d):
+        st=eng.Store(d); e=eng.Engine.__new__(eng.Engine); e.store=st; e._ensure_runtime()
+        e.tambah_keys("steel-key-c1\nsteel-key-c2")
+        st.settings.update(proxy_on=True,proxy_host="gw.dataimpulse.com",proxy_port=823,proxy_user="u",proxy_pass="p",jeda_menit=2)
+        a=eng.new_account("Akun1"); a.update(sessionid="sessionid-123456",cookie_token="t",cookie_kd="k"); st.accounts=[a]; st.save(); return e,st,a
+    def test_identitas_canonical_tombstone_session_dobel(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); a.update(feedback_count=2,feedback_until=time.time()+3600,attempt_history=[time.time()],enabled=False); st.save()
+            self.assertIs(st.find("AKUN1"),a)
+            with self.assertRaises(ValueError): e.add_account("akun2","","sessionid-123456",reauth=True)
+            self.assertIn("dihapus",e.delete_account("AKUN1",reauth=True))
+            b=e.add_account("aKuN1","","sessionid-baru-999",reauth=True)
+            self.assertEqual(b["feedback_count"],2); self.assertFalse(b["enabled"]); self.assertEqual(len(b["attempt_history"]),1)
+    def test_import_atomik_sensitif_xss_wd(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); st.settings.update(wd_auto=False,wallet_balance_usd=5)
+            e.import_data(json.dumps({"settings":{"wd_auto":True,"wallet_balance_usd":999,"circuit_until":0},
+              "accounts":[{"nama":"AKUN1","sessionid":"sessionid-123456"}],
+              "wd_log":[{"amount":"<script>","account":"x","status":"submitted","message":"<b>"}]}))
+            self.assertFalse(st.settings["wd_auto"]); self.assertEqual(st.settings["wallet_balance_usd"],5)
+            self.assertEqual(st.wd_log,[])  # amount jahat dibuang
+            self.assertEqual(len(st.accounts),1)
+    def test_state_korup_tanpa_backup_fail_closed(self):
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d,"state.json"),"w").write("{rusak")
+            st=eng.Store(d); self.assertTrue(st.state_corrupt_no_backup)
+            self.assertFalse(st.save()); self.assertFalse(os.path.exists(os.path.join(d,"state.json")))
+    def test_canary_end2end_satu_session(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); st.settings.update(circuit_until=time.time()+3600,canary_nama="akun1",canary_until=time.time()+3600)
+            e.test_proxy=lambda akun,attempts=2:(True,"1.2.3.4","")
+            n=[0]
+            def fn(k): n[0]+=1; return {"status":"ok","info":"klik follow","profile_id":"p","cost_usd":0}
+            tok=e._reserve_attempt(a,bypass_jeda=True); self.assertIsNotNone(tok)
+            h=e._jalankan_steel(a,"follow",fn,attempt_token=tok)
+            self.assertEqual(h["status"],"ok"); self.assertEqual(n[0],1); self.assertEqual(st.settings["canary_attempts"],1)
+            self.assertFalse(e._gate("akun1"))
+    def test_stop_all_wd_dan_shortcode_case(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); a["balance"]=1; e.stop_all()
+            self.assertTrue(st.settings["fleet_stopped"]); self.assertEqual(e._withdraw(a)["status"],"skip")
+            import steel_browser as sb
+            class Page:
+                url="https://www.instagram.com/p/AbC/"
+                def evaluate(s,x): return ["/akun1/"]
+            self.assertTrue(sb._verify_login_target(Page(),{"nama":"akun1"},"https://www.instagram.com/p/AbC/","like")[0])
+            self.assertFalse(sb._verify_login_target(Page(),{"nama":"akun1"},"https://www.instagram.com/p/abc/","like")[0])
+    def test_403_bukan_invalid_dan_credits_ketat(self):
+        self.assertEqual(eng.classify_key_error("403 Forbidden"),"cooldown")
+        self.assertEqual(eng.classify_key_error("401 invalid api key"),"invalid")
+        import steel_browser as sb
+        self.assertIsNone(sb._credits({"x":{"creditsUsed":5}}))
+        self.assertIsNone(sb._credits({"creditsUsed":float("nan")}))
+        self.assertEqual(sb._credits({"creditsUsed":0.01}),0.01)
+    def test_pending_rusak_karantina_dan_queue_ttl(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); a["pending_task"]={"id":1,"action":"follow","target":"x","claimed_at":0,"state":"claimed"}
+            a["queue"]=[1,2]; a["queue_at"]={"1":time.time()}; st.save()
+            st2=eng.Store(d); self.assertIsNone(st2.accounts[0]["pending_task"]); self.assertGreater(st2.accounts[0]["rest_until"],time.time())
+            e._prune_queue(a); self.assertEqual(a["queue"],[1])
 
 
 if __name__=="__main__": unittest.main(verbosity=1)
