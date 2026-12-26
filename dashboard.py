@@ -513,6 +513,10 @@ def apply_setting(body):
         raise ValueError("Setting proxy tidak disimpan: " + err_proxy)
     ENGINE.store.settings = baru
     ENGINE.pr.settings = baru
+    if not baru.get("proxy_on"):
+        # Proxy dimatikan: sisa istirahat PROXY GAGAL lama semua
+        # akun dibersihkan + worker yang tidur bangun (wake_check).
+        ENGINE.bersihkan_sisa_proxy_semua(simpan=False)
     ENGINE.store.save()
     ENGINE.refresh_semaphore()
     perlu = -(-eng.clamp_paralel(baru.get("paralel")) // eng.STEEL_PER_KEY)

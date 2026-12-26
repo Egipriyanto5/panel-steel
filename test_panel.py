@@ -1297,6 +1297,90 @@ def test_splash_proxy_lambat_retry_ip_baru():
         sb._tunggu_siap(page, "follow") == "ok")
 
 
+def test_sisa_istirahat_proxy_lama_bangun():
+    # Load state lama proxy MATI: sisa PROXY GAGAL clear sejak load,
+    # jeda non-proxy (429) tetap dihormati.
+    tmp = tempfile.mkdtemp()
+    st0 = eng.Store(tmp)
+    st0.settings.update(proxy_on=False, migrasi_proxy_opsional=True)
+    a0 = eng.new_account("akun_proxy_lama")
+    a0.update(proxy_until=time.time() + 9999, proxy_info="tunnel",
+              proxy_cek_ok=False, proxy_cek_time=int(time.time()),
+              proxy_cek_error="tunnel proxy gagal", proxy_ip="1.2.3.4",
+              rest_until=time.time() + 9999,
+              rest_info="proxy gagal sesudah retry ganti IP, jeda 20 menit")
+    b0 = eng.new_account("akun_429")
+    b0.update(rest_until=time.time() + 9999,
+              rest_info="429 Too Many Requests (bukan suspend)")
+    c0 = eng.new_account("akun_tanpa_proxy")
+    c0.update(rest_until=time.time() + 9999,
+              rest_info="koneksi IG gagal tanpa proxy, jeda 10 menit")
+    st0.accounts = [a0, b0, c0]
+    st0.save()
+    st1 = eng.Store(tmp)
+    a1, b1, c1 = st1.accounts
+    cek("load proxy mati: sisa istirahat PROXY GAGAL lama clear",
+        a1["rest_until"] == 0 and a1["rest_info"] == ""
+        and a1["proxy_until"] == 0 and a1["proxy_cek_ok"] is None
+        and a1["proxy_cek_error"] == "" and a1["proxy_ip"] == "")
+    cek("load proxy mati: jeda 429 + koneksi tanpa proxy tetap",
+        b1["rest_until"] > time.time()
+        and c1["rest_until"] > time.time())
+    # Worker sedang tidur istirahat proxy, proxy dimatikan di tengah:
+    # bangun <5 detik dan ambil tugas, tidak menunggu sisa jeda.
+    e, store = buat_engine()
+    a = e.add_account("akun_bangun", '[{"name":"token","value":"t"},'
+                      '{"name":"kd","value":"k"}]', "123%3Adummy")
+    a["account_id"] = 1
+    a.update(proxy_until=time.time() + 9999, proxy_cek_ok=False,
+             proxy_cek_error="tunnel proxy gagal",
+             rest_until=time.time() + 9999,
+             rest_info="proxy gagal sesudah retry ganti IP, jeda 20 menit")
+    ambil = {"n": 0}
+    e.pr.fetch_tasks = lambda akun, larang: ambil.__setitem__(
+        "n", ambil["n"] + 1) or []
+    store.settings["jeda_cek_kosong_detik"] = 60
+    e.start("akun_bangun")
+    time.sleep(0.4)
+    cek("worker tidur istirahat proxy saat proxy masih nyala",
+        ambil["n"] == 0
+        and e.public_status()["accounts"][0]["proxy_gagal"] is True)
+    store.settings["proxy_on"] = False
+    n = e.bersihkan_sisa_proxy_semua()
+    batas = time.time() + 5
+    while ambil["n"] == 0 and time.time() < batas:
+        time.sleep(0.1)
+    st = e.public_status()["accounts"][0]
+    cek("proxy dimatikan: worker bangun + ambil tugas tanpa proxy",
+        n == 1 and ambil["n"] >= 1 and a["rest_until"] == 0)
+    cek("proxy mati: kartu tidak PROXY GAGAL, sisa istirahat 0",
+        st["proxy_gagal"] is False and st["rest_sisa_detik"] == 0
+        and st["proxy_cek_error"] == "" and st["proxy_on"] is False)
+    e.stop("akun_bangun")
+    # Start langsung saat proxy mati juga clear (tidak tidur dulu)
+    e2, store2 = buat_engine()
+    store2.settings["proxy_on"] = False
+    a2 = e2.add_account("akun_start", '[{"name":"token","value":"t"},'
+                        '{"name":"kd","value":"k"}]', "123%3Adummy")
+    a2["account_id"] = 1
+    a2.update(rest_until=time.time() + 9999,
+              rest_info="proxy wajib NYALA (Setting > Proxy rotate)")
+    ambil2 = {"n": 0}
+    e2.pr.fetch_tasks = lambda akun, larang: ambil2.__setitem__(
+        "n", ambil2["n"] + 1) or []
+    store2.settings["jeda_cek_kosong_detik"] = 60
+    e2.start("akun_start")
+    batas = time.time() + 5
+    while ambil2["n"] == 0 and time.time() < batas:
+        time.sleep(0.1)
+    cek("start proxy mati: sisa proxy wajib lama clear, langsung jalan",
+        ambil2["n"] >= 1 and a2["rest_until"] == 0)
+    e2.stop("akun_start")
+    dash = (pathlib.Path(__file__).parent / "dashboard.py").read_text()
+    cek("dashboard simpan proxy mati ikut clear sisa proxy",
+        "bersihkan_sisa_proxy_semua" in dash)
+
+
 if __name__ == "__main__":
     test_retry_sebelum_klik()
     test_timeout_habis()
@@ -1326,4 +1410,5 @@ if __name__ == "__main__":
     test_fix_egi_proxy_dan_pacing()
     test_stagger_countdown_wake()
     test_splash_proxy_lambat_retry_ip_baru()
+    test_sisa_istirahat_proxy_lama_bangun()
     print(f"\n{LULUS} test lulus, 0 gagal.")

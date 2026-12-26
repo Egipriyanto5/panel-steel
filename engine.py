@@ -421,6 +421,39 @@ BLOCK_PENUH_DETIK = 600             # SLOTS_TAKEN/TASK_IN_PROGRESS
 BLOCK_GONE_DETIK = 7 * 86400        # target IG_ACCOUNT_GONE
 START_BACKOFF = (60, 120, 300, 600) # Too many requests pr.social
 PROXY_JEDA_DETIK = 20 * 60          # proxy gagal -> jeda akun
+
+
+def istirahat_proxy(a):
+    """True kalau rest_until akun ini sisa jeda PROXY GAGAL lama.
+
+    Bukan jeda lain: 429/please wait/MACET/koneksi IG tanpa proxy
+    tetap dihormati walau proxy mati."""
+    info = str(a.get("rest_info") or "").strip().lower()
+    if "tanpa proxy" in info:
+        return False
+    return info.startswith("proxy") or "proxy gagal" in info \
+        or "proxy wajib" in info
+
+
+def bersihkan_sisa_proxy(a):
+    """Bersihkan sisa jeda/label PROXY GAGAL lama. True kalau berubah.
+
+    Dipanggil saat proxy MATI: istirahat proxy lama tidak boleh
+    menahan akun (worker tidur di gerbang rest_until sebelum sempat
+    cek proxy, jadi clear di cek_proxy_akun saja tidak pernah
+    tercapai). Jeda non-proxy (429/MACET/dll) tidak disentuh."""
+    berubah = False
+    for k, v in (("proxy_until", 0), ("proxy_info", ""),
+                 ("proxy_cek_ok", None), ("proxy_cek_time", 0),
+                 ("proxy_cek_error", ""), ("proxy_ip", "")):
+        if a.get(k) != v:
+            a[k] = v
+            berubah = True
+    if istirahat_proxy(a) and (a.get("rest_until") or a.get("rest_info")):
+        a["rest_until"] = 0
+        a["rest_info"] = ""
+        berubah = True
+    return berubah
 MACET_BATAS = 3                     # MACET beruntun -> jeda akun
 MACET_JEDA_DETIK = 30 * 60
 CIRCUIT_BATAS = 20                  # error start beruntun -> pause global
@@ -984,6 +1017,11 @@ class Store:
             if a.get("suspend_recheck_at") and not a.get("suspend_parked"):
                 a["suspend_parked"] = True  # parkir lama tetap parkir
             normalize_account(a)
+            if not self.settings.get("proxy_on"):
+                # Proxy mati (termasuk hasil migrasi): sisa istirahat
+                # PROXY GAGAL lama dibersihkan sejak load, akun
+                # langsung bangun, label kartu tidak PROXY GAGAL.
+                bersihkan_sisa_proxy(a)
         self.wd_log = list(data.get("wd_log") or [])[-500:]
         self.events = list(data.get("events") or [])[-int(self.settings.get("batas_log") or 2000):]
         bl = data.get("global_blacklist") or {}
@@ -1222,11 +1260,29 @@ class Engine:
         self.key_lock = threading.Lock()
         self.key_load = {}
         self.wd_lock = threading.Lock()
+        self.bersihkan_sisa_proxy_semua()
         if wd_loop:
             threading.Thread(target=self._wd_loop, daemon=True).start()
             threading.Thread(target=self._unfollow_loop, daemon=True).start()
             if self.store.settings.get("auto_start"):
                 threading.Timer(2, self._auto_start).start()
+
+    def bersihkan_sisa_proxy_semua(self, simpan=True):
+        """Proxy MATI: clear sisa istirahat/label proxy semua akun.
+
+        Return jumlah akun yang dibersihkan. Worker yang sedang
+        tidur istirahat proxy bangun lewat wake_check di _worker
+        (poll 0,5 detik), tidak menunggu sisa jeda habis."""
+        if self.store.settings.get("proxy_on"):
+            return 0
+        n = sum(1 for a in self.store.accounts
+                if bersihkan_sisa_proxy(a))
+        if n and simpan:
+            self.store.save()
+            self.store.log(
+                f"Proxy MATI: sisa istirahat PROXY GAGAL lama "
+                f"{n} akun dibersihkan, akun bangun tanpa proxy.")
+        return n
 
     def refresh_semaphore(self):
         # Semaphore baru hanya untuk aksi berikutnya; yang sedang jalan
@@ -1275,6 +1331,7 @@ class Engine:
         self.store.settings["steel_wallet_last"] = wallet
         self.store.settings["steel_wallet_baseline"] = baseline
         self.pr.settings = self.store.settings
+        self.bersihkan_sisa_proxy_semua(simpan=False)
         self.store.save()
         self.refresh_semaphore()
         return "Setting dikembalikan ke bawaan (API key/password proxy tetap)."
@@ -1331,6 +1388,9 @@ class Engine:
                 any(n != nama for n in self.running):
             return (f"[{nama}] mode Satu akun: akun lain sedang jalan, "
                     "stop dulu atau ganti mode di Setting.")
+        if not self.store.settings.get("proxy_on") and \
+                bersihkan_sisa_proxy(a):
+            self.store.save()
         kurang = proxy_missing(self.store.settings)
         if kurang:
             return "Proxy nyala tapi belum lengkap: " + ", ".join(kurang) + " (atau matikan proxy di Setting)"
@@ -1409,7 +1469,7 @@ class Engine:
         a["proxy_cek_ok"] = None
         a["proxy_cek_error"] = ""
         a["proxy_ip"] = ""
-        if (a.get("rest_info") or "").startswith("proxy"):
+        if istirahat_proxy(a):
             a["rest_until"] = 0
             a["rest_info"] = ""
         self.store.save()
@@ -1649,6 +1709,9 @@ class Engine:
             if baru + ganti == 0:
                 raise ValueError(
                     "tidak ada akun valid di file (butuh nama/username)")
+            if not self.store.settings.get("proxy_on"):
+                for a in self.store.accounts:
+                    bersihkan_sisa_proxy(a)
             self.store.save()
         self.refresh_semaphore()
         self.store.log(f"Import selesai: {baru} baru, {ganti} diganti.")
@@ -1806,14 +1869,26 @@ class Engine:
         return not stop.wait(max(0, detik))
 
     def _sleep_countdown(self, nama, status, info, detik, stop,
-                         target="-"):
+                         target="-", wake_check=None):
         """Tidur dengan wake_at: dashboard hitung mundur live dari
         wake_at, bukan teks statis "mulai dalam 2 detik" yang tidak
-        pernah berubah. Bangun tepat waktu / langsung saat STOP."""
+        pernah berubah. Bangun tepat waktu / langsung saat STOP /
+        saat wake_check True (mis. proxy dimatikan di tengah
+        istirahat PROXY GAGAL lama)."""
         detik = max(0, float(detik or 0))
         self._set_status(nama, status, info, target,
                          wake_at=time.time() + detik)
-        ok = self._sleep(detik, stop)
+        if wake_check is None:
+            ok = self._sleep(detik, stop)
+        else:
+            batas = time.time() + detik
+            ok = True
+            while time.time() < batas:
+                if stop.wait(min(0.5, batas - time.time())):
+                    ok = False
+                    break
+                if wake_check():
+                    break
         if ok:
             # Bersihkan teks countdown basi begitu bangun, walau
             # langkah berikutnya (fetch/proxy) lama.
@@ -1966,6 +2041,14 @@ class Engine:
                     return
             while not stop.is_set():
                 s = self.store.settings
+                if not s.get("proxy_on") and bersihkan_sisa_proxy(a):
+                    # Sisa istirahat PROXY GAGAL lama: bangun sekarang,
+                    # jangan tidur di gerbang rest_until (clear di
+                    # cek proxy tidak akan pernah tercapai).
+                    self.store.save()
+                    self._set_status(nama, "jalan",
+                                     "proxy mati, istirahat proxy lama "
+                                     "dibersihkan, lanjut tanpa proxy")
                 now = time.time()
                 if a.get("suspend_parked"):
                     self._set_status(nama, "SUSPEND",
@@ -1998,7 +2081,12 @@ class Engine:
                 if (a.get("rest_until") or 0) > now:
                     if not self._sleep_countdown(
                             nama, "istirahat", a.get("rest_info") or "",
-                            min(60, a["rest_until"] - now), stop):
+                            min(60, a["rest_until"] - now), stop,
+                            wake_check=lambda: (
+                                (a.get("rest_until") or 0) <= time.time()
+                                or (not self.store.settings.get(
+                                        "proxy_on")
+                                    and istirahat_proxy(a)))):
                         break
                     continue
                 if a.get("sesi_mati"):
@@ -2205,13 +2293,7 @@ class Engine:
         if not s.get("proxy_on"):
             # Proxy mati = mode tanpa proxy, bukan gagal. Bersihkan
             # sisa jeda/label PROXY GAGAL lama supaya akun jalan.
-            if a.get("proxy_until") or a.get("proxy_cek_ok") is False:
-                a.update(proxy_until=0, proxy_info="",
-                         proxy_cek_ok=None, proxy_cek_error="",
-                         proxy_ip="")
-                if (a.get("rest_info") or "").startswith("proxy"):
-                    a["rest_until"] = 0
-                    a["rest_info"] = ""
+            if bersihkan_sisa_proxy(a):
                 self.store.save()
             return True
         if (not paksa and a.get("proxy_cek_ok")
@@ -2249,7 +2331,7 @@ class Engine:
         a.update(proxy_cek_ok=True, proxy_cek_time=int(now),
                  proxy_cek_error="", proxy_ip=ip[:45],
                  _proxy_cek_salt=a.get("proxy_salt") or 0)
-        if (a.get("rest_info") or "").startswith("proxy"):
+        if istirahat_proxy(a):
             a["rest_until"] = 0
             a["rest_info"] = ""
         a["proxy_until"] = 0
@@ -2262,6 +2344,7 @@ class Engine:
     def cek_proxy(self, nama=""):
         """Aksi dashboard: cek proxy 1 akun / semua akun."""
         if not self.store.settings.get("proxy_on"):
+            self.bersihkan_sisa_proxy_semua()
             return ("Proxy MATI (mode tanpa proxy) — tidak ada yang "
                     "dicek, akun tidak dijeda. Nyalakan di Setting "
                     "kalau mau pakai proxy lagi.")
@@ -2723,16 +2806,24 @@ class Engine:
                 "jam_ini": len([t for t in clean_history(
                     a.get("history"), now) if now - t < 3600]),
                 "feedback_until": a.get("feedback_until") or 0,
-                "rest_until": a.get("rest_until") or 0,
+                "rest_until": 0 if (
+                    not self.store.settings.get("proxy_on")
+                    and istirahat_proxy(a))
+                    else a.get("rest_until") or 0,
                 "profile_set": bool(a.get("steel_profile_id")),
                 "proxy_on": bool(self.store.settings.get("proxy_on")),
-                "proxy_cek_ok": a.get("proxy_cek_ok"),
-                "proxy_cek_time": a.get("proxy_cek_time") or 0,
-                "proxy_cek_error": a.get("proxy_cek_error") or "",
-                "proxy_ip": a.get("proxy_ip") or "",
+                "proxy_cek_ok": a.get("proxy_cek_ok")
+                    if self.store.settings.get("proxy_on") else None,
+                "proxy_cek_time": (a.get("proxy_cek_time") or 0)
+                    if self.store.settings.get("proxy_on") else 0,
+                "proxy_cek_error": (a.get("proxy_cek_error") or "")
+                    if self.store.settings.get("proxy_on") else "",
+                "proxy_ip": (a.get("proxy_ip") or "")
+                    if self.store.settings.get("proxy_on") else "",
                 "proxy_gagal": bool(
-                    (a.get("proxy_until") or 0) > now
-                    or a.get("proxy_cek_ok") is False),
+                    self.store.settings.get("proxy_on") and (
+                        (a.get("proxy_until") or 0) > now
+                        or a.get("proxy_cek_ok") is False)),
                 "steel_sessions": a.get("steel_sessions") or 0,
                 "steel_last_session_id": a.get(
                     "steel_last_session_id") or "",
@@ -2759,7 +2850,10 @@ class Engine:
                      and now - x.get("t", 0) < 86400]),
                 "rest_sisa_detik": max(
                     0, int(max(a.get("feedback_until") or 0,
-                               a.get("rest_until") or 0) - now)),
+                               0 if (not self.store.settings.get(
+                                        "proxy_on")
+                                     and istirahat_proxy(a))
+                               else a.get("rest_until") or 0) - now)),
                 "kuota": round(kuota_sekarang(
                     a, self.store.settings, now), 2)
                     if self.store.settings.get("kuota_aktif") else None,
