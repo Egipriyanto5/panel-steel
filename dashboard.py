@@ -127,7 +127,7 @@ function kartu(a){
  <div class="status">Target ${esc(a.target)} · jam ini ${a.jam_ini}/${data.settings.max_jam}</div>
  <div>Tugas 24 jam ${a.hari_ini}/${max} (${Math.round(pct)}%)</div>
  <div class="bar"><i style="width:${pct}%"></i></div>
- <div class="boxes"><div class="box"><div class="k">Antrean Q</div><b>${a.queue}</b></div>
+ <div class="boxes"><div class="box"><div class="k">Q review</div><b>${a.queue}</b></div>
  <div class="box"><div class="k">Sisa target</div><b>${Math.max(0,max-a.hari_ini)}</b></div>
  <div class="box"><div class="k">Disetujui</div><b>${a.approved>=0?a.approved:"-"}</b></div>
  <div class="box"><div class="k">Penghasilan hari ini</div><b>$${(a.earn_today||0).toFixed(4)}</b></div>

@@ -54,7 +54,7 @@ panel) — sekarang ditangani retry + log jelas, bukan macet diam.
   total** (worker berhenti, tidak auto-restart, tidak ikut
   Jalankan Semua), recheck manual saja.
   429 bukan suspend (istirahat 6 jam).
-- Hanya tugas sisa (`left`) > 500, follow+like reward tertinggi.
+- Hanya tugas sisa (`left`) > 500, follow+like reward tertinggi; cari s.d. 25 halaman (cache 45 dtk antar akun) kalau halaman awal habis. Kartu **Q review** = submitted nunggu review (kedaluwarsa 2 jam), bukan antrean belum dikerjakan.
 - **Auto WD** > $0.10 ke wallet USDT BEP20 terdaftar di pr.social;
   intent disimpan sebelum POST, status unknown tidak di-submit ulang.
 - State `data/state.json` tulis atomik (tmp+rename) + backup `.bak`.

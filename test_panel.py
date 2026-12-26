@@ -744,9 +744,10 @@ def test_pending_penuh_cap_lanjut():
                     "clicked": True, "uncertain": True, "time": now - 9999}
     a["claimed"] = [888]
     eng.normalize_account(a, now)
-    cek("pending lama clear + uncertain/claimed diblokir berjangka",
+    cek("pending lama clear + uncertain diblokir, claimed tidak "
+        "diblokir ulang tiap restart",
         a["pending"] is None and a["claimed"] == []
-        and 999 in e._terlarang(a) and 888 in e._terlarang(a))
+        and 999 in e._terlarang(a) and 888 not in e._terlarang(a))
     # semua tugas penuh ronde 1 -> fetch lagi tugas lain; gagal
     # sebelum klik tidak kena cap/jeda, pending tidak nyangkut
     tugas = {
@@ -1886,6 +1887,66 @@ def test_stuck_cek_tugas_blokir_akun_lain():
     e.stop_all()
 
 
+def test_antrean_q_basi_dan_cari_tugas_dalam():
+    # Regresi 26 Des: Q 16-18 tapi follow 0, status tidak ada
+    # tugas >500. Q basi harus kedaluwarsa, claimed/queue lama
+    # tidak diblokir ulang tiap restart, dan fetch cari >9 halaman.
+    now = time.time()
+    a = eng.new_account("akun_q")
+    a["queue"] = [1, 2, 3]
+    a["queue_ts"] = {"1": now - 3 * 3600, "2": now - 60}
+    eng.normalize_account(a, now)
+    cek("Q review >2 jam dibuang, yang segar tetap",
+        a["queue"] == [2, 3])
+    eng.normalize_account(a, now + 3 * 3600)
+    cek("Q legacy tanpa ts ikut kedaluwarsa, tidak hidup selamanya",
+        a["queue"] == [])
+    a["claimed"] = [777]
+    a["queue"] = [778]
+    a["queue_ts"] = {"778": now}
+    eng.normalize_account(a, now)
+    cek("restart tidak memperpanjang blokir claimed/queue",
+        777 not in eng.blocked_ids(a, now)
+        and 778 not in eng.blocked_ids(a, now))
+    # Halaman 1-12 semua left<=500 / terlarang, halaman 13 bersih.
+    pr = eng.PrClient(dict(eng.DEFAULT_SETTINGS, jenis_tugas="follow"))
+    panggilan = []
+    def fake_get(akun, path, referer="/tasks"):
+        panggilan.append(path)
+        page = int(path.split("p=")[1].split("&")[0])
+        if page < 13:
+            rows = [{"id": page * 10 + i, "target": f"t{page}_{i}",
+                     "left": 100, "reward": 1} for i in range(3)]
+        elif page == 13:
+            rows = [{"id": 9999, "target": "target_bersih",
+                     "left": 900, "reward": 1}]
+        else:
+            rows = []
+        return {"list": {"rows": rows}}
+    pr._get = fake_get
+    hasil = pr.fetch_tasks({"nama": "akun_q"}, set())
+    cek("fetch cari tugas bersih lewat 9 halaman",
+        [t["row"]["id"] for t in hasil] == [9999]
+        and pr.last_fetch_info["halaman"] == 13)
+    n = len(panggilan)
+    hasil2 = pr.fetch_tasks({"nama": "akun_q2"}, set())
+    cek("halaman tugas di-cache antar akun, tidak fetch ulang",
+        [t["row"]["id"] for t in hasil2] == [9999]
+        and len(panggilan) == n)
+    # Halaman mengulang id sama: berhenti, tidak muter 25 halaman.
+    pr2 = eng.PrClient(dict(eng.DEFAULT_SETTINGS, jenis_tugas="follow"))
+    hitung = {"n": 0}
+    def fake_get_ulang(akun, path, referer="/tasks"):
+        hitung["n"] += 1
+        return {"list": {"rows": [
+            {"id": 5, "target": "sama", "left": 100, "reward": 1}]}}
+    pr2._get = fake_get_ulang
+    cek("halaman mengulang berhenti + alasan left<=500 tercatat",
+        pr2.fetch_tasks({"nama": "x"}, set()) == []
+        and hitung["n"] == 2
+        and pr2.last_fetch_info["left_kecil"] == 1)
+
+
 if __name__ == "__main__":
     test_retry_sebelum_klik()
     test_timeout_habis()
@@ -1922,4 +1983,5 @@ if __name__ == "__main__":
     test_playwright_satu_thread_force_release()
     test_full_cookie_ig_profile_tetap_tanpa_reinject()
     test_stuck_cek_tugas_blokir_akun_lain()
+    test_antrean_q_basi_dan_cari_tugas_dalam()
     print(f"\n{LULUS} test lulus, 0 gagal.")

@@ -257,7 +257,14 @@ def pilih_unfollow(a, settings, now=None):
     return out
 
 MIN_LEFT = 500
-MAX_TASK_PAGE = 9
+# 9 halaman pertama sering habis oleh tugas left<=500 / sudah
+# dikerjakan akun ini (Q 16-18 tapi follow 0, 26 Des): cari lebih
+# dalam sampai ketemu tugas bersih, berhenti kalau halaman
+# mengulang / kosong. Daftar per halaman di-cache sebentar di
+# PrClient supaya 22 akun tidak fetch halaman sama berulang.
+MAX_TASK_PAGE = 25
+TASK_PAGE_CACHE_DETIK = 45
+QUEUE_TTL_DETIK = 2 * 3600   # Q = submitted nunggu review ~1 jam
 SUBMIT_GAP = 5.0
 WD_MIN = 0.10
 STAGGER_DETIK = 15
@@ -551,8 +558,34 @@ def clear_pending_lama(a, now=None):
     return pend
 
 
+def prune_queue(a, now=None):
+    """Q = tugas submitted nunggu review, BUKAN antrean belum
+    dikerjakan. Entri >2 jam dibuang supaya angka Q tidak basi
+    numpuk 16-18 selamanya padahal follow hari ini 0 (26 Des).
+    Entri lama tanpa timestamp distempel sekali, sesudah itu
+    ikut kedaluwarsa normal (tidak hidup lagi tiap restart)."""
+    now = time.time() if now is None else now
+    ts = a.get("queue_ts")
+    if not isinstance(ts, dict):
+        ts = {}
+    sisa, ts_baru = [], {}
+    for tid in a.get("queue") or []:
+        try:
+            t = float(ts.get(str(tid)) or 0)
+        except (TypeError, ValueError):
+            t = 0
+        if not t or t > now:
+            t = now
+        if now - t < QUEUE_TTL_DETIK and tid not in sisa:
+            sisa.append(tid)
+            ts_baru[str(tid)] = t
+    a["queue"] = sisa[-100:]
+    a["queue_ts"] = {str(t): ts_baru[str(t)] for t in a["queue"]}
+    return a["queue"]
+
+
 def normalize_account(a, now=None):
-    """Migrasi state lama: pending/claimed awet -> blokir berjangka."""
+    """Migrasi state lama: pending awet -> blokir berjangka."""
     now = time.time() if now is None else now
     # Full cookie IG tersimpan: bersihkan ke format Playwright,
     # sessionid ikut dari cookie itu kalau field lama kosong.
@@ -568,10 +601,13 @@ def normalize_account(a, now=None):
         a["ig_cookie_profiles"] = {}
     a["history"] = clean_history(a.get("history"), now)
     blocked_ids(a, now)
-    for tid in list(a.get("claimed") or []) + list(a.get("queue") or []):
-        block_task(a, tid, BLOCK_CLAIMED_DETIK, now)
+    # JANGAN blokir ulang claimed/queue tiap load/restart: blokir
+    # aslinya sudah tercatat berjangka di blocked_tasks saat
+    # claim/sukses. Blokir ulang memperpanjang 2 jam terus tiap
+    # panel update/restart (sering 26 Des) sampai daftar tugas
+    # habis dan follow 0. Claimed lama dibuang, Q diprune TTL.
     a["claimed"] = []
-    a["queue"] = list(a.get("queue") or [])[-100:]
+    prune_queue(a, now)
     return clear_pending_lama(a, now)
 
 
@@ -1287,7 +1323,8 @@ def new_account(nama):
             "ig_cookie_profiles": {}, "cookie_door": "new",
             "cookie_token": "", "cookie_kd": "", "account_id": 0,
             "steel_profile_id": "", "steel_profiles": {}, "proxy_salt": 0, "ua": "",
-            "history": [], "queue": [], "claimed": [], "pending": None,
+            "history": [], "queue": [], "queue_ts": {},
+            "claimed": [], "pending": None,
             "blocked_tasks": {},
             "balance": -1, "balance_time": 0, "approved": -1,
             "sesi_mati": False, "feedback_until": 0, "feedback_count": 0,
@@ -1314,6 +1351,13 @@ class PrClient:
         # jadi 22 worker tidak hammer bersamaan. None = tanpa pacing
         # (test unit klien saja).
         self.pacing = None
+        # Cache halaman daftar tugas (45 dtk, bersama semua akun):
+        # pencarian dalam s.d. 25 halaman x 22 akun tidak fetch
+        # halaman yang sama berulang-ulang. Filter terlarang/left
+        # tetap per akun sesudahnya; claim tetap dicek server.
+        self._task_cache = {}
+        self._task_cache_lock = threading.Lock()
+        self.last_fetch_info = {}
 
     @property
     def base(self):
@@ -1372,8 +1416,38 @@ class PrClient:
             a["approved"] = stats["approved"]
         return a["account_id"]
 
+    def _task_rows(self, a, action, page):
+        kunci = (action, page)
+        now = time.time()
+        with self._task_cache_lock:
+            entri = self._task_cache.get(kunci)
+            if entri and now - entri[0] < TASK_PAGE_CACHE_DETIK:
+                return list(entri[1])
+        r = self._get(
+            a, f"/api/cabinet/tasks/list?sort=reward&p={page}"
+               f"&net=instagram&action={action}")
+        rows = ((r.get("list") or {}).get("rows")) or []
+        if not isinstance(rows, list):
+            rows = []
+        rows = [x for x in rows if isinstance(x, dict)]
+        with self._task_cache_lock:
+            self._task_cache[kunci] = (now, list(rows))
+        return rows
+
     def fetch_tasks(self, a, terlarang):
+        """Tugas bersih left>500, cari dalam s.d. MAX_TASK_PAGE.
+
+        Dulu berhenti di 9 halaman: halaman awal habis oleh tugas
+        left<=500 / sudah dikerjakan akun ini, akun muter "tidak
+        ada tugas tersisa >500" dan follow 0 walau Q numpuk.
+        Sekarang lanjut halaman berikutnya selama masih ada baris
+        BARU (id belum terlihat); halaman mengulang/kosong = stop.
+        Alasan kosong dicatat di last_fetch_info buat status kartu.
+        """
         follow, like, gagal, bersih = [], [], None, []
+        terlihat = set()
+        info = {"halaman": 0, "baris": 0, "left_kecil": 0,
+                "terlarang": 0, "target_invalid": 0}
         for page in range(1, MAX_TASK_PAGE + 1):
             baru = 0
             jenis = self.settings.get("jenis_tugas") or "semua"
@@ -1381,31 +1455,42 @@ class PrClient:
                         if jenis == "semua" or jenis == x[0]]
             for action, acc in pasangan:
                 try:
-                    r = self._get(
-                        a, f"/api/cabinet/tasks/list?sort=reward&p={page}"
-                           f"&net=instagram&action={action}")
-                    rows = ((r.get("list") or {}).get("rows")) or []
-                    if not isinstance(rows, list):
-                        rows = []
-                    rows = [x for x in rows if isinstance(x, dict)]
-                    baru += len(rows)
+                    rows = self._task_rows(a, action, page)
+                    for row in rows:
+                        rid = row.get("id")
+                        if rid is not None and rid not in terlihat:
+                            terlihat.add(rid)
+                            baru += 1
                     acc.extend(rows)
                 except Exception as e:
                     gagal = gagal or e
+            info["halaman"] = page
             bersih = []
+            info.update(baris=0, left_kecil=0, terlarang=0,
+                        target_invalid=0)
             for t in merge_tasks(follow, like):
                 row = t["row"]
-                if row.get("id") in terlarang or not left_ok(row):
+                info["baris"] += 1
+                if row.get("id") in terlarang:
+                    info["terlarang"] += 1
+                    continue
+                if not left_ok(row):
+                    info["left_kecil"] += 1
                     continue
                 if t["action"] == "like" and not parse_like_target(row):
+                    info["target_invalid"] += 1
                     continue
                 if t["action"] == "follow" and not follow_target(row):
+                    info["target_invalid"] += 1
                     continue
                 bersih.append(t)
-            if len(bersih) >= 5 or baru == 0:
-                if not bersih and gagal and not (follow or like):
-                    raise gagal
-                return bersih
+            # Lewat 9 halaman cukup 1 tugas bersih: jangan fetch
+            # terus cuma buat mengumpulkan 5 alternatif.
+            if len(bersih) >= 5 or baru == 0 or (bersih and page >= 9):
+                break
+        self.last_fetch_info = info
+        if not bersih and gagal and not (follow or like):
+            raise gagal
         return bersih
 
     def fetch_wallet(self, a):
@@ -2314,7 +2399,9 @@ class Engine:
         # Hanya blokir berjangka + pending aktif + inflight + tugas
         # penuh global. claimed/queue lama TIDAK lagi melarang selamanya.
         now = time.time()
+        prune_queue(a, now)
         larang = blocked_ids(a, now)
+        larang |= set(a.get("queue") or [])
         if isinstance(a.get("pending"), dict) and a["pending"].get("task_id"):
             larang.add(a["pending"]["task_id"])
         with self.lock:
@@ -2988,8 +3075,14 @@ class Engine:
                                "error", nama)
                 return False
             if not tugas_list:
-                self._set_status(nama, "nunggu",
-                                 "tidak ada tugas tersisa >500")
+                fi = getattr(self.pr, "last_fetch_info", {}) or {}
+                self._set_status(
+                    nama, "nunggu",
+                    "tidak ada tugas tersisa >500 "
+                    f"(cek {fi.get('halaman', 0)} halaman, "
+                    f"{fi.get('left_kecil', 0)} left<=500, "
+                    f"{fi.get('terlarang', 0)} sudah dikerjakan/"
+                    "diblokir)")
                 return False
             penuh = 0
             kuota_tunggu = None
@@ -3227,9 +3320,15 @@ class Engine:
                                           a.get("followed") or []]:
                             a.setdefault("followed", []).append(
                                 {"target": target, "time": time.time()})
+                    prune_queue(a)
                     if tid not in a.setdefault("queue", []):
                         a["queue"].append(tid)
+                    a.setdefault("queue_ts", {})[str(tid)] = time.time()
                     a["queue"] = a["queue"][-100:]
+                    a["queue_ts"] = {
+                        str(t): a["queue_ts"][str(t)]
+                        for t in a["queue"]
+                        if str(t) in a["queue_ts"]}
                     block_task(a, tid, BLOCK_UNCERTAIN_DETIK)
                     self.store.save()
                     self._api_check(a, tid, r, stop)
@@ -3305,6 +3404,7 @@ class Engine:
         now = time.time()
         akun = []
         for a in self.store.accounts:
+            prune_queue(a, now)
             rt = self.status.get(a["nama"]) or {}
             akun.append({
                 "nama": a["nama"], "tab": account_tab(a, now),
