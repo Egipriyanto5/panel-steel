@@ -30,7 +30,7 @@ else
   # Amankan .env lama sebelum update file (tidak boleh tertimpa).
   ENV_BACKUP=""
   if [ -f "$TARGET/.env" ]; then
-    ENV_BACKUP="$(mktemp)"
+    ENV_BACKUP="$(mktemp)"; chmod 600 "$ENV_BACKUP"
     cp "$TARGET/.env" "$ENV_BACKUP"
   fi
   if [ -d "$TARGET/.git" ] && command -v git >/dev/null; then
@@ -97,8 +97,10 @@ EOF
   chmod 600 .env
   echo "==> .env tersimpan"
 else
+  chmod 600 .env
   echo "==> .env lama dipertahankan (password tidak berubah)"
 fi
+chmod 700 "$PWD" data 2>/dev/null || true
 PORT="$(grep -E '^DASHBOARD_PORT=' .env | cut -d= -f2 || echo 18082)"
 PORT="${PORT:-18082}"
 
@@ -127,9 +129,15 @@ sleep 3
 IP="$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
 echo ""
 echo "=================================================="
-echo " BERHASIL. Dashboard: http://$IP:$PORT"
+BIND="$(grep -E '^DASHBOARD_BIND=' .env | cut -d= -f2 || echo 127.0.0.1)"
+if [ "$BIND" = "127.0.0.1" ] || [ "$BIND" = "localhost" ]; then
+  echo " BERHASIL. Dashboard lokal: http://127.0.0.1:$PORT"
+  echo " Akses dari HP: SSH tunnel / Tailscale / HTTPS reverse proxy (jangan buka port publik)."
+else
+  echo " BERHASIL. Dashboard: http://$IP:$PORT (bind $BIND)"
+  echo " PERINGATAN: HTTP publik tidak terenkripsi."
+fi
 echo " Login pakai password dashboard kamu."
-echo " Kalau tidak kebuka: buka port TCP $PORT di firewall VPS."
 echo ""
 echo " LANGKAH BERIKUTNYA (di dashboard, bukan di terminal):"
 echo " 1. Buka menu Setting"

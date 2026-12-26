@@ -276,3 +276,37 @@ per session, creditsUsed hanya field eksplisit finite. Dashboard bind
 default 127.0.0.1, reauth aksi sensitif + lockout, body validation,
 Wallet NaN/Infinity ditolak. Lock akun stale takeover atomik (rename).
 Requirements dipin; installer git pull gagal = update batal.
+
+## Audit Yus 07:25 (fix semua)
+Canary satu tugas sampai api-check: gagal proxy/fetch/claim/create sebelum
+session Steel dibuat melepas reservasi canary (tidak deadlock 24 jam, session
+tidak habis); pending api_check/uncertain canary tetap boleh menyelesaikan
+api-check sesudah 1 session. State flock fail-closed (flock/merge gagal =
+tidak menulis), merge canary/fleet pakai timestamp event, tmp mkstemp,
+backup atomik hanya state valid, state hilang baca backup, backup {} ditolak.
+WD reload intent di dalam lock, state korup WD ditahan, mutasi
+(import/hapus/reset) memegang WD lock selama mutasi. Dedupe identitas
+sessionid + ds_user_id + cookie pr.social (load/import/tambah), tombstone
+termasuk profile/UA/proxy salt. Semua aksi eksternal debit fleet budget
+(token tugas tidak menutup banyak request; api-check debit per POST, clamp
+attempts). Paralel mengikuti setting (1 = 1 slot), stagger antar-session
+global, slot/lock heartbeat + takeover hanya pid mati. Buka STOP persisten
+butuh reauth (start/start_all/start_ulang/tambah akun). Pending uncertain
+lama eskalasi manual, claim ambigu tercatat sebelum POST, merge pending
+memilih state terberat, queue legacy TTL mulai sekarang. Scope klik
+header/article terikat target, login wajib indikator home, klasifikasi
+dialog/alert/status, URL segmen eksak, 429 bukan proxy, blank konten utama.
+Snapshot proxy tidak ditimpa settings live. UA wajib Android+Mobile+Chrome,
+readback kosong/mismatch/viewport gagal = stop sebelum IG, profile/pin tidak
+disimpan saat mismatch, usage mencatat UA pin efektif. Feedback probe tepat
+1 session (bukan klik pelaku = parkir lagi), PleaseWait incident+canary_failed.
+Import atomik rollback memory saat save gagal, proxy settings + wd_log tidak
+dari file (wd_log merge), baris invalid dihitung+dilog, akun restore stopped.
+Budget fail-closed: Wallet belum sync = session ditahan, sisa dikurangi
+reservasi, credits create dipakai, release_unknown tercatat+alert. Reauth
+start/tambah, password non-ASCII aman, sesi idle 30 menit + maks 5, CSP nonce.
+Lock folder privat 0700, export di bawah state lock, installer bind localhost
++ .env 600, systemd hardening, Docker base dipin.
+Catatan: lock akun Panel Lama hanya ikut kalau folder lock sama
+(PANEL_LOCK_DIR sama); jangan dobel jalan manual. CSP script-src-attr masih
+unsafe-inline karena onclick inline dashboard.

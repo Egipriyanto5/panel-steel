@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.12.7-slim-bookworm
 WORKDIR /app
 COPY requirements.txt .
 # Playwright hanya dipakai connect_over_cdp ke Steel (browser di cloud),

@@ -114,7 +114,7 @@ def _scoped_text(page):
     boleh memicu klasifikasi suspend/feedback."""
     try:
         return page.evaluate("""() => {
-          const sel='[role=dialog],[role=alertdialog],[role=banner],header h1,header h2,h1,h2';
+          const sel='[role=dialog],[role=alertdialog],[role=alert],[role=status],[role=banner],header h1,header h2,h1,h2';
           return [...document.querySelectorAll(sel)]
             .filter(e=>e.offsetParent!==null)
             .map(e=>e.innerText||e.getAttribute('aria-label')||'').join('\\n');
@@ -135,7 +135,8 @@ def _ua_readback(page, account, settings):
     if "Android" in mau:
         d["ua_match"]=bool(d["ua_match"] and (not d.get("platform") or "Android" in str(d.get("platform"))) and d.get("mobile") is not False and int(d.get("touch") or 0)>0 and int(d.get("w") or 9999)<=600)
     return d
-def _dismiss_dialogs(page):
+def _dismiss_dialogs(page, account=None):
+    if account is not None and account.get("_stop_check") and not account["_stop_check"](): return
     for teks in ("Not Now", "Nanti Saja", "Allow all cookies",
                  "Allow essential and optional cookies", "Decline optional cookies"):
         try:
@@ -150,7 +151,12 @@ def _dismiss_dialogs(page):
 def _visible(loc):
     try: return bool(loc.count() and loc.first.is_visible())
     except Exception: return False
-def _klik_follow(page, account=None):
+def _klik_follow(page, account=None, target=""):
+    if target:
+        try:
+            ht=page.evaluate("() => {const h=document.querySelector('header'); return h?h.innerText:''}") or ""
+            if isinstance(ht,str) and ht and target.lower() not in ht.lower(): return None
+        except Exception: pass
     # Scope header profil target saja: tombol rekomendasi/komentar
     # di luar header tidak boleh diklik/dianggap sukses.
     scope=page.locator("header").first
@@ -166,7 +172,13 @@ def _klik_follow(page, account=None):
     return None
 
 
-def _klik_like(page, account=None):
+def _klik_like(page, account=None, target=""):
+    if target:
+        code=target.rstrip("/").split("/")[-1]
+        try:
+            hrefs=page.evaluate("() => {const a=document.querySelector('article'); return a?[...a.querySelectorAll('a')].map(x=>x.getAttribute('href')||''):[]}") or []
+            if isinstance(hrefs,list) and hrefs and not any(code in str(h) for h in hrefs): return None
+        except Exception: pass
     scope=page.locator("article").first
     for label in ("Unlike", "Batal Suka"):
         if _visible(scope.locator(f'svg[aria-label="{label}"]')):
@@ -190,6 +202,11 @@ def _verify_login_target(page,account,url,aksi):
     hrefs=[str(h).lower() for h in _hrefs(page)]; nama=str(account.get("nama") or "").lower()
     if nama and not any(h.rstrip("/")=="/"+nama for h in hrefs):
         return False,"login IG tidak terverifikasi (link profil sendiri tidak ada)"
+    try:
+        home=page.evaluate('() => !!document.querySelector("svg[aria-label=Home],svg[aria-label=Beranda]")')
+        if home is False:
+            return False,"login IG tidak terverifikasi (indikator home tidak ada)"
+    except Exception: pass
     from urllib.parse import urlparse
     seg_raw=[x for x in urlparse(page.url or "").path.split("/") if x]
     seg=[x.lower() for x in seg_raw]
@@ -233,7 +250,8 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                 _inject_cookies(context, account)
                 page = context.pages[0] if context.pages else context.new_page()
                 try: page.set_viewport_size({"width":412,"height":915})
-                except Exception: pass
+                except Exception:
+                    return selesai({"status":"macet","info":"viewport mobile gagal diset, stop sebelum IG","profile_id":profile_id,"clicked":False})
                 try: page.set_default_timeout(15000)
                 except Exception: pass
                 account["_click_attempted"]=False
@@ -241,7 +259,7 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                 try: page.goto("about:blank", timeout=15000)
                 except Exception: pass
                 ua_info=_ua_readback(page,account,settings)
-                if ua_info.get("ua") and ua_info.get("ua_match") is False:
+                if not ua_info.get("ua") or ua_info.get("ua_match") is not True:
                     return selesai({"status":"macet","info":"UA efektif tidak cocok pin profile, stop sebelum IG","profile_id":profile_id,"clicked":False,"ua_effective":ua_info.get("ua",""),"ua_match":False})
                 if account.get("_stop_check") and not account["_stop_check"]():
                     return selesai({"status":"macet","info":"dihentikan sebelum buka IG","profile_id":profile_id,"clicked":False})
@@ -250,6 +268,8 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                               timeout=60000)
                 except Exception as e:
                     teks = f"{type(e).__name__}: {e}"
+                    if "429" in teks or "too many requests" in teks.lower():
+                        return selesai({"status":"rate_limit","info":"HTTP 429 saat buka IG (bukan proxy)","profile_id":profile_id,"clicked":False})
                     if is_proxy_error(teks):
                         # Aksi IG belum terjadi: aman ganti IP + ulangi.
                         return selesai({"status": "macet",
@@ -259,8 +279,11 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                                 "profile_id": profile_id})
                     raise
                 page.wait_for_timeout(random.randint(2500, 4500))
+                _teks_page=_page_text(page)
+                if "429" in _teks_page[:2000] and classify_page(_scoped_text(page),page.url)=="rate_limit":
+                    return selesai({"status":"rate_limit","info":"429 di halaman IG (bukan proxy)","profile_id":profile_id,"clicked":False})
                 if "chrome-error" in (page.url or "") or \
-                        is_proxy_error(_page_text(page)):
+                        is_proxy_error(_teks_page):
                     return selesai({"status": "macet",
                             "proxy_failed": True,
                             "info": "proxy failed di session Steel "
@@ -270,14 +293,14 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                 # Klasifikasi scope dialog/banner/heading saja, BUKAN
                 # teks penuh (caption/bio/komentar tidak memicu).
                 status = classify_page(_scoped_text(page), page.url)
-                if status=="ok" and not teks_awal.strip():
-                    return selesai({"status":"blank_render","info":"halaman IG blank (render kosong) sebelum klik","profile_id":profile_id,"clicked":False})
+                if status=="ok" and len(teks_awal.strip())<20:
+                    return selesai({"status":"blank_render","info":"halaman IG blank/konten utama kosong sebelum klik","profile_id":profile_id,"clicked":False})
                 if status != "ok":
                     return selesai({"status": status,
                             "info": f"halaman IG: {status} di {page.url[:80]}",
                             "profile_id": profile_id,
                             "ua_effective":ua_info.get("ua",""),"ua_match":ua_info.get("ua_match")})
-                _dismiss_dialogs(page)
+                _dismiss_dialogs(page,account)
                 okv,infov=_verify_login_target(page,account,url,aksi)
                 if not okv:
                     return selesai({"status":"login" if "login" in infov else "macet","info":infov,"profile_id":profile_id,"clicked":False})
@@ -291,7 +314,8 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                     return selesai({"status":"macet","info":"deadline session 180 detik sebelum klik","profile_id":profile_id,"clicked":False})
                 account["_click_attempted"]=False
                 try:
-                    hasil = _klik_follow(page,account) if aksi == "follow" else _klik_like(page,account)
+                    _tgt=url.rstrip("/").split("/")[-1]
+                    hasil = _klik_follow(page,account,_tgt) if aksi == "follow" else _klik_like(page,account,_tgt)
                 except Exception as e:
                     return selesai({"status":"uncertain","uncertain":True,"clicked":True,"info":f"exception saat/sesudah klik, tidak retry: {type(e).__name__}","profile_id":profile_id})
                 if not hasil:
@@ -306,7 +330,7 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                             "profile_id": profile_id})
                 page.wait_for_timeout(random.randint(2500, 4000))
                 status = classify_page(_scoped_text(page), page.url)
-                _dismiss_dialogs(page)
+                _dismiss_dialogs(page,account)
                 if status != "ok":
                     return selesai({"status": status,
                             "info": f"sesudah {hasil}: {status}","clicked":True,"uncertain":hasil.startswith("klik"),
@@ -345,9 +369,11 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                 "info": teks[:200], "profile_id": "", "clicked": False})
     finally:
         credits = release_session(api_key, session.get("id")) if session else None
+        _rel_gagal = bool(session and credits is None)
+        if credits is None and session: credits=_credits(session)
         if kotak:
             d = kotak[0]
-            if session and credits is None:
+            if _rel_gagal:
                 d["release_unknown"]=True  # orphan mungkin, timeout Steel pengaman
             d["session_id"] = (session or {}).get("id") or ""
             d["credits_used"] = credits
