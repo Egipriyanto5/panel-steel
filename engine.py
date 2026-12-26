@@ -58,7 +58,7 @@ DEFAULT_SETTINGS = {
     "tunggu_follow_ms": 20000, "tunggu_like_ms": 20000,
     "retry_tugas": 2,                  # retry SEBELUM klik saja
     "batalkan_macet_awal": True,
-    "hemat_media": True,               # blokir gambar/video di Steel
+    "hemat_media": False,              # cara lama: media tidak diblokir
     "screenshot_sebelum_follow": False,
     "istirahat_action_block_jam": 24,
     "lanjut_otomatis": True, "jeda_lanjut_detik": 15,
@@ -355,8 +355,9 @@ def proxy_url(settings, nama=None, salt=0):
     """URL proxy sticky 1 akun / None. Mengandung password: jangan dilog.
 
     Format Steel: proxyUrl scheme://user:pass@host:port, auth di
-    dalam URL (bukan field terpisah). Username sticky berisi ';'
-    di-encode %3B supaya parsing URL tidak ambigu."""
+    dalam URL (bukan field terpisah). Username sticky ';sessid.'
+    MENTAH seperti versi lama yang berhasil — encode %3B bikin
+    provider tidak mengenali parameter sticky."""
     if not settings.get("proxy_on") or proxy_format_error(settings):
         return None
     host = _clean(settings.get("proxy_host"))
@@ -369,7 +370,7 @@ def proxy_url(settings, nama=None, salt=0):
         port = 0
     if not host or not user or not pw or not (0 < port < 65536):
         return None
-    return (f"{scheme}://{quote(sticky_user(user, nama, salt), safe='._-')}"
+    return (f"{scheme}://{quote(sticky_user(user, nama, salt), safe=';._-')}"
             f":{quote(pw, safe='')}@{host}:{port}")
 
 
@@ -838,7 +839,7 @@ def normalize_sessionid(raw):
 
 
 def ig_cookies(account):
-    """Cookie IG untuk sessionContext Steel + injeksi Playwright.
+    """Cookie IG untuk injeksi Playwright sesudah connect CDP.
     Domain .instagram.com path / secure; ds_user_id dari prefix
     sessionid. Tanpa nilai ini di log (nama saja yang dilog)."""
     sid = normalize_sessionid(account.get("sessionid"))
@@ -856,18 +857,17 @@ def ig_cookies(account):
 
 
 def steel_payload(account, settings, api_key=""):
-    try:
-        idle_ms = int(float(settings.get("idle_session_detik") or 900) * 1000)
-    except (TypeError, ValueError):
-        idle_ms = STEEL_TIMEOUT_MS
-    # UA mobile harus cocok viewport mobile Steel (min 508x1074);
-    # UA Android + viewport desktop 1920 bikin IG blank home.
-    ua = (account.get("ua") or settings.get("ua") or UA_DEFAULT).strip()
-    body = {"persistProfile": True, "timeout": max(60000, idle_ms),
-            "dimensions": {"width": 508, "height": 1074},
-            "sessionContext": {"cookies": ig_cookies(account)}}
-    if ua:
-        body["userAgent"] = ua
+    """Body POST /v1/sessions — PERSIS cara lama yang berhasil
+    (26 Des 02:32 WIB): hanya persistProfile + timeout 15 menit,
+    profileId kalau sudah ada, proxyUrl sticky kalau proxy nyala.
+    TANPA userAgent, TANPA dimensions/viewport, TANPA
+    sessionContext cookies — tiga tambahan v2 itu yang bikin IG
+    tampil halaman login/blank. Cookie di-inject Playwright
+    sesudah connect (steel_browser._inject_cookies), UA/viewport
+    bawaan Steel apa adanya. profileId dipilih per API key dari
+    state lokal (profile org key lain = expired), bentuk payload
+    ke Steel tetap sama seperti lama."""
+    body = {"persistProfile": True, "timeout": STEEL_TIMEOUT_MS}
     profiles = account.get("steel_profiles") or {}
     profile = profiles.get(steel_key_id(api_key)) if api_key else ""
     if profile and str(profile).startswith("pending:"):
@@ -883,7 +883,6 @@ def steel_payload(account, settings, api_key=""):
     if url:
         body["proxyUrl"] = url
     return body
-
 
 def ds_user_id_from_sessionid(sessionid):
     awal = unquote(str(sessionid or "")).split(":")[0].strip()

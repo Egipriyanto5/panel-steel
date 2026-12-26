@@ -25,7 +25,7 @@ import time
 
 import requests
 
-from engine import DATA_DIR, STEEL_BASE, UA_DEFAULT, classify_page, \
+from engine import DATA_DIR, STEEL_BASE, classify_page, \
     classify_proxy_error, ds_user_id_from_sessionid, ig_cookies, \
     proxy_missing, redact_secret, steel_key_id, steel_payload
 
@@ -33,7 +33,7 @@ from engine import DATA_DIR, STEEL_BASE, UA_DEFAULT, classify_page, \
 T_CREATE = (10, 30)      # requests (connect, read)
 T_RELEASE = (5, 15)
 T_CDP_MS = 30_000        # connect_over_cdp
-T_GOTO_MS = 45_000       # page.goto domcontentloaded
+T_GOTO_MS = 60_000       # page.goto domcontentloaded
 T_TUNGGU_MS = 15_000     # tunggu tombol Follow/Like muncul
 T_KLIK_MS = 15_000       # klik tombol (setting klik_timeout_ms)
 RETRY_MAKS = 2           # retry sesudah percobaan pertama
@@ -110,13 +110,9 @@ def create_session(api_key, account, settings):
         if r.status_code < 400 and data.get("websocketUrl"):
             if percobaan:
                 data["_profile_recreated"] = True
-            if not data.get("profileId"):
-                # persistProfile harusnya mengembalikan profileId;
-                # kalau tidak, ambil dari session/profile endpoint
-                # supaya profile hasil recover tetap tersimpan.
-                pid = _ambil_profile_id(api_key, data.get("id"))
-                if pid:
-                    data["profileId"] = pid
+            # Cara lama: profileId hanya dari respons create ini.
+            # Tidak ada GET session/profiles sesudahnya (endpoint itu
+            # beda org API key = Session Not Found).
             return data
         pesan = str(data.get("message") or data.get("error")
                     or r.status_code)[:220]
@@ -132,32 +128,6 @@ def create_session(api_key, account, settings):
         err = SteelError(f"Steel buat session gagal: {pesan}")
         err.profile_expired = _profile_expired(pesan)
         raise err
-
-
-def _ambil_profile_id(api_key, session_id):
-    """Best-effort: profileId dari GET session, lalu list profiles
-    yang sourceSessionId-nya session ini. '' kalau tidak ketemu."""
-    if not session_id:
-        return ""
-    headers = {"Steel-Api-Key": api_key}
-    try:
-        r = requests.get(f"{STEEL_BASE}/v1/sessions/{session_id}",
-                         headers=headers, timeout=T_RELEASE)
-        data = r.json() or {}
-        pid = data.get("profileId") or (data.get("profile") or {}).get("id")
-        if pid:
-            return pid
-    except Exception:
-        pass
-    try:
-        r = requests.get(f"{STEEL_BASE}/v1/profiles",
-                         headers=headers, timeout=T_RELEASE)
-        for prof in (r.json() or {}).get("profiles") or []:
-            if prof.get("sourceSessionId") == session_id and prof.get("id"):
-                return prof["id"]
-    except Exception:
-        pass
-    return ""
 
 
 def release_session(api_key, session_id):
@@ -184,20 +154,11 @@ def release_session(api_key, session_id):
 
 
 def _inject_cookies(context, account):
-    """Hapus cookie IG lama dari profile tersimpan (bisa session
-    akun lain/logged-out yang menimpa), lalu inject sessionid +
-    ds_user_id akun ini. Return bukti tanpa secret: nama cookie
-    yang terbaca balik + ds cocok prefix sessionid atau tidak."""
+    """Cara lama yang berhasil: langsung add_cookies sessionid +
+    ds_user_id ke context profile, TANPA clear_cookies dulu
+    (clear di v2 menghapus cookie profile dan IG tampil login).
+    Return bukti tanpa secret: nama cookie terbaca + ds cocok."""
     cookies = ig_cookies(account)
-    try:
-        context.clear_cookies(domain=".instagram.com")
-    except TypeError:
-        try:
-            context.clear_cookies()
-        except Exception:
-            pass
-    except Exception:
-        pass
     context.add_cookies(cookies)
     nama, ds_cocok = [], False
     try:
@@ -211,7 +172,6 @@ def _inject_cookies(context, account):
         nama = [c["name"] for c in cookies]
     return {"cookie_names": nama, "ds_match": ds_cocok,
             "sessionid_ada": "sessionid" in nama}
-
 
 def _bukti_login(bukti, settings, profile_id, page=None):
     """String bukti login tanpa secret untuk log/status."""
@@ -231,17 +191,6 @@ def _bukti_login(bukti, settings, profile_id, page=None):
         except Exception:
             pass
     return "bukti: " + "; ".join(bagian)
-
-
-def _set_ua(page, account, settings):
-    ua = (account.get("ua") or settings.get("ua") or UA_DEFAULT).strip()
-    if not ua:
-        return
-    try:
-        cdp = page.context.new_cdp_session(page)
-        cdp.send("Emulation.setUserAgentOverride", {"userAgent": ua})
-    except Exception:
-        pass  # best-effort; gagal UA tidak menggagalkan aksi
 
 
 def _page_text(page):
@@ -526,24 +475,6 @@ def _klik_unfollow(page, tunggu_ms=T_TUNGGU_MS, klik_ms=T_KLIK_MS):
     return "klik unfollow"
 
 
-def _hemat_media(context):
-    """Blokir gambar/video/font (hemat kuota proxy/Steel).
-    Teks + tombol tetap dimuat. Best-effort."""
-    try:
-        def handler(route):
-            try:
-                if route.request.resource_type in (
-                        "image", "media", "font"):
-                    route.abort()
-                else:
-                    route.continue_()
-            except Exception:
-                pass
-        context.route("**/*", handler)
-    except Exception:
-        pass
-
-
 def _screenshot(page, account):
     try:
         import os
@@ -593,8 +524,6 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
         try:
             context = (browser.contexts[0] if browser.contexts
                        else browser.new_context())
-            if settings.get("hemat_media", True):
-                _hemat_media(context)
             bukti = _inject_cookies(context, account)
             if not bukti.get("sessionid_ada"):
                 return {"status": "login",
@@ -605,7 +534,6 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
                         "session_id": session_id,
                         "profile_recreated": profile_recreated}
             page = context.pages[0] if context.pages else context.new_page()
-            _set_ua(page, account, settings)
             try:
                 page.goto(url, wait_until="domcontentloaded",
                           timeout=T_GOTO_MS)

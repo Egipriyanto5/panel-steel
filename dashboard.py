@@ -272,11 +272,9 @@ function tabSetting(){
  ${num("s_retry","Retry per tugas sebelum klik (klik uncertain tidak diulang)",s.retry_tugas,0,5)}
  ${num("s_klik_timeout","Timeout klik tombol (ms, bawaan 15000)",s.klik_timeout_ms,3000,30000,1000)}
  ${chk("s_batal_macet","Batalkan tugas macet saat mulai",s.batalkan_macet_awal)}
- ${chk("s_hemat_media","Hemat kuota: sembunyikan gambar & video",s.hemat_media)}
  ${chk("s_screenshot","Simpan screenshot sebelum Follow",s.screenshot_sebelum_follow)}
  ${num("s_idle","Batas diam/maks sesi Steel (detik)",s.idle_session_detik,60,3600)}
- <label>User-Agent IG (akun baru, konsisten per akun)</label>
- <input id="s_ua" value="${esc(s.ua)}">
+ <div class="kecil">UA/viewport IG: bawaan Steel (cara lama yang berhasil), tidak diubah.</div>
  <h4>Keamanan &amp; istirahat</h4>
  ${num("s_istirahat","Istirahat Action Block (jam)",s.istirahat_action_block_jam,1,168)}
  ${chk("s_lanjut_auto","Lanjut otomatis setelah istirahat",s.lanjut_otomatis)}
@@ -350,9 +348,9 @@ async function simpanSetting(){
  pr_base_url:v("s_pr_url"),pr_login_timeout_ms:n("s_pr_timeout"),
  pr_ua:v("s_pr_ua"),tunggu_follow_ms:n("s_tunggu_follow"),
  tunggu_like_ms:n("s_tunggu_like"),retry_tugas:n("s_retry"),klik_timeout_ms:n("s_klik_timeout"),
- batalkan_macet_awal:c("s_batal_macet"),hemat_media:c("s_hemat_media"),
+ batalkan_macet_awal:c("s_batal_macet"),hemat_media:false,
  screenshot_sebelum_follow:c("s_screenshot"),
- idle_session_detik:n("s_idle"),ua:v("s_ua"),
+ idle_session_detik:n("s_idle"),
  istirahat_action_block_jam:n("s_istirahat"),
  lanjut_otomatis:c("s_lanjut_auto"),jeda_lanjut_detik:n("s_jeda_lanjut"),
  jeda_lapor_detik:n("s_jeda_lapor"),batas_cek_status:n("s_batas_cek"),

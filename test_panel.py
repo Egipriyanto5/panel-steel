@@ -280,16 +280,18 @@ def test_payload_profile_proxy():
         and eng.proxy_missing(SETTING)
         and "wajib" in eng.proxy_missing(SETTING)[0])
     body2 = eng.steel_payload(akun, s, "key-dummy")
-    kue = {c["name"]: c for c in body2["sessionContext"]["cookies"]}
-    cek("sessionContext cookie IG domain/path/secure + ds",
+    kue = {c["name"]: c for c in eng.ig_cookies(akun)}
+    cek("cookie IG inject Playwright domain/path/secure + ds",
         kue["sessionid"]["domain"] == ".instagram.com"
         and kue["sessionid"]["path"] == "/"
         and kue["sessionid"]["secure"] is True
         and kue["ds_user_id"]["value"] == "123")
-    cek("UA mobile cocok viewport mobile Steel",
-        body2["userAgent"] == eng.UA_DEFAULT
-        and body2["dimensions"] == {"width": 508, "height": 1074}
-        and body2["proxyUrl"].startswith("http://"))
+    cek("payload cara lama: tanpa userAgent/dimensions/sessionContext",
+        set(body2) == {"persistProfile", "timeout", "profileId",
+                       "proxyUrl"}
+        and body2["timeout"] == 900000
+        and body2["proxyUrl"].startswith("http://user__cr.id;sessid.")
+        and "%3B" not in body2["proxyUrl"])
     cek("normalize sessionid label/kutip/cookie lain",
         eng.normalize_sessionid(' sessionid="123%3Aabc"; csrftoken=x ')
         == "123%3Aabc")
@@ -928,7 +930,7 @@ def test_fix_egi_proxy_dan_pacing():
               proxy_user="user__cr.id", proxy_pass="p@ss:word")
     body = eng.steel_payload(dict(AKUN), sp, "k")
     cek("auth proxy diteruskan ke proxyUrl Steel",
-        body["proxyUrl"].startswith("socks5://user__cr.id%3Bsessid.")
+        body["proxyUrl"].startswith("socks5://user__cr.id;sessid.")
         and "p%40ss%3Aword@proxy.contoh:1080" in body["proxyUrl"])
     # tidak ada fallback tanpa proxy: format kotor -> session ditolak
     panggilan = {"n": 0}
@@ -1011,16 +1013,16 @@ def test_fix_egi_proxy_dan_pacing():
                           "websocketUrl": "ws://x"})
     asli_get_sb = sb.requests.get
     sb.requests.post = post2
-    sb.requests.get = lambda url, headers=None, timeout=None: Resp(
-        200, {"profileId": "prof-recover"})
+    sb.requests.get = lambda *a, **k: (_ for _ in ()).throw(
+        AssertionError("GET session/profiles tidak boleh dipanggil"))
     try:
         sess = sb.create_session("k", dict(AKUN), sp)
     finally:
         sb.requests.post = asli_post
         sb.requests.get = asli_get_sb
-    cek("profile recover diambil dari session endpoint",
-        sess["profileId"] == "prof-recover"
-        and sess["_profile_recreated"])
+    cek("profile recover cara lama: tanpa GET session endpoint",
+        "profileId" not in sess and sess["_profile_recreated"]
+        and "profileId" in bodies[0] and "profileId" not in bodies[1])
     a3["steel_profiles"] = {}
     e3._catat_steel(a3, {"profile_id": "", "profile_recreated": True,
                          "session_id": "sess-x", "attempts": 1}, "key1")
