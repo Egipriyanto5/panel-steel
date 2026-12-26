@@ -1856,6 +1856,36 @@ def test_full_cookie_ig_profile_tetap_tanpa_reinject():
         or "tidak di-reinject" in dash)
     e.stop_all()
 
+def test_stuck_cek_tugas_blokir_akun_lain():
+    # Regresi 26 Des: union blocked_tasks semua akun menghabiskan
+    # daftar tugas, akun lama stuck "cek tugas lagi" >30 menit.
+    e, store = buat_engine()
+    store.settings.update(proxy_on=False)
+    a = e.add_account("akun_lama", '[{"name":"token","value":"t"},'
+                      '{"name":"kd","value":"k"}]', "123%3Adummy")
+    b = e.add_account("akun_lain", '[{"name":"token","value":"t"},'
+                      '{"name":"kd","value":"k"}]', "456%3Adummy")
+    eng.block_task(b, 111, eng.BLOCK_UNCERTAIN_DETIK)   # sukses akun lain
+    eng.block_task(b, 222, eng.BLOCK_CLAIMED_DETIK)
+    eng.block_task(a, 333, eng.BLOCK_GAGAL_DETIK)       # blokir sendiri
+    b["pending"] = {"task_id": 444, "action": "follow",
+                    "target": "x", "time": time.time()}
+    larang = e._terlarang(a)
+    cek("blokir tugas akun lain tidak melarang akun ini",
+        111 not in larang and 222 not in larang)
+    cek("blokir sendiri + pending akun lain tetap dilarang",
+        333 in larang and 444 in larang)
+    # Cek tugas kosong: slot key tidak ditahan, alasan tampil.
+    a["account_id"] = 1
+    e.pr.fetch_tasks = lambda akun, larang: []
+    stop = threading.Event()
+    cek("tugas kosong return False + reservasi key dilepas",
+        e._satu_tugas(a, stop) is False
+        and "akun_lama" not in e._key_reservasi
+        and "tidak ada tugas" in e.status["akun_lama"]["info"])
+    e.stop_all()
+
+
 if __name__ == "__main__":
     test_retry_sebelum_klik()
     test_timeout_habis()
@@ -1891,4 +1921,5 @@ if __name__ == "__main__":
     test_rotate_key_penuh_kredit_lanjut_tugas_sama()
     test_playwright_satu_thread_force_release()
     test_full_cookie_ig_profile_tetap_tanpa_reinject()
+    test_stuck_cek_tugas_blokir_akun_lain()
     print(f"\n{LULUS} test lulus, 0 gagal.")

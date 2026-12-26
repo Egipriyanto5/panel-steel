@@ -2329,9 +2329,15 @@ class Engine:
                     larang.add(k)
                     if str(k).isdigit():
                         larang.add(int(k))
+        # PENTING: blocked_tasks akun LAIN tidak ikut dilarang.
+        # Dulu union blokir semua akun (claim 2 jam, sukses 7 hari
+        # per akun x 31 akun) menghabiskan seluruh daftar tugas:
+        # akun lama stuck "cek tugas lagi" >30 menit tidak jalan.
+        # Anti-rebutan cukup pending/inflight akun lain + blacklist
+        # global penuh/gone; tugas yang sudah dikerjakan akun lain
+        # tetap boleh diambil akun ini (tiap akun dapat bayaran).
         for lain in self.store.accounts:
             if lain["nama"] != a["nama"]:
-                larang |= blocked_ids(lain, now)
                 if isinstance(lain.get("pending"), dict) and \
                         lain["pending"].get("task_id"):
                     larang.add(lain["pending"]["task_id"])
@@ -2592,9 +2598,15 @@ class Engine:
                     continue
                 if not self._satu_tugas(a, stop):
                     kosong = int(s.get("jeda_cek_kosong_detik") or 60)
+                    # Alasan kosong jangan ditimpa: tampil di kartu
+                    # (tidak ada tugas / semua penuh / key habis /
+                    # pr.social error), bukan cuma "cek tugas lagi".
+                    alasan = str((self.status.get(nama) or {})
+                                 .get("info") or "").strip()
+                    info = ("cek tugas lagi — " + alasan)[:200] \
+                        if alasan else "cek tugas lagi"
                     if not self._sleep_countdown(
-                            nama, "nunggu", "cek tugas lagi",
-                            kosong, stop):
+                            nama, "nunggu", info, kosong, stop):
                         break
         finally:
             self._lepas_session_akun(nama)
@@ -2911,7 +2923,12 @@ class Engine:
                              "menunggu slot paralel")
         self._pace_stop[threading.get_ident()] = stop
         try:
-            return self._satu_tugas_isi(a, stop)
+            hasil = self._satu_tugas_isi(a, stop)
+            if not hasil and not _session_idle_info(a["nama"]):
+                # Cuma cek tugas kosong/key habis tanpa session hidup:
+                # jangan tahan slot key, akun lain bisa jalan.
+                self._lepas_reservasi(a["nama"])
+            return hasil
         finally:
             self._pace_stop.pop(threading.get_ident(), None)
             sem.release()

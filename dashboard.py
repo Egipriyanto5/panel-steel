@@ -114,7 +114,7 @@ function sisa(ts){if(!ts)return"";let d=Math.max(0,ts-Date.now()/1000);
  return " ("+Math.floor(d/3600)+"j "+Math.floor(d%3600/60)+"m lagi)";}
 function sisaDetik(ts){if(!ts)return"";let d=Math.ceil(ts-Date.now()/1000);
  if(d<=0)return" (bangun, lanjut...)";
- return " ("+(d>=60?Math.floor(d/60)+"m "+(d%60)+"d":d+"d")+" lagi)";}
+ return " ("+(d>=60?Math.floor(d/60)+"m "+(d%60)+"dtk":d+"dtk")+" lagi)";}
 function kelasSt(a){const s=String(a.status).toLowerCase();
  if(a.tab!=="akun"||s==="macet"||s==="logout"||s==="sesi mati")return"bad";
  if(s.includes("jeda")||s.includes("nunggu")||s.includes("cooldown"))return"warn";
