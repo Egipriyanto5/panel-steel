@@ -5,13 +5,14 @@ dijalankan di **Steel cloud browser**, bukan instagrapi dan bukan
 browser di VPS. Tiap akun punya profile Steel sendiri
 (`persistProfile` + `profileId` per akun), proxy sticky per akun
 (wajib, akun tidak jalan tanpa proxy), session Steel timeout maks 5 menit (dipotong di sisi browser)
-dan selalu di-release sesudah aksi; egress IP+negara dibuktikan
+dan di-release sesudah aksi (release gagal = orphan/release_unknown, karantina); egress IP+negara dibuktikan
 dari dalam session sebelum IG disentuh.
 
 Aturan main sama seperti Panel Tugas:
 
-- Cap **10/jam + 240/24 jam rolling** per akun, **jeda 6 menit**
-  antar aksi (bisa diubah di Setting).
+- Cap sukses **10/jam + 240/24 jam rolling** per akun, **jeda 6 menit**
+  antar aksi (bisa diubah di Setting), ditambah rem attempt semua
+  aksi eksternal: maks 3/jam + 30/hari per akun, fleet 9/jam.
 - Hanya claim tugas dengan sisa (`left`) **> 500**, follow+like
   digabung reward tertinggi, jeda submit pr.social ≥ 5 detik.
 - **Feedback**: berhenti total sampai cooldown habis, lalu
@@ -21,8 +22,8 @@ Aturan main sama seperti Panel Tugas:
 - **Auto WD**: balance pr.social > $0.10 langsung withdraw USDT
   BEP20 ke wallet yang terdaftar di akun pr.social itu (cek saldo
   fresh dulu, floor ke sen). Dicek 10 detik sesudah panel nyala,
-  tiap 60 detik, sesudah tugas sukses, sesudah import, dan sesudah
-  JALANKAN SEMUA. Anti dobel: satu WD dalam satu waktu (lock),
+  tiap 60 detik (termasuk akun hasil import yang sudah dijalankan),
+  sesudah tugas sukses, dan sesudah JALANKAN SEMUA. Anti dobel: satu WD dalam satu waktu (lock),
   intent tersimpan sebelum POST, status tidak jelas tidak pernah
   di-submit ulang. Catatan terpisah di tab Log WD (wallet tersamar).
 
@@ -49,10 +50,18 @@ daemon siap; paksa mode dengan `PANEL_STEEL_MODE=docker|systemd`.
    PANEL_STEEL_BASE_IMAGE=python:3.12.7-slim-bookworm@sha256:<digest-terverifikasi> bash install.sh
    ```
    dengan `requirements.lock` terverifikasi di folder sumber.
-   Hash/digest tidak pernah dikarang installer. Format
-   `requirements.lock` yang diterima sengaja sempit: tiap baris
-   `nama==versi --hash=sha256:<64-hex>` (tanpa index/option/marker
-   lain), versi lock sama persis dengan `requirements.txt`.
+   Hash/digest tidak pernah dikarang installer. Repository+tag base
+   dipin persis `python:3.12.7-slim-bookworm` di installer dan literal
+   di `FROM` Dockerfile (compose manual hanya meneruskan digest lewat
+   `PANEL_STEEL_BASE_REF=3.12.7-slim-bookworm@sha256:<digest>`);
+   repository/tag lain ditolak. Format `requirements.lock` yang
+   diterima sengaja sempit: tiap baris
+   `nama==versi --hash=sha256:<64-hex>` (tanpa index/extra-index/
+   option/URL/marker lain), versi lock sama persis dengan
+   `requirements.txt`. Validator requirements installer dan Dockerfile
+   sama persis dan jalan sebelum pip; pip selalu `--isolated` dengan
+   index dipin PyPI saja (extra-index dari env/config tidak ikut),
+   install dari wheels lokal `--no-index`.
 3. Installer minta kamu **buat password dashboard** (input
    tersembunyi, 12-128 karakter huruf/angka/`-_ .`). Tidak ada
    password bawaan. Password lama dipertahankan saat update.
@@ -65,16 +74,39 @@ daemon siap; paksa mode dengan `PANEL_STEEL_MODE=docker|systemd`.
    kecuali akses langsung terbukti tertutup firewall +
    `PANEL_STEEL_ALLOW_TRUST_PROXY_PUBLIC=1`.
 
-Jalankan `bash install.sh` lagi untuk update. Update transaksional:
+Jalankan `bash install.sh` lagi untuk update (wajib file, bukan
+pipe/stdin). Dua installer untuk target/data yang sama tidak bisa
+jalan bersamaan: semua flock dipegang supervisor Python sebagai
+proses induk installer (fd dibuka sekali `O_NOFOLLOW`, divalidasi
+fstat, di-flock pada fd yang sama, tidak diwariskan ke bash/anaknya
+sehingga pip/docker/daemon tidak bisa menahan lock sesudah installer
+mati; lock installer mode 600 milik user panel). Installer memegang
+`quiesce.lock` EX data sejak sebelum stop (mutasi panel lama wajib
+selesai, timeout 180 detik = berhenti sebelum stop) sampai health
+instance baru terbukti dan cleanup commit selesai; saat rollback
+sampai health instance lama dibuktikan. INT/TERM di tengah transaksi
+memicu rollback yang sama seperti kegagalan lain. Update transaksional:
 validasi `.env`/data/source, build Docker atau download+uji pip venv
 dilakukan **sebelum** proses lama distop; stop wajib terbukti mati
 (unit/container dengan cwd/label kosong = berhenti, fail-closed);
 backup program/`.env`/unit/state wajib terverifikasi; file dipasang
-via rename dari staging; gagal build/pip/start/healthcheck =
-rollback program, `.env`, unit/container, dan venv, lalu instance
-lama distart + healthcheck identitasnya dibuktikan lagi. Backup
-hanya dipertahankan (dan path-nya dilaporkan) kalau rollback
-sendiri gagal — isinya rahasia, jangan kirim ke siapa pun.
+via temp acak `O_EXCL` + renameat dir_fd `O_NOFOLLOW`; gagal
+build/pip/start/healthcheck sebelum commit point = rollback program,
+`.env`, unit/container, dan venv, lalu instance lama distart +
+healthcheck identitasnya dibuktikan lagi. Remove container lama
+adalah commit point: kegagalan cleanup sesudahnya = gagal eksplisit
+tanpa rollback (panel baru sudah sehat, backup dipertahankan, quiesce
+dilepas). Backup hanya dipertahankan (dan path-nya dilaporkan) kalau
+rollback/cleanup sendiri gagal — isinya rahasia, jangan kirim ke
+siapa pun. Sesudah health terbukti, artefak rahasia wajib bersih atau
+installer gagal: backup transaksi, `state.json.pre-install-*` run ini
+(nama mktemp acak), staging/tmp; image `panel-steel:install-*` lain
+tidak dihapus otomatis (bisa milik installer target lain, dilaporkan
+untuk prune manual). Artefak sisa crash dari run sebelumnya
+(backup/staging/`.env.tmp.*`/`.rollback.*`/`.install.*`/
+`.panel-write-test.*`/`state.json.pre-install-*`/data-staging/unit
+tmp/container rollback) membuat installer berhenti untuk diperiksa
+manual, bukan dihapus diam-diam.
 
 **`.env` dan path:** `.env` existing dinormalkan ke allowlist
 (password, port 1-65535, bind/host-bind IP literal, trust-proxy,
@@ -86,12 +118,78 @@ instance ID lama **tidak** ikut. Data/lock menolak `/`, folder
 sistem, home bersama/root bersama, symlink final, dan folder
 existing yang bukan data/lock panel terverifikasi; chown rekursif
 hanya sesudah terbukti, dan gagal chown/chmod/tulis = update batal
-+ rollback. Healthcheck wajib membuktikan `PANEL_INSTANCE_ID`
-instance ini (Docker/compose/systemd), termasuk URL IPv6 berkurung.
++ rollback. Bind wajib localhost/IP literal kanonik (hostname lain
+dan scope IPv6 `%eth0` ditolak, IPv6 dinormalkan ke bentuk
+compressed, `PANEL_HOST_BIND=localhost` menjadi `127.0.0.1`).
+Healthcheck wajib membuktikan `ok` + `PANEL_INSTANCE_ID` instance
+ini (Docker/compose/systemd), termasuk URL IPv6 berkurung; hash
+instance di `/healthz` hanya identifier publik, **bukan
+autentikasi/bukti kepemilikan**.
+
+**Stop/rollback/ganti mode:** allowlist data mengenal file panel
+sendiri termasuk `quiesce.lock` dan temp crash persis pola engine
+(`.state-*.tmp`, `.bak-*.tmp`, `state.json.corrupt-<waktu>`,
+`state.json.pre-install-<acak>` run ini saja, sisa crash-nya ditolak
+di depan); pola longgar/file asing
+tetap ditolak. Proses manual dicatat
+PID+starttime+cwd+uid saat terdeteksi dan direvalidasi persis sebelum
+TERM maupun KILL — PID yang sudah mati/dipakai ulang tidak disinyal,
+cwd/uid berubah = stop gagal (fail-closed). Rollback memulihkan
+owner/mode target/program/`.env`/unit/data/lock dari manifest
+`owner-mode.tsv` di backup (dicatat sebelum transaksi, diperbarui
+sesudah stop), bukan tebakan 700/600/644 atau uid mode baru.
+Manifest menolak path ber-newline/tab; capture/restore traverse
+komponen path lewat dir_fd `O_NOFOLLOW`, restore memverifikasi
+containment (target/anak langsung/unit/pohon data-lock), kind,
+`nlink=1` file, device, inode (kecuali file yang diganti rename),
+lalu `fchown`/`fchmod` lewat fd `O_NOFOLLOW`. Semua copy/install/
+hapus rekursif/chown-chmod rekursif transaksi lewat helper dir_fd
+yang sama (tanpa `rm -rf`/`cp -a`/`mv`/`find -exec` path mentah,
+tanpa mengikuti symlink, tanpa menyeberang device); nama temp/tag/
+container rollback selalu acak `O_EXCL`, uji tulis data/lock
+`O_CREAT|O_EXCL|O_NOFOLLOW` nama acak. Rollback fase-aware memeriksa
+keadaan aktual (venv lama/container renamed/data adopsi) sebelum
+bertindak. Ganti
+mode wajib bersih terverifikasi sesudah healthcheck: ke Docker unit
+systemd lama di-disable + di-remove, ke systemd container lama
+di-remove (daemon Docker mati sehingga artefak tidak bisa
+diverifikasi = ditolak); gagal disable/remove = rollback, bukan
+sukses setengah. Unit vendor/runtime (`/usr/lib`, `/lib`,
+`/usr/local/lib`, `/run`), drop-in di basis mana pun, unit
+masked/alias symlink, dan enable symlink ke tujuan asing ditolak
+di depan di semua mode; rollback juga membuktikan keadaan
+enabled/disabled/tidak-ada unit sama seperti sebelumnya. `DASHBOARD_BIND`
+IPv6 ditolak di mode systemd (pakai `127.0.0.1`/`localhost`); IPv6
+hanya `PANEL_HOST_BIND` mode Docker. Data ber-`state.json` dengan
+hardlink (`nlink>1`), file asing di luar allowlist panel, atau owner
+asing ditolak sebelum chown/chmod rekursif (pindahkan file asing
+keluar `data/` dulu) — berlaku juga folder lock. `.dockerignore`
+berisi pola nested/export/secret plus whitelist final program saja
+(`dashboard.py`, `engine.py`, `steel_browser.py`,
+`requirements.txt`, `requirements.lock`, `Dockerfile`,
+`.dockerignore`), dan ikut `PROGRAM_FILES` staging swap installer.
+Build installer wajib dari staging allowlist; `git archive` target
+pun diprune ke allowlist sebelum build/swap, jadi export/secret
+yang ikut ter-commit tidak masuk context. Build manual dianjurkan
+dari staging/git-archive folder bersih, bukan folder panel
+terpasang. Dockerfile memvalidasi kombinasi
+`HAS_LOCK`/`LOCK_SRC`/`ALLOW_UNHASHED_DEPS` **sebelum** COPY apa pun
+(`LOCK_SRC` sembarang tidak pernah masuk layer), lalu menyalin
+`requirements.lock` eksplisit tanpa glob (default lock wajib ada;
+jalur tanpa lock wajib `HAS_LOCK=0` + `LOCK_SRC=requirements.txt` +
+`ALLOW_UNHASHED_DEPS=1` sekaligus), memvalidasi isi requirements
+sebelum pip, dan menyalin program sesudah dependency terpasang.
+Validator requirements menolak
+nama duplikat sesudah normalisasi PEP 503 (`-`/`_`/`.` dan
+besar/kecil setara) di `requirements.txt` maupun lock. `requirements.lock` ber-hash dan digest base image
+terverifikasi **saat ini belum ada** dan tidak dikarang: installer,
+Dockerfile (format digest divalidasi), dan compose fail-closed tanpa
+pengakuan risiko eksplisit di langkah 2.
 
 **Download/git:** download GitHub wajib pin commit diaudit
-`PANEL_STEEL_COMMIT=<sha-40-hex>` (HEAD diverifikasi; branch main
-hanya `PANEL_STEEL_ALLOW_UNPINNED=1`). Sumber/target git dirty
+`PANEL_STEEL_COMMIT=<sha-40-hex>` (HEAD dan origin repository
+`Egipriyanto5/panel-steel` diverifikasi; branch main hanya
+`PANEL_STEEL_ALLOW_UNPINNED=1`). Sumber/target git dirty
 ditolak kecuali `PANEL_STEEL_ALLOW_DIRTY=1`. Target direktori
 berisi file bukan panel atau symlink ditolak, tidak ditimpa.
 Docker jalan uid 10001 + read-only + cap_drop ALL; systemd jalan
@@ -164,8 +262,10 @@ Lalu klik **SIMPAN AKUN**, kemudian **JALANKAN** per akun atau
 Session pertama membuat profile Steel baru; `profileId`-nya
 disimpan otomatis per akun dan dipakai lagi berikutnya.
 
-Perbaiki akun sesi mati / kena Feedback / Suspend: isi username
-yang sama + sessionid baru, parkirnya bersih otomatis.
+Perbaiki akun sesi mati: isi username yang sama + sessionid baru
+(ds_user_id sama). Parkir Feedback/Suspend/budget/pending TIDAK
+bersih otomatis; reset parkir jalur reauth terpisah. Sessionid
+akun IG lain (ds beda) = transplant: profile/pin/UA lama dibuang.
 
 ## Tab dashboard
 
@@ -207,7 +307,7 @@ yang sama + sessionid baru, parkirnya bersih otomatis.
 | `engine.py` | Claim pr.social, cap/jeda, klasifikasi, Auto WD, store |
 | `steel_browser.py` | Session Steel + Playwright CDP + klik Follow/Like |
 | `dashboard.py` | Dashboard web (stdlib saja) |
-| `test_logic.py` | Unit test: `python3 test_logic.py` |
+| `test_logic.py` / `test_steel_patch.py` / `test_poki_audit.py` | Unit test lokal (mock, tanpa live) |
 | `install.sh` | Installer 1 perintah |
 | `docker-compose.yml` / `Dockerfile` | Jalan via Docker |
 
@@ -374,8 +474,7 @@ start/tambah, password non-ASCII aman, sesi idle 30 menit + maks 5, CSP nonce.
 Lock folder privat 0700, export di bawah state lock, installer bind localhost
 + .env 600, systemd hardening, Docker base dipin.
 Catatan: lock akun Panel Lama hanya ikut kalau folder lock sama
-(PANEL_LOCK_DIR sama); jangan dobel jalan manual. CSP script-src-attr masih
-unsafe-inline karena onclick inline dashboard.
+(PANEL_LOCK_DIR sama); jangan dobel jalan manual. CSP `script-src-attr 'none'` + `style-src-attr 'none'` (nonce).
 
 ## Audit Yus 07:35 (bagian installer)
 Installer: pin commit opsional `PANEL_STEEL_COMMIT` (tanpa itu main
@@ -492,4 +591,95 @@ lockout atomik 429, export hash-snapshot 409 bila disk stale,
 resolve wajib confirm+expected, rollback setting/Wallet, import
 schema/`rem` ketat. Patch Yus steel_browser/installer/Docker/
 systemd digabung apa adanya dari zip patch 08:08. Test gabungan
-121 OK lokal; belum live proof, canary tetap sesudah audit ulang.
+121 OK lokal saat itu (riwayat, sudah digantikan); belum live proof.
+
+
+## Audit Yus 08:57 + Poki (engine/dashboard, lokal)
+CAS bind hanya dengan flag steel eksplisit (first-bind/bind-allowed)
++ release/fingerprint/session/pin lengkap, atomik lintas proses
+(state.lock + cek disk/tombstone/klaim/credential); status ok tanpa
+flag ditolak, flag valid non-ok TIDAK bind (09:15). Enrollment candidate
+tersimpan audit-only (tidak auto-trust). UA snapshot per-key,
+egress proof lengkap (password hash snapshot), orphan_possible =
+release_unknown (tanpa retry/rotasi), worker tidak dobel, override
+manual batal oleh STOP fleet lebih baru, key tombstone tidak hidup
+lagi via pool/legacy, state hilang fail-closed, resolve wajib
+expected bertipe + orphan tepat 1 baris, import tombstone dikanon +
+baris invalid ditolak total + rem fleet_stopped_at, dashboard stale
+berbasis hash + gate mutasi permisif, trust-proxy allowlist CIDR
+(`DASHBOARD_TRUSTED_PROXIES`; proxy wajib overwrite/append
+X-Forwarded-For/Proto). **TAHAN live/canary/fleet/update panel lama**
+sampai audit ulang Yus+Poki + integration test engine-steel +
+installer disposable-VM. Belum ada bukti Steel readback nyata,
+requirements.lock ber-hash, atau digest base image terverifikasi.
+
+## Merge patch3 Yus 08:53 (steel/installer, lokal)
+Patch ketiga Yus (`panel-steel-patch-yus-0853.zip`) digabung apa adanya
+untuk `steel_browser.py`, `test_steel_patch.py`, installer, Docker,
+systemd, requirements, `.env.example`, `.gitignore`, `.dockerignore`;
+engine/dashboard/test_logic/test_poki tidak ditimpa. Isi: requests
+no-redirect/stream cap/hard deadline, subprocess nonblocking/cap/env
+minimal/kill terkonfirmasi, Like nested/host/identity recheck,
+fingerprint architecture/kunci/enrollment, gate CAS hanya status ok,
+websocket/API allowlist, installer quiesce.lock/flock/rollback
+sinyal/hardlink restore/artefak/.dockerignore/bind/health.
+**TAHAN live/canary/fleet/update panel lama** sampai audit ulang
+Yus+Poki atas zip gabungan ini + integration test engine-steel +
+installer disposable-VM. `requirements.lock` ber-hash dan digest base
+image terverifikasi tetap belum ada dan tidak dikarang; belum ada
+bukti Steel readback nyata.
+
+## Audit Yus 09:15 + integrasi (engine/dashboard, lokal)
+CAS bind wajib status ok + uncertain False + tidak STOP/disabled/
+fleet-stopped (memori dan disk); cek UA sebelum mutasi (mismatch
+tidak meninggalkan bind separuh); pin first-bind diikat ulang
+seed/profile/key/UA final + device_pin persisten reload, kunci pin
+hanya profile_id, session kedua kompatibel. State restore backup
+bisa save lagi (tidak deadlock), save memvalidasi payload sendiri,
+import sanitize numerik + restore sesudah tombstone menang, key
+re-add sesudah tombstone hidup, enrollment gate ketat, key detached
+dibatalkan, partial proxy port/user tanpa host wajib isi ulang
+password, debit guard-dulu + redirect mati + cap per tugas, trust
+loopback hanya bind loopback/TRUST_PROXY, dict rusak tidak crash.
+Test integrasi `test_integration_steel.py` (engine+steel asli, mock
+transport): first-bind restart session kedua, gate health palsu,
+rotasi, enrollment, orphan, proof, rollback UA, race CAS, partial
+proxy, restore/schema, key re-add. **TAHAN live/canary/fleet/update
+panel lama** sampai audit ulang Yus+Poki + patch Yus berikutnya
+digabung + installer disposable-VM. Belum ada bukti Steel readback
+nyata, requirements.lock ber-hash, atau digest base terverifikasi.
+
+## Merge patch4 Yus 09:11 + Audit Yus 09:28 (lokal)
+Patch4 Yus (`panel-steel-patch-yus-0911.zip`) digabung untuk
+steel_browser/installer/Docker/systemd/requirements/env; engine/
+dashboard/test_logic/test_poki/test_integration tidak ditimpa.
+Integrasi sejati ditulis ulang: mock hanya HTTP Steel create/release,
+CDP worker (balasan dari payload pin/device/UA parent), dan HTTP tes
+proxy; engine + steel parent asli, termasuk restart session kedua,
+rotasi multi-key, race CAS dua proses.
+Fix blocker 09:28: pin global/device legacy dimigrasi ke per-profile
+lalu dibuang (rotasi multi-key tidak macet), slot pin key lama tidak
+diwarisi, enrollment candidate punya jalur operator reauth+expected
+(Setujui fingerprint / Bersihkan candidate di card akun, TTL 7 hari),
+CAS menghormati override manual + key wajib ada di pool disk + cek
+disk walau fresh + binding pin/UA + readback lengkap, transplant
+ds/cookie membuang profile/pin/UA (pending/WD belum selesai = tolak),
+tombstone dikanon+disanitasi allowlist di load/merge/import/export,
+key `added_at` masa depan kalah tombstone, device_pin round-trip,
+ganti proxy/UA/API key ditolak saat worker jalan, snapshot proxy/UA
+lengkap, trust-proxy wajib `DASHBOARD_TRUST_PROXY=1` + CIDR min
+/16 (v4) dan installer mempertahankan `DASHBOARD_TRUSTED_PROXIES`
+(mode Docker + trust-proxy tanpa allowlist ditolak installer dengan
+pesan eksplisit, bukan container mati diam-diam), worker detached
+tidak menghapus registrasi worker baru dan start ditolak selama
+thread lama hidup, WD loop punya handle shutdown, resolve digerbangi
+stale-state, orphan predicate sama engine/dashboard/biaya (termasuk
+session_id kosong), debit fleet satu kolam dengan attempt_history,
+token attempt pemanggil dipertahankan sesudah Steel, dict rusak
+(steel_usage/merge/resolve) tidak crash, export menolak field
+sensitif rekursif.
+**TAHAN live/canary/fleet/update panel lama** sampai audit ulang
+Yus+Poki atas zip ini + installer disposable-VM, lalu canary 1 akun
+sehat 1 attempt stop observasi 24 jam. Belum ada bukti Steel
+readback nyata, requirements.lock ber-hash, atau digest base
+terverifikasi; tidak dikarang.
