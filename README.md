@@ -233,3 +233,20 @@ saat jalan), verifikasi login/target/state sesudah klik di Steel
 challenge/login/feedback sebelum blank_render. UA divalidasi printable
 ASCII `Mozilla/...` 20-512 (rusak = default), dipin per akun/profile,
 snapshot per tugas, UA efektif dicatat di usage Steel.
+
+## Audit Yus 04:39 (fix urutan)
+Canary hanya akun sehat + maks 1 attempt, kedaluwarsa/gagal tidak exempt,
+incident circuit dihitung akun unik. Stop-and-wait nyata (mutasi batal kalau
+worker belum mati), cek gate sebelum claim/session/klik/api-check/WD.
+Pending `action_started`/`click_attempted` tidak klik ulang (api-check saja),
+exception klik = uncertain. Verifikasi login/target/state scope terlihat +
+segmen URL eksak, klasifikasi teks dialog/heading saja. Profile legacy tanpa
+ikatan key tidak dipakai/diasumsikan; UA dipin per profile/key + readback
+`navigator.userAgent` dicatat (ua_effective/ua_match). Import/save tidak reset
+attempt budget/WD intent/history; Feedback health bersih = probe 1 aksi
+(count dipertahankan). Semaphore Steel cek stop + deadline, release retry.
+Wallet sync invalid ditolak; sisa <=0 / budget harian lewat = session ditahan.
+Key invalid (401/403) bukan habis permanen (reset manual). State backup .bak +
+restore korup + banner, schema/clamp semua jalur, CSP + onclick JSON-escaped,
+reauth repair/hapus akun/hapus key, toggle enabled + STOP persisten,
+api-check gagal tidak dicatat OK (pending dipertahankan).

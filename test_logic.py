@@ -721,8 +721,8 @@ class TestP0Yus(unittest.TestCase):
                 seen.append(eng.steel_payload(a,st.settings).get("profileId"))
                 if len(seen)==1: return {"status":"macet","info":"insufficient","steel_create_failed":True,"key_error":"habis","profile_id":"","cost_usd":0}
                 return {"status":"ok","info":"ok","profile_id":"prof-key2","cost_usd":0}
-            e._steel_rotasi(a,"follow",fn); self.assertEqual(seen,["prof-key1",None])
-            self.assertEqual(len(a["steel_profiles"]),2)
+            e._steel_rotasi(a,"follow",fn); self.assertEqual(seen,[None,None])  # legacy tanpa ikatan key tidak dipakai
+            self.assertEqual(len(a["steel_profiles"]),1)
     def test_lock_atomik_fail_closed(self):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d); os.environ["PANEL_LOCK_DIR"]=d
@@ -771,7 +771,7 @@ class TestBlockerYus18(unittest.TestCase):
             a.update(feedback_count=2,feedback_until=time.time()-1); e.test_proxy=lambda akun,attempts=2:(True,"1.2.3.4","")
             # health lewat jalankan palsu: monkeypatch modul tidak perlu, langsung jalur recheck dengan fn health diganti via _jalankan_steel
             orig=e._jalankan_steel; e._jalankan_steel=lambda *x,**k:{"status":"ok","info":"bersih","profile_id":"p"}
-            self.assertTrue(e._recheck_suspend(a,threading.Event())); self.assertEqual(a["feedback_count"],0)
+            self.assertTrue(e._recheck_suspend(a,threading.Event())); self.assertEqual(a["feedback_count"],2); self.assertTrue(a["feedback_probe"])
     def test_generation_stop(self):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d); stop=threading.Event(); e.running["akun1"]=stop; e.generation["akun1"]=3
@@ -789,5 +789,91 @@ class TestBlockerYus18(unittest.TestCase):
         self.assertTrue(sb._verify_login_target(Page(),{"nama":"akun1"},"https://www.instagram.com/target/","follow")[0])
         self.assertFalse(sb._verify_login_target(Page(),{"nama":"lain"},"https://www.instagram.com/target/","follow")[0])
         self.assertTrue(sb._state_sesudah(Page(),"follow"))
+
+class TestAudit0439(unittest.TestCase):
+    def _e(self,d):
+        st=eng.Store(d); e=eng.Engine.__new__(eng.Engine); e.store=st; e._ensure_runtime()
+        e.tambah_keys("steel-key-a1\nsteel-key-a2")
+        st.settings.update(proxy_on=True,proxy_host="gw.dataimpulse.com",proxy_port=823,proxy_user="u",proxy_pass="p",jeda_menit=2)
+        a=eng.new_account("akun1"); a.update(sessionid="s",cookie_token="t",cookie_kd="k"); st.accounts=[a]; st.save(); return e,st,a
+    def test_canary_sehat_satu_attempt_kedaluwarsa(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); st.settings.update(circuit_until=time.time()+3600)
+            a["feedback_count"]=1
+            self.assertIn("bukan akun sehat",e.start("akun1",manual=True))
+            a["feedback_count"]=0; e._worker=lambda *x,**k:None
+            self.assertIn("JALAN",e.start("akun1",manual=True))
+            self.assertIsNotNone(e._reserve_attempt(a,bypass_jeda=True))
+            a["last_action"]=0
+            self.assertIsNone(e._reserve_attempt(a,bypass_jeda=True))  # attempt ke-2
+            self.assertFalse(e._gate("akun1"))
+            st.settings["canary_until"]=time.time()-1
+            self.assertIn("kedaluwarsa",e.start("akun1",manual=True))
+    def test_incident_unik_bukan_kejadian(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d)
+            for _ in range(3): e._catat_incident(a,"suspend")
+            self.assertFalse(e._circuit_aktif())
+    def test_pending_action_started_tidak_klik(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d)
+            a["pending_task"]={"id":9,"action":"follow","target":"x","claimed_at":time.time(),"state":"action_started","click_attempted":True}
+            called=[]; e._api_check=lambda *x,**k:(called.append(1),True)[1]
+            self.assertTrue(e._satu_tugas(a,threading.Event()))
+            self.assertEqual(called,[1]); self.assertIsNone(a["pending_task"]); self.assertGreater(a["rest_until"],time.time())
+            a["pending_task"]={"id":"jahat","action":"follow","target":"x","state":"claimed"}
+            self.assertIsNone(eng.valid_pending(a["pending_task"]))
+    def test_import_tidak_reset_budget_wd(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); now=time.time()
+            a.update(attempt_history=[now],history=[now],last_action=now,wd_intent={"key":"k","amount":0.5},wd_armed=False,enabled=False)
+            st.save()
+            e.import_data(json.dumps({"settings":{"max_jam":100},"accounts":[{"nama":"akun1","sessionid":"s2","attempt_history":[],"enabled":True}]}))
+            a=st.find("akun1")
+            self.assertEqual(len(a["attempt_history"]),1); self.assertIsNotNone(a["wd_intent"])
+            self.assertFalse(a["enabled"]); self.assertEqual(st.settings["max_jam"],10)
+    def test_wallet_budget_stop_dan_invalid_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d)
+            st.settings.update(wallet_balance_usd=1.0,wallet_sync_at=time.time()-10)
+            st.steel_usage=[{"time":int(time.time()),"cost_usd":2.0,"ok":True}]
+            self.assertTrue(eng.biaya_summary(st)["budget_stop"])
+            self.assertIsNone(e._reserve_attempt(a,bypass_jeda=True))
+            eng.mark_key_error(st.settings,eng.public_keys(st.settings)[0]["id"],"invalid")
+            self.assertEqual(eng.public_keys(st.settings)[0]["status"],"invalid")
+    def test_ua_readback_dan_klik_exception(self):
+        import steel_browser as sb
+        class Page:
+            url="https://www.instagram.com/target/"
+            def evaluate(s,x): return {"ua":eng.DEFAULT_USER_AGENT,"platform":"Android","mobile":True,"w":412,"h":915,"touch":5}
+        info=sb._ua_readback(Page(),{"nama":"akun1"},dict(eng.DEFAULT_SETTINGS))
+        self.assertTrue(info["ua_match"])
+        class Btn:
+            first=None
+            def __init__(s): s.first=s
+            def count(s): return 1
+            def is_visible(s): return True
+            def click(s,timeout=0): raise RuntimeError("klik gagal")
+        class P2:
+            def get_by_role(s,*a,**k): return Btn() if k.get("name")=="Follow" else type("E",(),{"count":lambda x:0,"first":None})()
+        acc={}
+        with self.assertRaises(RuntimeError): sb._klik_follow(P2(),acc)
+        self.assertTrue(acc["_click_attempted"])
+    def test_enabled_stopped_wd_gate_dan_state_backup(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); a["balance"]=1.0; st.save()
+            self.assertIn("DINONAKTIFKAN",e.toggle_enabled("akun1"))
+            self.assertEqual(e._withdraw(a)["status"],"skip")
+            self.assertTrue(os.path.exists(os.path.join(d,"state.json.bak")))
+            open(os.path.join(d,"state.json"),"w").write("{rusak")
+            st2=eng.Store(d); self.assertTrue(st2.corrupt_restored); self.assertEqual(len(st2.accounts),1)
+    def test_stop_wait_dan_repair_reauth(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d)
+            with self.assertRaises(ValueError): e.add_account("akun1","","sessionid-baru")
+            e.add_account("akun1","","sessionid-baru",reauth=True)
+            self.assertEqual(st.find("akun1")["sessionid"],"sessionid-baru")
+            self.assertIn("reauth",e.delete_account("akun1"))
+
 
 if __name__=="__main__": unittest.main(verbosity=1)
