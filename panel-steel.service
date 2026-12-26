@@ -2,6 +2,7 @@
 Description=Panel Steel
 After=network.target
 [Service]
+User=__PANEL_USER__
 WorkingDirectory=/opt/panel-steel
 EnvironmentFile=/opt/panel-steel/.env
 ExecStart=/opt/panel-steel/venv/bin/python dashboard.py

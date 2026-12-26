@@ -7,7 +7,8 @@ import time
 import unittest
 
 import engine as eng
-os.environ.setdefault("PANEL_STAGGER_DETIK","0")
+# Stagger produksi hard-min 20 detik; test mematikan slot eksplisit.
+eng.Engine._reserve_stagger=lambda self: 0
 
 NOW = 1_800_000_000.0
 
@@ -220,7 +221,8 @@ class TestProxyDanSteel(unittest.TestCase):
             e, st, a = self._engine_proxy(d)
             urls = []
             def fake_get(url, proxies=None, timeout=None):
-                urls.append(proxies["https"])
+                if "ipify" in url: urls.append(proxies["https"])
+                else: return Resp(200, "ID")
                 if len(urls) < 2:
                     raise ConnectionError("proxy gagal")
                 return Resp(200, "203.0.113.9")
@@ -286,9 +288,8 @@ class TestProxyDanSteel(unittest.TestCase):
                 if len(mulai) == 3:
                     selesai.set()
             e._worker = worker_palsu
-            lama=eng.STAGGER_DETIK; eng.STAGGER_DETIK=0
-            try: pesan = e.start_all()
-            finally: eng.STAGGER_DETIK=lama
+            e._reserve_stagger=lambda: 0  # stagger hard-min 20s, test slot dimatikan eksplisit
+            pesan = e.start_all()
             self.assertEqual(pesan.count("JALAN."), 3)
             self.assertIn("JALAN", pesan)
             self.assertTrue(selesai.wait(5))
@@ -781,23 +782,32 @@ class TestBlockerYus18(unittest.TestCase):
     def test_verify_target_login_state(self):
         import steel_browser as sb
         class Btn:
-            def __init__(s,n):s.n=n
+            def __init__(s,n):s.n=n; s.first=s
             def count(s):return s.n
+            def nth(s,i):return s
+            def is_visible(s):return s.n>0
+            def bounding_box(s):return {"width":10,"height":10}
         class Page:
             url="https://www.instagram.com/target/"
-            def evaluate(s,x):return ["/akun1/"]
+            def evaluate(s,x,*a):
+                if "nav_profile" in str(x): return {"nav_profile":bool(a and a[0]=="akun1"),"icons":["home","search"],"edit_profile":False,"login_cta":False}
+                return 1
             def get_by_role(s,*a,**k):return Btn(1 if k.get("name")=="Following" else 0)
             def locator(s,x):
                 outer=s
                 class Scope:
                     first=None
                     def __init__(q): q.first=q
+                    def count(q): return 1
+                    def nth(q,i): return q
+                    def is_visible(q): return True
+                    def bounding_box(q): return {"width":10,"height":10}
                     def get_by_role(q,*a,**k): return outer.get_by_role(*a,**k)
                     def locator(q,x): return Btn(0)
                 return Scope()
         self.assertTrue(sb._verify_login_target(Page(),{"nama":"akun1"},"https://www.instagram.com/target/","follow")[0])
         self.assertFalse(sb._verify_login_target(Page(),{"nama":"lain"},"https://www.instagram.com/target/","follow")[0])
-        self.assertTrue(sb._state_sesudah(Page(),"follow"))
+        self.assertTrue(sb._state_sesudah(Page(),"follow","target"))
 
 class TestAudit0439(unittest.TestCase):
     def _e(self,d):
@@ -858,24 +868,34 @@ class TestAudit0439(unittest.TestCase):
         import steel_browser as sb
         class Page:
             url="https://www.instagram.com/target/"
-            def evaluate(s,x): return {"ua":eng.DEFAULT_USER_AGENT,"platform":"Android","mobile":True,"w":412,"h":915,"touch":5}
+            def evaluate(s,x): return {"ua":eng.DEFAULT_USER_AGENT,"platform":"Android","mobile":True,"w":412,"h":915,"touch":5,
+              "brands":[{"brand":"Chromium","version":"137"},{"brand":"Google Chrome","version":"137"}],
+              "hi":{"platform":"Android","mobile":True,"architecture":"arm","bitness":"64","model":"Pixel","platformVersion":"10","uaFullVersion":"137.0.0.0","fullVersionList":[{"brand":"Google Chrome","version":"137.0.0.0"}]},
+              "hi_err":"","nav_platform":"Linux armv8l","vendor":"Google Inc.","screen_w":412,"screen_h":915,"dpr":2.0,"coarse":True}
         info=sb._ua_readback(Page(),{"nama":"akun1"},dict(eng.DEFAULT_SETTINGS))
         self.assertTrue(info["ua_match"])
         class Btn:
             first=None
             def __init__(s): s.first=s
             def count(s): return 1
+            def nth(s,i): return s
             def is_visible(s): return True
+            def bounding_box(s): return {"width":10,"height":10}
             def click(s,timeout=0): raise RuntimeError("klik gagal")
         class P2:
+            def evaluate(s,x,*a): return 1
             def locator(s,x):
                 class Scope:
                     first=None
                     def __init__(q): q.first=q
+                    def count(q): return 1
+                    def nth(q,i): return q
+                    def is_visible(q): return True
+                    def bounding_box(q): return {"width":10,"height":10}
                     def get_by_role(q,*a,**k): return Btn() if k.get("name")=="Follow" else type("E",(),{"count":lambda x:0,"first":None})()
                 return Scope()
         acc={}
-        with self.assertRaises(RuntimeError): sb._klik_follow(P2(),acc)
+        with self.assertRaises(RuntimeError): sb._klik_follow(P2(),acc,"target")
         self.assertTrue(acc["_click_attempted"])
     def test_enabled_stopped_wd_gate_dan_state_backup(self):
         with tempfile.TemporaryDirectory() as d:
@@ -939,7 +959,18 @@ class TestAudit0714(unittest.TestCase):
             import steel_browser as sb
             class Page:
                 url="https://www.instagram.com/p/AbC/"
-                def evaluate(s,x): return ["/akun1/"]
+                def evaluate(s,x,*a):
+                    if "nav_profile" in str(x): return {"nav_profile":True,"icons":["home","search"],"edit_profile":False,"login_cta":False}
+                    return 1
+                def locator(s,x):
+                    class Scope:
+                        first=None
+                        def __init__(q): q.first=q
+                        def count(q): return 1
+                        def nth(q,i): return q
+                        def is_visible(q): return True
+                        def bounding_box(q): return {"width":10,"height":10}
+                    return Scope()
             self.assertTrue(sb._verify_login_target(Page(),{"nama":"akun1"},"https://www.instagram.com/p/AbC/","like")[0])
             self.assertFalse(sb._verify_login_target(Page(),{"nama":"akun1"},"https://www.instagram.com/p/abc/","like")[0])
     def test_403_bukan_invalid_dan_credits_ketat(self):
@@ -1023,6 +1054,70 @@ class TestAudit0725(unittest.TestCase):
             s1=e._ambil_slot_steel(a,timeout=1); self.assertTrue(s1)
             self.assertIsNone(e._ambil_slot_steel(a,timeout=0.2))
             e._lepas_slot_steel(s1)
+
+
+class TestAudit0735(unittest.TestCase):
+    def _e(self,d):
+        st=eng.Store(d); e=eng.Engine.__new__(eng.Engine); e.store=st; e._ensure_runtime(); e.pr=eng.PrClient(st); e.wd_lock=threading.Lock()
+        e.tambah_keys("steel-key-e1\nsteel-key-e2")
+        st.settings.update(proxy_on=True,proxy_host="gw.dataimpulse.com",proxy_port=823,proxy_user="u",proxy_pass="p",jeda_menit=2,wallet_balance_usd=30,wallet_sync_at=time.time())
+        a=eng.new_account("akun1"); a.update(sessionid="111111%3Aabc",cookie_token="<redacted>",cookie_kd="kd1"); st.accounts=[a]; st.save(); return e,st,a
+    def test_save_gagal_wd_tidak_post_dan_saldo_unknown_skip(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); a["balance"]=1.0
+            e.pr.fetch_wallet=lambda akun:{"balance":None,"wallet":"0x"+"1"*40,"blocked":""}
+            self.assertEqual(e._withdraw(a)["status"],"skip")  # saldo basi tidak dipakai
+            e.pr.fetch_wallet=lambda akun:{"balance":1.0,"wallet":"0x"+"1"*40,"blocked":""}
+            post=[]
+            e.pr._post=lambda *x,**k:post.append(1) or {"ok":True}
+            orig=st.save; st.save=lambda:False
+            try: r=e._withdraw(a)
+            finally: st.save=orig
+            self.assertEqual(r["status"],"skip"); self.assertEqual(post,[])  # intent gagal simpan = tidak POST
+    def test_canary_sakit_pending_resolve_dan_resolve_manual(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d)
+            st.settings.update(circuit_until=time.time()+3600,canary_nama="akun1",canary_until=time.time()+3600,canary_attempts=1,canary_failed=True)
+            a["feedback_count"]=1; a["stopped"]=True
+            a["pending_task"]={"id":9,"action":"follow","target":"x","claimed_at":time.time(),"state":"uncertain","click_attempted":True}
+            self.assertTrue(e._gate("akun1"))  # penyelesaian pending tidak deadlock
+            self.assertIn("reauth",e.resolve_pending("akun1"))
+            self.assertIn("diselesaikan",e.resolve_pending("akun1",reauth=True))
+            self.assertIsNone(a["pending_task"]); self.assertIn("9",a["blocked_tasks"])
+    def test_export_tombstone_rem_import_restrictive(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); e.delete_account("akun1",reauth=True)
+            st.settings.update(circuit_until=time.time()+3600,fleet_stopped=True)
+            data=e.export_data(); self.assertIn("akun1",data["deleted"]); self.assertTrue(data["rem"]["fleet_stopped"])
+        with tempfile.TemporaryDirectory() as d2:
+            e2,st2,a2=self._e(d2)
+            e2.import_data(json.dumps(data))
+            self.assertTrue(st2.settings["fleet_stopped"]); self.assertGreater(st2.settings["circuit_until"],time.time())
+            self.assertIn("akun1",st2.deleted)
+    def test_import_tidak_melemahkan_ritme_dan_pending_rusak(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); st.settings.update(jeda_menit=6,max_jam=3,fleet_attempt_jam=3); st.save()
+            e.import_data(json.dumps({"settings":{"jeda_menit":2,"max_jam":10,"fleet_attempt_jam":9},
+              "accounts":[{"nama":"baru1","sessionid":"222222%3Ax","pending_task":{"state":"aneh"}}]}))
+            self.assertEqual(st.settings["jeda_menit"],6); self.assertEqual(st.settings["max_jam"],3)
+            self.assertEqual(st.settings["fleet_attempt_jam"],3)
+            self.assertGreater(st.find("baru1")["rest_until"],time.time())  # pending rusak karantina
+    def test_klasifikasi_query_dan_wallet_masa_depan(self):
+        self.assertEqual(eng.classify_page("","https://www.instagram.com/akun1/?next=/challenge/"),"ok")
+        s=dict(eng.DEFAULT_SETTINGS); s["wallet_sync_at"]=time.time()+99999; eng.normalize_settings(s)
+        self.assertEqual(s["wallet_sync_at"],0)
+    def test_key_in_use_limit_dan_prune_rusak(self):
+        s=dict(eng.DEFAULT_SETTINGS); eng.add_keys(s,"steel-key-zzzz")
+        eng.ensure_key_pool(s)[0]["in_use"]=99
+        self.assertIsNone(eng.pick_key(s))
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); a["blocked_tasks"]={"1":"rusak"}; a["claimed_at"]={"2":None}; a["queue_at"]={"3":"x"}
+            e._prune_queue(a); self.assertEqual(a["blocked_tasks"],{})
+    def test_start_satu_akun_tidak_buka_fleet_wd(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); e.stop_all(); e._worker=lambda *x,**k:None
+            self.assertIn("JALAN",e.start("akun1",manual=True,reauth=True))
+            self.assertTrue(st.settings["fleet_stopped"])  # WD fleet tetap berhenti
 
 
 if __name__=="__main__": unittest.main(verbosity=1)

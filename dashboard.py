@@ -112,6 +112,7 @@ label{font-size:13px;color:var(--muted);font-weight:650}.kecil{font-size:12px;co
 .empty{padding:36px;text-align:center;color:var(--muted)}
 @media(max-width:1050px){.app{grid-template-columns:1fr}.sidebar{position:static;height:auto}.nav{grid-template-columns:repeat(4,1fr)}.side-card{display:none}.command{left:14px;right:14px}.hero,.cost-hero{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(3,1fr)}}
 @media(max-width:760px){.main{padding:18px 12px 150px}.nav{grid-template-columns:repeat(2,1fr)}.grid,.form-grid{grid-template-columns:1fr}.kpis{grid-template-columns:repeat(2,1fr)}.cost-grid{grid-template-columns:repeat(2,1fr)}.command{flex-wrap:wrap}.command .state{width:100%}.command .btn{flex:1 1 42%}}
+.w-auto{width:auto}.w-full{width:100%}.mt16{margin-top:16px}.mb12{margin-bottom:12px}.mb16{margin-bottom:16px}.m60{margin:6px 0}.minw0{min-width:0}.big22{font-size:22px;font-weight:900;margin:6px 0 2px}
 </style></head><body>
 <div class="app">
 <aside class="sidebar">
@@ -121,16 +122,34 @@ label{font-size:13px;color:var(--muted);font-weight:650}.kecil{font-size:12px;co
 </aside>
 <main class="main">
  <header class="topbar"><div><h2 id="judul">Ringkasan operasi</h2><p id="subjudul"></p></div>
- <div class="top-actions"><button class="btn" onclick="tab='setting';gambar()">＋ Tambah akun</button>
- <button class="btn" onclick="logout()">Logout</button></div></header>
+ <div class="top-actions"><button class="btn" data-act="set" data-var="tab" data-val="setting">＋ Tambah akun</button>
+ <button class="btn" data-act="logout">Logout</button></div></header>
  <div id="msg"></div><div id="isi">Memuat…</div>
 </main></div>
 <div class="command"><div class="state" id="bawah"></div>
-<button class="btn primary" onclick="aksi('start_all')">▶ Jalankan semua</button>
-<button class="btn" onclick="aksi('start_ulang')">↻ Jalankan ulang</button>
-<button class="btn" onclick="aksi('cek')">Cek</button>
-<button class="btn danger" onclick="aksi('stop_all')">■ Stop semua</button></div>
+<button class="btn primary" data-act="aksi" data-cmd="start_all">▶ Jalankan semua</button>
+<button class="btn" data-act="aksi" data-cmd="start_ulang">↻ Jalankan ulang</button>
+<button class="btn" data-act="aksi" data-cmd="cek">Cek</button>
+<button class="btn danger" data-act="aksi" data-cmd="stop_all">■ Stop semua</button></div>
 <script>
+document.addEventListener("click",e=>{const el=e.target.closest("[data-act]");if(!el)return;const a=el.dataset.act;
+ if(a==="aksi")aksi(el.dataset.cmd,el.dataset.nama||"");
+ else if(a==="set"){const v=el.dataset.val;if(el.dataset.var==="tab")tab=v;else if(el.dataset.var==="filter")filter=v;else if(el.dataset.var==="histCat")histCat=v;else if(el.dataset.var==="wdFilter")wdFilter=v;gambar();}
+ else if(a==="hapusAkun")hapusAkun(el.dataset.nama);
+ else if(a==="resetParkir")resetParkir(el.dataset.nama);
+ else if(a==="keyHapus"){if(confirm("Hapus key ini dari stok?"))keyAksi("hapus",el.dataset.id);}
+ else if(a==="keyReset")keyAksi("reset",el.dataset.id);
+ else if(window[a])window[a]();});
+document.addEventListener("input",e=>{const el=e.target.closest("[data-input]");if(!el)return;
+ if(el.dataset.input==="cari"){cari=el.value;gambarDaftar();}
+ else if(el.dataset.input==="histCari"){histCari=el.value;gambar();}});
+document.addEventListener("change",e=>{const el=e.target.closest("[data-change]");if(!el)return;
+ if(el.dataset.change==="pilihFile")pilihFile(el);
+ else if(el.dataset.change==="urut"){urut=el.value;gambarDaftar();}});
+new MutationObserver(()=>{document.querySelectorAll("[data-w]").forEach(el=>el.style.width=Math.max(0,Math.min(100,parseFloat(el.dataset.w)||0))+"%");
+ document.querySelectorAll("[data-bg]").forEach(el=>el.style.background=el.dataset.bg);
+ document.querySelectorAll("[data-display]").forEach(el=>el.style.display=el.dataset.display);}).observe(document.documentElement,{childList:true,subtree:true});
+
 let csrf="",data=null,tab="dashboard",cari="",filter="semua",urut="status",wdFilter="semua",histCat="semua",histCari="";
 let impFile=null,impStatus="",impErr=false,impBusy=false,impPct=-1;
 const $=id=>document.getElementById(id);
@@ -154,35 +173,35 @@ function kartu(a){const[cc,bc]=kelas(a),max=data.settings.max_hari||240;
  const pct=Math.min(100,a.hari_ini/max*100);
  return `<article class="panel card ${cc}"><div class="card-top">
  <div class="avatar">${esc(a.nama.slice(0,2).toUpperCase())}</div>
- <div style="min-width:0"><h4>@${esc(a.nama)}</h4><div class="meta">Status ${esc(a.status)}${a.running?" · jalan":""}${a.target&&a.target!=="-"?" · target "+esc(a.target):""}</div></div>
+ <div class="minw0"><h4>@${esc(a.nama)}</h4><div class="meta">Status ${esc(a.status)}${a.running?" · jalan":""}${a.target&&a.target!=="-"?" · target "+esc(a.target):""}</div></div>
  <span class="badge ${bc}">${a.enabled?"":"NONAKTIF · "}${a.stopped?"STOP · ":""}${esc(a.status)}</span></div>
  <div class="card-stats"><div><span>Saldo</span><b>${a.balance>=0?uang(a.balance):"-"}</b></div>
  <div><span>Tugas 24 jam</span><b>${a.hari_ini}/${max}</b></div>
  <div><span>Antrean / Review</span><b>Q${a.queue} · A${a.approved>=0?a.approved:"-"}/R${a.review>=0?a.review:"-"}</b></div></div>
  <div class="progress-label"><span>Pemakaian cap harian</span><span>${Math.round(pct)}%</span></div>
- <div class="progress"><i style="width:${pct}%"></i></div>
+ <div class="progress"><i data-w="${pct}"></i></div>
  <div class="ip"><span>🌐 IP proxy: ${a.proxy_ip?esc(a.proxy_ip):(a.proxy_on?"belum dicek":"proxy mati")}</span>
  <span>◈ profile Steel ${a.profile_set?"tersimpan":"belum"}</span>
  ${a.last_steel_session_url?bukti(a.last_steel_session_url,a.last_steel_session_id,"Session terakhir"):""}
  ${a.last_error_steel_session_url&&a.last_error_steel_session_id!==a.last_steel_session_id?bukti(a.last_error_steel_session_url,a.last_error_steel_session_id,"Bukti error terakhir"):""}</div>
  ${a.info?`<p class="warn">! ${esc(a.info)}${sisa(a.feedback_until||a.suspend_recheck_at||a.rest_until)}</p>`:""}
- <div class="actions">${a.running?`<button class="btn danger small" onclick="aksi('stop',${jsq(a.nama)})">■ Stop akun</button>`
-  :`<button class="btn primary small" onclick="aksi('start',${jsq(a.nama)})">${a.tab==="akun"?"▶ Jalankan":"↻ Coba lagi"}</button>`}
- <button class="btn small" onclick="aksi('ganti_ip',${jsq(a.nama)})">Ganti IP</button>
- <button class="btn small" onclick="resetParkir(${jsq(a.nama)})">Reset parkir</button>
- <button class="btn small" onclick="aksi('toggle',${jsq(a.nama)})">${a.enabled?"Nonaktifkan":"Aktifkan"}</button>
- <button class="btn small" onclick="hapusAkun(${jsq(a.nama)})">Hapus</button></div></article>`;}
+ <div class="actions">${a.running?`<button class="btn danger small" data-act="aksi" data-cmd="stop" data-nama="${esc(a.nama)}">■ Stop akun</button>`
+  :`<button class="btn primary small" data-act="aksi" data-cmd="start" data-nama="${esc(a.nama)}">${a.tab==="akun"?"▶ Jalankan":"↻ Coba lagi"}</button>`}
+ <button class="btn small" data-act="aksi" data-cmd="ganti_ip" data-nama="${esc(a.nama)}">Ganti IP</button>
+ <button class="btn small" data-act="resetParkir" data-nama="${esc(a.nama)}">Reset parkir</button>
+ <button class="btn small" data-act="aksi" data-cmd="toggle" data-nama="${esc(a.nama)}">${a.enabled?"Nonaktifkan":"Aktifkan"}</button>
+ <button class="btn small" data-act="hapusAkun" data-nama="${esc(a.nama)}">Hapus</button></div></article>`;}
 function navGambar(){const st=data.stats,b=data.biaya;
  const tabs=[["dashboard","⌂","Ringkasan",""],["akun","◎","Akun",st.aktif],
  ["feedback","◷","Feedback",st.feedback],["suspend","⛔","Suspend",st.suspend],
  ["biaya","$","Biaya Steel",b.alert?"!":b.keys_sehat],["wd","⇩","Log WD",""],
  ["riwayat","≡","Riwayat",""],["setting","⚙","Setting",""]];
- $("nav").innerHTML=tabs.map(([k,i,n,c])=>`<button class="${tab===k?"on":""}" onclick="tab='${k}';gambar()"><span>${i}</span>${n}${c!==""?`<span class="count">${c}</span>`:""}</button>`).join("");
+ $("nav").innerHTML=tabs.map(([k,i,n,c])=>`<button class="${tab===k?"on":""}" data-act="set" data-var="tab" data-val="${k}"><span>${i}</span>${n}${c!==""?`<span class="count">${c}</span>`:""}</button>`).join("");
  $("sideBiaya").innerHTML=`<div class="eyebrow">Biaya Steel</div>
- <div style="font-size:22px;font-weight:900;margin:6px 0 2px">${b.sisa_estimasi===null?"belum sync":uang(b.sisa_estimasi)} <span class="kecil">estimasi sisa</span></div>
+ <div class="big22">${b.sisa_estimasi===null?"belum sync":uang(b.sisa_estimasi)} <span class="kecil">estimasi sisa</span></div>
  <p>Burn ${uang(b.burn_per_hari)}/hari${b.habis_hari!==null?" · habis ±"+b.habis_hari+" hari":""}<br>
  Stok key sehat: <b>${b.keys_sehat}/${b.keys.length}</b> (rotasi otomatis)</p>
- <button class="btn small" style="width:100%" onclick="tab='biaya';gambar()">Lihat biaya & stok key</button>`;
+ <button class="btn small" class="w-full" data-act="set" data-var="tab" data-val="biaya">Lihat biaya & stok key</button>`;
  $("bawah").innerHTML=`<b>${st.running?"Sistem berjalan":"Sistem berhenti"}</b>${st.aktif} aktif · ${st.feedback} Feedback · ${st.suspend} Suspend`;}
 function gambar(){if(!data||!data.stats)return;navGambar();
  const st=data.stats,b=data.biaya,s=data.settings;
@@ -204,7 +223,7 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   <div class="mini"><span>Biaya Steel hari ini</span><b>${uang(b.hari_ini)}</b></div>
   <div class="mini"><span>Session Steel tercatat</span><b>${b.sessions}</b></div></div></article>
   <article class="panel safety"><div class="eyebrow">Rem keamanan P0</div>
-  <h3 style="margin:6px 0">${data.circuit_until&&data.circuit_until>Date.now()/1000?"Circuit breaker AKTIF":"Fleet terkendali"}</h3>
+  <h3 class="m60">${data.circuit_until&&data.circuit_until>Date.now()/1000?"Circuit breaker AKTIF":"Fleet terkendali"}</h3>
   <div class="safety-list"><div><span>Paralel Steel (hard cap 3)</span><b>${s.paralel}</b></div>
   <div><span>Attempt budget fleet/jam</span><b>${s.fleet_attempt_jam}</b></div>
   <div><span>Circuit breaker</span><b>${data.circuit_until&&data.circuit_until>Date.now()/1000?"AKTIF"+sisa(data.circuit_until):"tidak aktif"}${data.canary_nama?" · canary "+esc(data.canary_nama):""}</b></div>
@@ -214,26 +233,26 @@ function gambar(){if(!data||!data.stats)return;navGambar();
    ["STOP",st.stop,"Berhenti / sesi mati","#fb7185","akun"],
    ["Feedback",st.feedback,"Cooldown total","#f59e0b","feedback"],
    ["Suspend",st.suspend,"Checkpoint terparkir","#e879f9","suspend"]]
-   .map(([n,v,d,c,t])=>`<button class="panel kpi" onclick="tab='${t}';gambar()"><span class="label"><span class="dot" style="background:${c}"></span>${n}</span><b>${v}</b><span>${d}</span></button>`).join("")}</div>
+   .map(([n,v,d,c,t])=>`<button class="panel kpi" data-act="set" data-var="tab" data-val="${t}"><span class="label"><span class="dot" data-bg="${c}"></span>${n}</span><b>${v}</b><span>${d}</span></button>`).join("")}</div>
   <div class="alerts">
   ${data.state_corrupt_no_backup?`<div class="alert rose"><div><h3>State korup tanpa backup valid — panel fail-closed</h3><p>Pulihkan state.json, akun tidak jalan.</p></div></div>`:""}${data.corrupt_restored?`<div class="alert rose"><div><h3>State korup dipulihkan dari backup</h3><p>Cek akun/parkir/pending sebelum jalan.</p></div></div>`:""}
   ${b.wallet_belum_sync?`<div class="alert rose"><div><h3>Saldo Wallet Steel belum sync</h3><p>Session ditahan (fail-closed) sampai sync di Biaya Steel.</p></div></div>`:""}
   ${b.release_unknown?`<div class="alert amber"><div><h3>${b.release_unknown} session release tidak terkonfirmasi</h3><p>Cek orphan di dashboard Steel.</p></div></div>`:""}
   ${b.budget_stop&&!b.wallet_belum_sync?`<div class="alert rose"><div><h3>Budget/sisa kredit Steel habis</h3><p>Session baru ditahan sampai sync/top-up.</p></div></div>`:""}
-  ${b.alert?`<div class="alert amber"><div><h3>Estimasi kredit Steel menipis</h3><p>Sisa ${uang(b.sisa_estimasi)} · burn ${uang(b.burn_per_hari)}/hari. Tambah stok API key / top-up.</p></div><button class="btn small" onclick="tab='biaya';gambar()">Biaya Steel</button></div>`:""}
-  ${b.keys_sehat===0?`<div class="alert rose"><div><h3>Tidak ada API key Steel sehat</h3><p>Semua key habis/cooldown. Tambah key baru di Biaya Steel.</p></div><button class="btn small" onclick="tab='biaya';gambar()">Tambah key</button></div>`:""}
-  ${st.feedback?`<div class="alert amber"><div><h3>${st.feedback} akun Feedback cooldown</h3><p>Berhenti total, recheck 1x sesudah cooldown.</p></div><button class="btn small" onclick="tab='feedback';gambar()">Tinjau</button></div>`:""}
-  ${st.suspend?`<div class="alert rose"><div><h3>${st.suspend} akun Suspend/checkpoint</h3><p>Jangan pulihkan massal.</p></div><button class="btn small" onclick="tab='suspend';gambar()">Tinjau</button></div>`:""}
+  ${b.alert?`<div class="alert amber"><div><h3>Estimasi kredit Steel menipis</h3><p>Sisa ${uang(b.sisa_estimasi)} · burn ${uang(b.burn_per_hari)}/hari. Tambah stok API key / top-up.</p></div><button class="btn small" data-act="set" data-var="tab" data-val="biaya">Biaya Steel</button></div>`:""}
+  ${b.keys_sehat===0?`<div class="alert rose"><div><h3>Tidak ada API key Steel sehat</h3><p>Semua key habis/cooldown. Tambah key baru di Biaya Steel.</p></div><button class="btn small" data-act="set" data-var="tab" data-val="biaya">Tambah key</button></div>`:""}
+  ${st.feedback?`<div class="alert amber"><div><h3>${st.feedback} akun Feedback cooldown</h3><p>Berhenti total, recheck 1x sesudah cooldown.</p></div><button class="btn small" data-act="set" data-var="tab" data-val="feedback">Tinjau</button></div>`:""}
+  ${st.suspend?`<div class="alert rose"><div><h3>${st.suspend} akun Suspend/checkpoint</h3><p>Jangan pulihkan massal.</p></div><button class="btn small" data-act="set" data-var="tab" data-val="suspend">Tinjau</button></div>`:""}
   </div><div class="section-head"><div><h3>Akun</h3><p>Preview akun tab Akun.</p></div>
-  <button class="btn" onclick="tab='akun';gambar()">Lihat semua</button></div>
+  <button class="btn" data-act="set" data-var="tab" data-val="akun">Lihat semua</button></div>
   <div class="grid">${data.accounts.filter(a=>a.tab==="akun").slice(0,6).map(kartu).join("")||'<div class="panel empty">Belum ada akun.</div>'}</div>`;
  }else if(["akun","feedback","suspend"].includes(tab)){
   h=`<div class="section-head"><div><h3>${judul[0]}</h3><p>${judul[1]}</p></div>
-  <button class="btn primary" onclick="tab='setting';gambar()">＋ Tambah / perbaiki akun</button></div>`;
-  if(tab==="akun")h+=`<div class="panel toolbar"><div class="search"><input placeholder="Cari akun…" value="${esc(cari)}" oninput="cari=this.value;gambarDaftar()"></div>
+  <button class="btn primary" data-act="set" data-var="tab" data-val="setting">＋ Tambah / perbaiki akun</button></div>`;
+  if(tab==="akun")h+=`<div class="panel toolbar"><div class="search"><input placeholder="Cari akun…" value="${esc(cari)}" data-input="cari"></div>
   <div class="chips">${[["semua","Semua"],["jeda","● Jeda"],["stop","● STOP"],["macet","● Macet"],["siap_wd","● Siap WD"],["sesi","Sesi Mati"]]
-   .map(([k,n])=>`<button class="chip ${filter===k?"on":""}" onclick="filter='${k}';gambar()">${n}</button>`).join("")}</div>
-  <select onchange="urut=this.value;gambarDaftar()"><option value="status">Urutkan: Status</option>
+   .map(([k,n])=>`<button class="chip ${filter===k?"on":""}" data-act="set" data-var="filter" data-val="${k}">${n}</button>`).join("")}</div>
+  <select data-change="urut"><option value="status">Urutkan: Status</option>
   <option value="saldo" ${urut==="saldo"?"selected":""}>Urutkan: Saldo</option>
   <option value="nama" ${urut==="nama"?"selected":""}>Urutkan: Nama</option></select></div><div id="daftar"></div>`;
   else{const list=data.accounts.filter(a=>a.tab===tab);
@@ -253,7 +272,7 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   <label>Saldo Wallet terakhir (USD)</label><input id="w_saldo" type="number" step="0.01" value="${b.wallet_balance_usd||""}" placeholder="<<< ISI SALDO WALLET STEEL DI SINI >>>">
   <label>Alert kalau sisa di bawah (USD)</label><input id="w_alert" type="number" step="0.01" value="${s.cost_alert_usd}">
   <label>Budget Steel/hari USD (0 = mati, lewat = session ditahan)</label><input id="w_budget" type="number" step="0.01" value="${s.steel_budget_usd||0}">
-  <button class="btn primary" onclick="syncWallet()">SYNC SALDO WALLET</button></article></div>
+  <button class="btn primary" data-act="syncWallet">SYNC SALDO WALLET</button></article></div>
   <div class="section-head"><div><h3>Stok API Key Steel (${b.keys.length} key, ${b.keys_sehat} sehat)</h3>
   <p>Rotasi otomatis urut stok: key habis / insufficient / rate-limit → langsung coba key berikutnya. Key ditampilkan tersamar saja.</p></div></div>
   <div class="panel table-wrap"><table class="table"><thead><tr><th>Key</th><th>Status</th><th>Usage tercatat</th><th>Session</th><th>Error</th><th>Terakhir dipakai</th><th>Aksi</th></tr></thead><tbody>
@@ -262,22 +281,22 @@ function gambar(){if(!data||!data.stats)return;navGambar();
    ${k.last_error?`<br><span class="kecil">${esc(k.last_error)}</span>`:""}</td>
    <td>${uang(k.usage_usd)}</td><td>${k.sessions}</td><td>${k.errors}</td>
    <td>${k.last_used?new Date(k.last_used*1000).toLocaleString("id-ID"):"-"}</td>
-   <td><button class="btn small" onclick="keyAksi('reset',${jsq(k.id)})">Reset sehat</button>
-   <button class="btn small danger" onclick="if(confirm('Hapus key ini dari stok?'))keyAksi('hapus',${jsq(k.id)})">Hapus</button></td></tr>`).join("")
+   <td><button class="btn small" data-act="keyReset" data-id="${esc(k.id)}">Reset sehat</button>
+   <button class="btn small danger" data-act="keyHapus" data-id="${esc(k.id)}">Hapus</button></td></tr>`).join("")
    ||'<tr><td colspan="7">Belum ada key. Tambah di bawah, bisa 10 sekaligus.</td></tr>'}
   </tbody></table></div>
-  <div class="panel form-card" style="margin-top:16px"><h3>Tambah stok API key</h3>
+  <div class="panel form-card" class="mt16"><h3>Tambah stok API key</h3>
   <p>Tempel 1 key per baris, boleh 3, 4, 10, atau lebih sekaligus. Egi isi sendiri di sini, jangan lewat chat. Tersimpan hidden, tidak ditampilkan ulang.</p>
   <label>Label (opsional, buat semua yang ditempel)</label><input id="k_label" placeholder="contoh: stok-desember">
   <label>API key Steel (satu per baris)</label>
   <textarea id="k_teks" rows="6" placeholder="<<< TEMPEL API KEY STEEL DI SINI, SATU PER BARIS >>>"></textarea>
-  <button class="btn primary" onclick="tambahKeys()">TAMBAH KE STOK KEY</button></div>`;
+  <button class="btn primary" data-act="tambahKeys">TAMBAH KE STOK KEY</button></div>`;
  }else if(tab==="wd"){
   const list=data.wd_log.filter(w=>wdFilter==="semua"||w.status===wdFilter);
   h=`<div class="section-head"><div><h3>Log withdraw</h3><p>${judul[1]}</p></div>
-  <button class="btn" onclick="exportWd()">Export log</button></div>
-  <div class="chips" style="margin-bottom:12px">${["semua","submitted","repeated","error","unknown"]
-   .map(f=>`<button class="chip ${wdFilter===f?"on":""}" onclick="wdFilter='${f}';gambar()">${f}</button>`).join("")}</div>
+  <button class="btn" data-act="exportWd">Export log</button></div>
+  <div class="chips" class="mb12">${["semua","submitted","repeated","error","unknown"]
+   .map(f=>`<button class="chip ${wdFilter===f?"on":""}" data-act="set" data-var="wdFilter" data-val="${f}">${f}</button>`).join("")}</div>
   <div class="panel table-wrap"><table class="table"><thead><tr><th>Waktu</th><th>Akun</th><th>Jumlah</th><th>Wallet</th><th>Status</th><th>Pesan</th></tr></thead><tbody>
   ${list.map(w=>`<tr><td>${new Date(w.time*1000).toLocaleString("id-ID")}</td><td>${esc(w.account)}</td>
    <td>$${esc(Number(w.amount||0).toFixed(2))}</td><td>${esc(w.wallet_masked)}</td><td><span class="badge ${w.status==="submitted"?"green":"amber"}">${esc(w.status)}</span></td>
@@ -285,13 +304,13 @@ function gambar(){if(!data||!data.stats)return;navGambar();
  }else if(tab==="riwayat"){
   const cats=[["semua","Semua"],["sukses","Sukses"],["error","Error"],["feedback","Feedback"],["suspend","Suspend"],["wd","WD"],["biaya","Biaya Steel"],["sistem","Sistem"]];
   const list=data.events.filter(e=>(histCat==="semua"||e.cat===histCat)&&(!histCari||(e.text+" "+(e.account||"")).toLowerCase().includes(histCari.toLowerCase())));
-  h=`<div class="panel toolbar"><div class="search"><input placeholder="Cari riwayat/akun…" value="${esc(histCari)}" oninput="histCari=this.value;gambar()"></div></div>
-  <div class="chips" style="margin-bottom:12px">${cats.map(([k,n])=>{
+  h=`<div class="panel toolbar"><div class="search"><input placeholder="Cari riwayat/akun…" value="${esc(histCari)}" data-input="histCari"></div></div>
+  <div class="chips" class="mb12">${cats.map(([k,n])=>{
    const c=k==="semua"?data.events.length:data.events.filter(e=>e.cat===k).length;
-   return `<button class="chip ${histCat===k?"on":""}" onclick="histCat='${k}';gambar()">${n} ${c}</button>`;}).join("")}</div>
+   return `<button class="chip ${histCat===k?"on":""}" data-act="set" data-var="histCat" data-val="${k}">${n} ${c}</button>`;}).join("")}</div>
   <div class="section-head"><div><h3>Session Steel terakhir</h3>
   <p>Tiap tugas/health/recheck tercatat. Klik bukti video buat replay session di app.steel.dev (error ditandai merah).</p></div></div>
-  <div class="panel table-wrap" style="margin-bottom:16px"><table class="table"><thead><tr><th>Waktu</th><th>Akun</th><th>Aksi</th><th>Status</th><th>Session ID</th><th>Bukti</th></tr></thead><tbody>
+  <div class="panel table-wrap" class="mb16"><table class="table"><thead><tr><th>Waktu</th><th>Akun</th><th>Aksi</th><th>Status</th><th>Session ID</th><th>Bukti</th></tr></thead><tbody>
   ${(data.steel_sessions||[]).map(u=>`<tr><td>${u.time?new Date(u.time*1000).toLocaleString("id-ID"):"-"}</td>
    <td>${esc(u.account)}</td><td>${esc(u.action)}</td>
    <td><span class="badge ${u.ok?"green":"rose"}">${esc(u.status||(u.ok?"ok":"error"))}</span>${u.info?`<br><span class="kecil">${esc(u.info)}</span>`:""}</td>
@@ -309,7 +328,7 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   <label>1) Username IG</label><input id="f_nama" placeholder="contoh: namakamu123">
   <label>2) Cookie pr.social (token + kd; kosongkan kalau perbaiki lama)</label><textarea id="f_cookie" rows="3"></textarea>
   <label>3) Sessionid IG (Ig Hub)</label><input id="f_sessionid" type="password" placeholder="<<< TEMPEL SESSIONID IG DI SINI >>>">
-  <button class="btn primary" onclick="tambah()">SIMPAN AKUN</button></article>
+  <button class="btn primary" data-act="tambah">SIMPAN AKUN</button></article>
   <article class="panel form-card"><h3>Mesin Steel & ritme tugas</h3>
   <p>Stok API key dikelola di tab Biaya Steel (rotasi otomatis). Paralel hard cap 3 + stagger 20 detik/akun + circuit/canary.</p>
   <div class="two"><div><label>Paralel akun</label><input id="s_paralel" type="number" min="1" max="3" value="${s.paralel}"></div>
@@ -320,26 +339,26 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   <label>Custom User-Agent Steel (kosong = default Android Chrome)</label>
   <textarea id="s_user_agent" rows="3" placeholder="Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36">${esc(s.user_agent)}</textarea>
   <p>UA dipin per akun/profile + snapshot per tugas; ganti setting hanya akun baru/belum pin.</p>
-  <label><input type="checkbox" id="s_wd" style="width:auto" ${s.wd_auto?"checked":""}> Auto WD &gt; $0.10</label><br><br>
-  <button class="btn primary" onclick="simpanSetting()">SIMPAN SETTING</button>
-  <button class="btn" onclick="tab='biaya';gambar()">Stok API Key (${data.biaya.keys.length})</button></article>
+  <label><input type="checkbox" id="s_wd" class="w-auto" ${s.wd_auto?"checked":""}> Auto WD &gt; $0.10</label><br><br>
+  <button class="btn primary" data-act="simpanSetting">SIMPAN SETTING</button>
+  <button class="btn" data-act="set" data-var="tab" data-val="biaya">Stok API Key (${data.biaya.keys.length})</button></article>
   <article class="panel form-card"><h3>Proxy sticky per akun (WAJIB)</h3>
   <p>Akun tidak jalan tanpa proxy. DataImpulse: host <b>gw.dataimpulse.com</b> port <b>823</b> (port 10000 otomatis dibetulkan ke 823). Username isi login dasar saja, panel yang menambah <b>;sessid.…;sessttl.60</b> per akun. Proxy dites sebelum tiap session Steel; gagal = ganti IP + coba lagi.</p>
-  <label><input type="checkbox" id="s_proxy_on" style="width:auto" ${s.proxy_on?"checked":""}> Proxy NYALA (wajib)</label>
+  <label><input type="checkbox" id="s_proxy_on" class="w-auto" ${s.proxy_on?"checked":""}> Proxy NYALA (wajib)</label>
   <label>Host proxy</label><input id="s_proxy_host" value="${esc(s.proxy_host)}" placeholder="gw.dataimpulse.com">
   <label>Port proxy (DataImpulse = 823)</label><input id="s_proxy_port" type="number" value="${s.proxy_port}">
   <label>Username proxy (login dasar / login__cr.id)</label><input id="s_proxy_user" value="${esc(s.proxy_user)}">
   <label>Password proxy ${s.proxy_pass_set?"(sudah tersimpan)":""}</label>
   <input id="s_proxy_pass" type="password" placeholder="<<< ISI PASSWORD PROXY DI SINI >>>">
-  <button class="btn" onclick="tesProxy()">SIMPAN + TES PROXY</button></article>
+  <button class="btn" data-act="tesProxy">SIMPAN + TES PROXY</button></article>
   <article class="panel form-card"><h3>Backup / pindah akun</h3>
   <p class="warn">File export = akses login semua akun, jangan kirim ke siapa pun. Stok API key Steel & password proxy tidak ikut export dan dipertahankan saat import.</p>
-  <button class="btn" onclick="exportAkun()">EXPORT SEMUA AKUN</button>
+  <button class="btn" data-act="exportAkun">EXPORT SEMUA AKUN</button>
   <label>Import backup / EXPORT AKUN AKTIF Panel Tugas</label>
-  <input id="imp_file" type="file" onchange="pilihFile(this)">
+  <input id="imp_file" type="file" data-change="pilihFile">
   <div id="imp_status" class="${impErr?"err":""}">${esc(impStatus)||"Belum ada file dipilih."}</div>
-  <div id="imp_bar_wrap" style="display:${impPct>=0?"block":"none"}"><div id="imp_bar" style="width:${Math.max(0,impPct)}%"></div></div>
-  <button class="btn primary" id="imp_btn" ${impBusy?"disabled":""} onclick="importAkun()">${impBusy?"MENGIMPORT…":"IMPORT FILE ITU"}</button></article>
+  <div id="imp_bar_wrap" data-display="${impPct>=0?"block":"none"}"><div id="imp_bar" data-w="${Math.max(0,impPct)}"></div></div>
+  <button class="btn primary" id="imp_btn" ${impBusy?"disabled":""} data-act="importAkun">${impBusy?"MENGIMPORT…":"IMPORT FILE ITU"}</button></article>
   </div>`;
  }
  $("isi").innerHTML=h;if(tab==="akun")gambarDaftar();
@@ -413,26 +432,40 @@ muat();setInterval(()=>{if(["setting","biaya"].includes(tab)||impBusy)return;
 
 LOGIN = """<!doctype html><html lang="id"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Login Panel Steel</title><body style="font-family:system-ui;background:#0b1017;color:#eef4ff;padding:24px">
+<title>Login Panel Steel</title><style>
+body{font-family:system-ui;background:#0b1017;color:#eef4ff;padding:24px}
+input{padding:11px;border-radius:10px;width:100%;max-width:340px;background:#0d1522;color:#eef4ff;border:1px solid #26344b}
+button{background:#2ee6a8;color:#05281c;border:0;border-radius:10px;padding:11px 18px;font-weight:800}
+p{color:#9fb0c7;font-size:13px}</style><body>
 <h2>Panel Steel</h2><form method="post" action="/login">
-<label>Password dashboard<br><input type="password" name="password" autofocus
-style="padding:11px;border-radius:10px;width:100%;max-width:340px;background:#0d1522;color:#eef4ff;border:1px solid #26344b"></label><br><br>
-<button style="background:#2ee6a8;color:#05281c;border:0;border-radius:10px;padding:11px 18px;font-weight:800">MASUK</button>
-</form><p style="color:#9fb0c7;font-size:13px">Akses aman lewat HTTPS reverse proxy / Tailscale / SSH tunnel. HTTP publik tidak terenkripsi.</p>
+<label>Password dashboard<br><input type="password" name="password" autofocus></label><br><br>
+<button>MASUK</button></form>
+<p>Akses aman lewat HTTPS reverse proxy / Tailscale / SSH tunnel. HTTP publik tidak terenkripsi.</p>
 </body></html>"""
 
 def apply_setting(body):
+    if not isinstance(body,dict): raise ValueError("body setting harus objek")
+    with ENGINE.store.lock:
+        return _apply_setting_locked(body)
+def _apply_setting_locked(body):
     s = ENGINE.store.settings
-    # Kompatibilitas: 1 key dari form lama = tambah ke stok, bukan ganti semua.
     if str(body.get("steel_api_key") or "").strip():
         eng.add_keys(s, str(body["steel_api_key"]).strip())
+    # Host proxy berubah: password lama TIDAK dikirim ke host baru.
+    if "proxy_host" in body:
+        host_baru=str(body.get("proxy_host") or "").strip()
+        if host_baru and host_baru.lower()!=str(s.get("proxy_host") or "").lower() and s.get("proxy_pass") and not str(body.get("proxy_pass") or "").strip():
+            raise ValueError("host proxy berubah: isi ulang password proxy (password lama tidak dikirim ke host baru)")
+        s["proxy_host"]=host_baru
     if str(body.get("proxy_pass") or "").strip():
         s["proxy_pass"] = str(body["proxy_pass"]).strip()
-    s["proxy_on"] = bool(body.get("proxy_on")); s["wd_auto"] = bool(body.get("wd_auto"))
+    # Partial: hanya field yang hadir yang diubah.
+    if "proxy_on" in body: s["proxy_on"]=bool(body.get("proxy_on"))
+    if "wd_auto" in body: s["wd_auto"]=bool(body.get("wd_auto"))
     if "user_agent" in body:
         s["user_agent"] = eng.clean_user_agent(body.get("user_agent"))
-    s["proxy_host"] = str(body.get("proxy_host") or "").strip()
-    s["proxy_user"] = str(body.get("proxy_user") or "").strip()
+    if "proxy_user" in body:
+        s["proxy_user"] = str(body.get("proxy_user") or "").strip()
     for k, lo, hi in (("proxy_port",1,65535),("max_jam",1,10),("max_hari",1,240),
                       ("jeda_menit",2,120),
                       ("fleet_attempt_jam",1,9),("fleet_attempt_hari",1,eng.FLEET_ATTEMPT_HARI_HARD)):
@@ -442,7 +475,8 @@ def apply_setting(body):
     except (TypeError, ValueError): pass
     # DataImpulse port 10000 -> 823 (sticky sessid), host dibersihkan.
     eng.normalize_settings(s)
-    eng.ensure_key_pool(s); ENGINE.store.save()
+    eng.ensure_key_pool(s)
+    if not ENGINE.store.save(): raise ValueError("state gagal disimpan (fail-closed)")
     n = len(s.get("steel_api_keys") or [])
     return f"Setting tersimpan. Stok API key Steel: {n} key (rotasi otomatis)."
 
@@ -456,7 +490,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
         nonce=getattr(self,"_nonce","")
-        self.send_header("Content-Security-Policy",f"default-src 'self'; script-src 'nonce-{nonce}'; script-src-attr 'unsafe-inline'; style-src 'nonce-{nonce}'; style-src-attr 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy",f"default-src 'self'; script-src 'nonce-{nonce}'; script-src-attr 'none'; style-src 'nonce-{nonce}'; style-src-attr 'none'; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
         for k, v in (headers or {}).items(): self.send_header(k, v)
         self.end_headers(); self.wfile.write(data)
     def _session(self):
@@ -476,17 +510,42 @@ class Handler(BaseHTTPRequestHandler):
             if not sess: return self._kirim(401, json.dumps({"pesan":"login dulu"}))
             out = ENGINE.public_status(); out["csrf"] = sess["csrf"]
             return self._kirim(200, json.dumps(out))
-        if not sess: return self._kirim(200, LOGIN, "text/html; charset=utf-8")
+        if not sess:
+            self._nonce=secrets.token_urlsafe(16)
+            return self._kirim(200, LOGIN.replace("<style>",f'<style nonce="{self._nonce}">'), "text/html; charset=utf-8")
         self._nonce=secrets.token_urlsafe(16)
         html=HTML.replace("<style>",f'<style nonce="{self._nonce}">').replace("<script>",f'<script nonce="{self._nonce}">')
         return self._kirim(200, html, "text/html; charset=utf-8")
+    def handle_expect_100(self):
+        self.close_connection=True
+        self.send_response_only(417); self.end_headers(); return False
     def do_POST(self):
         path = urlparse(self.path).path
+        if self.headers.get("Transfer-Encoding"):
+            self.close_connection=True
+            return self._kirim(400, json.dumps({"pesan":"Transfer-Encoding tidak didukung"}))
         try: panjang = int(self.headers.get("Content-Length") or 0)
         except ValueError: return self._kirim(400, json.dumps({"pesan":"Content-Length tidak valid"}))
         if panjang < 0: return self._kirim(400, json.dumps({"pesan":"Content-Length negatif"}))
-        if panjang > 32*1024*1024:
-            return self._kirim(413, json.dumps({"pesan":"file terlalu besar (maks 32 MB)"}))
+        # Limit SEBELUM baca body: login 64KB, import 32MB hanya sesudah
+        # sesi+CSRF valid, endpoint lain 1MB.
+        if path=="/login": batas=64*1024
+        elif path=="/api/import":
+            _t,_sess=self._session()
+            if not _sess or not hmac.compare_digest(self.headers.get("X-CSRF") or "", _sess["csrf"]):
+                self.close_connection=True
+                return self._kirim(401, json.dumps({"pesan":"sesi/CSRF tidak valid"}))
+            batas=32*1024*1024
+        else:
+            _t,_sess=self._session()
+            if not _sess or not hmac.compare_digest(self.headers.get("X-CSRF") or "", _sess["csrf"]):
+                self.close_connection=True
+                return self._kirim(401, json.dumps({"pesan":"sesi/CSRF tidak valid"}))
+            batas=1024*1024
+        if panjang > batas:
+            self.close_connection=True
+            return self._kirim(413, json.dumps({"pesan":f"body terlalu besar (maks {batas//1024} KB)"}))
+        self.connection.settimeout(30)
         raw = self.rfile.read(panjang) if panjang else b""
         if path == "/login":
             ip = self.client_address[0]
@@ -568,20 +627,22 @@ class Handler(BaseHTTPRequestHandler):
                     if not all(math.isfinite(x) for x in (saldo,alert,budget)) or saldo<0 or alert<0 or budget<0 or saldo>1e9: raise ValueError
                 except (TypeError, ValueError):
                     return self._kirim(400, json.dumps({"pesan":"saldo Wallet tidak valid, sync ditolak"}))
-                s["wallet_balance_usd"]=saldo; s["cost_alert_usd"]=alert; s["steel_budget_usd"]=budget
-                s["wallet_sync_at"] = time.time(); ENGINE.store.save()
+                with ENGINE.store.lock:
+                    s["wallet_balance_usd"]=saldo; s["cost_alert_usd"]=alert; s["steel_budget_usd"]=budget
+                    s["wallet_sync_at"] = time.time()
+                    if not ENGINE.store.save(): return self._kirim(500, json.dumps({"pesan":"state gagal disimpan"}))
                 b = eng.biaya_summary(ENGINE.store)
                 pesan = f"Saldo Wallet tersync. Estimasi sisa kredit ${b['sisa_estimasi']:.4f}."
             elif path == "/api/aksi":
                 cmd, nama = body.get("cmd"), body.get("nama") or ""
-                if cmd in ("toggle","ganti_ip","start_all","start_ulang","start","hapus","reset") and not reauth:
+                if cmd in ("toggle","ganti_ip","start_all","start_ulang","start","hapus","reset","resolve_pending") and not reauth:
                     return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 pesan = {"start":lambda:ENGINE.start(nama,reauth=reauth),"stop":lambda:ENGINE.stop(nama),
                          "start_all":lambda:ENGINE.start_all(reauth=reauth),"start_ulang":lambda:ENGINE.start_ulang(reauth=reauth),
                          "stop_all":ENGINE.stop_all,"hapus":lambda:ENGINE.delete_account(nama,reauth=reauth),
                          "toggle":lambda:ENGINE.toggle_enabled(nama),
                          "reset":lambda:ENGINE.reset_parkir(nama, reauth=reauth),
-                         "ganti_ip":lambda:ENGINE.ganti_ip(nama),"cek":ENGINE.cek,
+                         "ganti_ip":lambda:ENGINE.ganti_ip(nama),"cek":ENGINE.cek,"resolve_pending":lambda:ENGINE.resolve_pending(nama,reauth=reauth),
                          }.get(cmd, lambda:"perintah tidak dikenal")()
             elif path == "/api/setting":
                 if not reauth: return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
@@ -609,7 +670,9 @@ class Handler(BaseHTTPRequestHandler):
                     headers={"Content-Disposition":"attachment; filename=panel-steel-backup.json"})
             elif path == "/api/wd-log/export":
                 if not reauth: return self._kirim(403, json.dumps({"pesan":"password salah"}))
-                return self._kirim(200, json.dumps(list(reversed(ENGINE.store.wd_log)), indent=1),
+                import copy as _cp
+                with ENGINE.store.lock: _wd=_cp.deepcopy(list(reversed(ENGINE.store.wd_log)))
+                return self._kirim(200, json.dumps(_wd, indent=1),
                     headers={"Content-Disposition":"attachment; filename=panel-steel-wd-log.json"})
             elif path == "/api/import":
                 if not reauth:
@@ -627,11 +690,25 @@ class Handler(BaseHTTPRequestHandler):
             pesan = str(e)
         return self._kirim(200, json.dumps({"pesan": pesan}))
 
+class Server(ThreadingHTTPServer):
+    daemon_threads=True; request_queue_size=64
+    _sem=threading.BoundedSemaphore(32)
+    def process_request(self,request,client_address):
+        if not self._sem.acquire(timeout=5):
+            try: request.close()
+            except Exception: pass
+            return
+        try: super().process_request(request,client_address)
+        except Exception: self._sem.release(); raise
+    def process_request_thread(self,request,client_address):
+        try:
+            request.settimeout(30); super().process_request_thread(request,client_address)
+        finally: self._sem.release()
 def main():
     if not PASSWORD or "ISI_PASSWORD" in PASSWORD:
         print("DASHBOARD_PASSWORD belum diisi di .env — dashboard MATI."); raise SystemExit(1)
     print(f"Panel Steel jalan di http://{BIND}:{PORT}")
-    ThreadingHTTPServer((BIND, PORT), Handler).serve_forever()
+    Server((BIND, PORT), Handler).serve_forever()
 
 if __name__ == "__main__":
     main()

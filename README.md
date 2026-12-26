@@ -37,13 +37,30 @@ Aturan main sama seperti Panel Tugas:
    ```
 3. Installer minta kamu **buat password dashboard** (input
    tersembunyi, minimal 12 karakter). Tidak ada password bawaan.
-4. Buka dashboard yang ditampilkan installer, contoh
-   `http://IP-VPS:18082`, login pakai password tadi.
-   Kalau tidak kebuka, buka port TCP 18082 di firewall VPS.
+4. Dashboard default **hanya bind 127.0.0.1** (localhost VPS), contoh
+   `http://127.0.0.1:18082`. Dari HP/laptop akses lewat SSH tunnel /
+   Tailscale / HTTPS reverse proxy. Installer mengecek dashboard
+   benar-benar menjawab (healthcheck) sebelum bilang berhasil.
+   Membuka port 18082 ke publik = HTTP tidak terenkripsi (password +
+   cookie bisa disadap); itu pilihan eksplisit, bukan default:
+   `DASHBOARD_BIND=0.0.0.0` (systemd) atau `PANEL_HOST_BIND=0.0.0.0`
+   (Docker publish host).
 
 Docker dipakai otomatis kalau ada; kalau tidak, venv + systemd.
 Jalankan `bash install.sh` lagi untuk update — `data/` dan `.env`
 tidak dihapus.
+
+**Batasan installer (jujur):** tanpa pin, installer mengambil branch
+`main` terbaru dari GitHub (tidak terpin). Pin commit yang sudah
+diaudit: `PANEL_STEEL_COMMIT=<sha-40-hex> bash install.sh`.
+Dependency: versi langsung dipin di `requirements.txt`, tapi belum
+ada hash-lock (`requirements.lock`) — kalau file itu ditambahkan,
+installer + Dockerfile otomatis pakai `pip --require-hashes`.
+Docker jalan sebagai user non-root (10001), compose publish host
+default 127.0.0.1 + read-only + cap_drop ALL + healthcheck.
+Systemd jalan sebagai user yang menjalankan installer (bukan root
+bila installer dijalankan user biasa; kalau installer dijalankan
+sebagai root murni, service ikut root dan installer memperingatkan).
 
 ## ⭐ Langkah isi API key Steel (wajib, sekali saja)
 
@@ -51,21 +68,26 @@ API key **tidak** ditulis di kode dan **jangan dikirim lewat chat**.
 Isi sendiri di dashboard:
 
 1. Ambil API key di dashboard **steel.dev → API Keys**.
-2. Di Panel Steel, buka menu **Setting**.
-3. Isi kotak bertanda:
+2. Di Panel Steel, buka tab **Biaya Steel > Tambah stok API key**
+   (bukan Setting lagi).
+3. Tempel key di kotak bertanda (1 key per baris, boleh banyak):
    ```
-   <<< ISI API KEY STEEL DI SINI >>>
+   <<< TEMPEL API KEY STEEL DI SINI, SATU PER BARIS >>>
    ```
-4. Klik **SIMPAN SETTING**. Muncul pesan "API key Steel sudah terisi".
-5. Sesudah tersimpan, kotaknya kosong lagi — itu normal, key tidak
-   pernah ditampilkan ulang. Kosongkan saja kalau tidak diganti.
+4. Klik **TAMBAH KE STOK KEY** (diminta password dashboard lagi /
+   reauth). Key hanya tampil tersamar, tidak pernah ditampilkan utuh.
+5. **Wajib juga: sync saldo Wallet** di tab Biaya Steel yang sama.
+   Tanpa sync Wallet, session Steel ditahan (fail-closed) — panel
+   tidak menebak sisa kredit. Sisa yang ditampilkan adalah estimasi
+   (saldo sync terakhir dikurang usage tercatat sesudahnya), bukan
+   saldo resmi real-time; sync ulang sesudah top-up.
 
 Key tersimpan lokal di `data/state.json` di VPS ini saja
 (permission 600), tidak masuk log dan tidak masuk zip.
 
 ## Setting proxy (wajib)
 
-Di menu Setting yang sama: centang **Proxy NYALA**, isi host, port,
+Di tab Setting: centang **Proxy NYALA**, isi host, port,
 username, dan kotak:
 
 ```
@@ -112,8 +134,8 @@ yang sama + sessionid baru, parkirnya bersih otomatis.
 - **Akun** — akun sehat + form tambah akun + JALANKAN/STOP semua.
 - **Feedback** — akun kena feedback, berhenti total sampai
   cooldown habis, lalu JALANKAN untuk recheck 1x.
-- **Suspend** — akun suspend/checkpoint, recheck tiap 1 jam
-  (worker harus jalan) atau RESET PARKIR manual.
+- **Suspend** — akun suspend/checkpoint berhenti total 48 jam,
+  manual-only (RESET PARKIR / JALANKAN manual, tidak auto-recheck).
 - **Log WD** — catatan withdraw otomatis.
 - **Setting** — API key Steel, proxy, Auto WD, cap, jeda, dan
   **Custom User-Agent Steel**. Default-nya UA Android Chrome
@@ -124,10 +146,16 @@ yang sama + sessionid baru, parkirnya bersih otomatis.
 
 ## Keamanan
 
-- Dashboard default HTTP publik (`0.0.0.0:18082`) = **tidak
-  terenkripsi**; password/cookie bisa disadap di jaringan. Lebih
-  aman: ubah `DASHBOARD_BIND=127.0.0.1` di `.env`, lalu akses lewat
-  HTTPS reverse proxy / SSH tunnel / Tailscale.
+- Dashboard default bind **127.0.0.1** saja. HTTP-nya sendiri tidak
+  terenkripsi: kalau bind/publish dibuka ke publik
+  (`DASHBOARD_BIND=0.0.0.0` / `PANEL_HOST_BIND=0.0.0.0`), password
+  dan cookie bisa disadap di jaringan. Akses aman lewat HTTPS
+  reverse proxy / SSH tunnel / Tailscale.
+- Aksi sensitif (tambah/perbaiki/hapus akun, key, setting, proxy,
+  export/import, start, toggle, ganti IP, reset parkir, sync Wallet)
+  meminta **reauth password dashboard** lagi, bukan cuma sesi login.
+  File export = akses login semua akun (tanpa API key Steel &
+  password proxy), jangan kirim ke siapa pun.
 - `data/` berisi cookie pr.social, sessionid IG, API key Steel,
   dan password proxy. **Jangan kirim folder `data/` atau `.env`
   ke siapa pun.** Zip rilis tidak mengandung keduanya.
@@ -310,3 +338,16 @@ Lock folder privat 0700, export di bawah state lock, installer bind localhost
 Catatan: lock akun Panel Lama hanya ikut kalau folder lock sama
 (PANEL_LOCK_DIR sama); jangan dobel jalan manual. CSP script-src-attr masih
 unsafe-inline karena onclick inline dashboard.
+
+## Audit Yus 07:35 (bagian installer)
+Installer: pin commit opsional `PANEL_STEEL_COMMIT` (tanpa itu main
+terbaru + peringatan), hash-lock `requirements.lock` dipakai otomatis
+bila ada (saat ini belum ada, transitif belum ter-hash), pip tidak
+di-upgrade tak terpin, service systemd jalan sebagai user penginstall
+(root hanya kalau installer root murni + peringatan), healthcheck
+nyata sesudah start (gagal menjawab = installer error, bukan klaim
+berhasil). Docker non-root + healthcheck; compose publish host
+default 127.0.0.1 lewat `PANEL_HOST_BIND` terpisah dari bind
+container, read-only, cap_drop ALL, no-new-privileges. README
+diluruskan: bind localhost default, API key di Biaya Steel, sync
+Wallet wajib (tanpa itu session ditahan), reauth aksi sensitif.
