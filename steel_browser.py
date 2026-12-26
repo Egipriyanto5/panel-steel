@@ -10,7 +10,14 @@ Perbaikan di sini (sederhana, tidak lebih):
   timeout/error koneksi terjadi SEBELUM klik (create/connect/goto/
   tunggu tombol). Klik yang sudah dicoba dan hasilnya tidak pasti
   (uncertain) TIDAK PERNAH di-retry / diklik ulang.
-- release session SELALU di finally, tiap percobaan
+- session dipakai ulang IDLE antar tugas per akun maks 12 menit
+  (keputusan Egi: jeda follow 2 menit, cap 10/jam selesai ~20
+  menit; tidak bikin session baru tiap tugas = lebih sedikit
+  create-session/Too many requests). Session dilepas kalau umur
+  >12 menit, idle >4 menit (cap/istirahat panjang tidak bakar
+  kredit), status buruk (login/suspend/feedback/429/proxy gagal/
+  blank/timeout/klik uncertain), STOP akun, atau proxy/sessionid/
+  API key berubah. Idle tetap dihitung Steel $0,10/jam.
 - goto TIDAK menunggu full load/domcontentloaded (wait_until=commit,
   timeout pendek): IG sering nyangkut di splash >1 menit lewat proxy
   lambat. Sesudah commit langsung poll tombol/status; splash/blank
@@ -24,8 +31,10 @@ Perbaikan di sini (sederhana, tidak lebih):
 - creditsUsed dari respons release (kalau Steel mengirimnya)
   dikembalikan untuk tab Biaya Steel; kalau tidak ada, 0.
 """
+import hashlib
 import random
 import re
+import threading
 import time
 
 import requests
@@ -44,6 +53,11 @@ T_TUNGGU_MS = 15_000     # tunggu tombol Follow/Like muncul
 T_KLIK_MS = 15_000       # klik tombol (setting klik_timeout_ms)
 RETRY_MAKS = 2           # retry sesudah percobaan pertama
 BACKOFF = (2, 5)         # detik antar retry (IP rotate berganti)
+REUSE_MAKS_DETIK = 12 * 60   # umur maks session idle dipakai ulang
+REUSE_IDLE_DETIK = 4 * 60    # idle tanpa tugas > ini = lepas session
+# Status yang session-nya TIDAK boleh dipakai ulang.
+_STATUS_LEPAS = {"login", "suspend", "feedback", "rate_limit",
+                 "please_wait", "proxy_failed", "blank", "timeout"}
 
 
 class SteelError(Exception):
@@ -159,6 +173,137 @@ def release_session(api_key, session_id):
     except Exception:
         pass  # timeout session Steel 15 menit jadi pengaman terakhir
     return 0.0
+
+
+# ---------- pool session idle per akun (maks 12 menit) ----------
+_POOL = {}
+_POOL_LOCK = threading.Lock()
+_REAPER_JALAN = False
+
+
+def reuse_detik(settings):
+    """Umur maks session dipakai ulang; 0 = reuse mati."""
+    try:
+        v = int((settings or {}).get("reuse_session_detik", 720))
+    except (TypeError, ValueError):
+        v = 720
+    return max(0, min(REUSE_MAKS_DETIK, v))
+
+
+def _sid_fingerprint(account):
+    sid = str((account or {}).get("sessionid") or "")
+    return hashlib.sha256(sid.encode()).hexdigest()[:16] if sid else ""
+
+
+def _entry_valid(entry, api_key, account, settings, now=None):
+    now = time.time() if now is None else now
+    batas = reuse_detik(settings)
+    return bool(
+        batas and entry and not entry.get("mau_lepas")
+        and entry.get("api_key") == api_key
+        and entry.get("sid_fp") == _sid_fingerprint(account)
+        and bool(entry.get("proxy_on")) == bool(settings.get("proxy_on"))
+        and now - entry["dibuat"] < batas
+        and now - entry["terakhir"] < REUSE_IDLE_DETIK)
+
+
+def _lepas_entry(entry, release_fn=None):
+    """Tutup browser + release session + callback reservasi key.
+    Idempoten; return creditsUsed."""
+    if not entry or entry.get("sudah_lepas"):
+        return 0.0
+    entry["sudah_lepas"] = True
+    with _POOL_LOCK:
+        if _POOL.get(entry["nama"]) is entry:
+            del _POOL[entry["nama"]]
+    browser = entry.get("browser")
+    if browser is not None:
+        try:
+            browser.close()
+        except Exception:
+            pass
+        pw = getattr(browser, "_pw", None)
+        if pw is not None:
+            try:
+                pw.stop()
+            except Exception:
+                pass
+    credits = 0.0
+    try:
+        credits = (release_fn or release_session)(
+            entry["api_key"], entry["session"].get("id")) or 0.0
+    except Exception:
+        credits = 0.0
+    entry["credits"] = float(credits or 0)
+    cb = entry.get("on_release")
+    if cb:
+        try:
+            cb()
+        except Exception:
+            pass
+    return entry["credits"]
+
+
+def release_pooled(nama):
+    """STOP akun: lepas session idle akun itu sekarang. Kalau lagi
+    aksi, tandai mau_lepas (dilepas sesudah aksi, tidak di-yank)."""
+    with _POOL_LOCK:
+        entry = _POOL.get(nama)
+    if not entry:
+        return False
+    if entry["lock"].acquire(blocking=False):
+        try:
+            _lepas_entry(entry, entry.get("release_fn"))
+        finally:
+            entry["lock"].release()
+    else:
+        entry["mau_lepas"] = True
+    return True
+
+
+def release_all_pooled():
+    with _POOL_LOCK:
+        nama_list = list(_POOL)
+    for nama in nama_list:
+        release_pooled(nama)
+
+
+def pooled_info(nama):
+    """Info session idle tanpa secret untuk status/log."""
+    with _POOL_LOCK:
+        entry = _POOL.get(nama)
+    if not entry or entry.get("sudah_lepas"):
+        return None
+    now = time.time()
+    return {"session_id": entry["session"].get("id") or "",
+            "umur_detik": int(now - entry["dibuat"]),
+            "idle_detik": int(now - entry["terakhir"]),
+            "sisa_detik": max(0, int(entry["batas"] - (now - entry["dibuat"])))}
+
+
+def _reaper_loop():
+    while True:
+        time.sleep(30)
+        now = time.time()
+        with _POOL_LOCK:
+            entries = list(_POOL.values())
+        for entry in entries:
+            if (now - entry["dibuat"] >= entry["batas"]
+                    or now - entry["terakhir"] >= REUSE_IDLE_DETIK):
+                if entry["lock"].acquire(blocking=False):
+                    try:
+                        _lepas_entry(entry, entry.get("release_fn"))
+                    finally:
+                        entry["lock"].release()
+
+
+def _pastikan_reaper():
+    global _REAPER_JALAN
+    with _POOL_LOCK:
+        if _REAPER_JALAN:
+            return
+        _REAPER_JALAN = True
+    threading.Thread(target=_reaper_loop, daemon=True).start()
 
 
 def _inject_cookies(context, account):
@@ -531,22 +676,31 @@ def _screenshot(page, account):
         pass
 
 
-def _attempt_once(api_key, account, settings, url, aksi, deps):
-    """Satu percobaan. Return dict hasil, atau raise StageTimeout
-    (sebelum klik, boleh retry) / ClickUncertain (jangan retry)."""
+def _buat_entry(api_key, account, settings, deps):
+    """Buat session Steel baru + connect CDP + inject cookie.
+    Return entry pool (belum tentu disimpan kalau reuse mati)."""
     create = deps.get("create_session", create_session)
-    release = deps.get("release_session", release_session)
-    session = None
-    credits = 0.0
-    profile_id = account.get("steel_profile_id") or ""
-    session_id = ""
-    profile_recreated = False
+    session = create(api_key, account, settings)
+    profile_recreated = bool(session.pop("_profile_recreated", False))
+    profile_id = session.get("profileId") or (
+        "" if profile_recreated
+        else account.get("steel_profile_id") or "")
+    entry = {
+        "nama": account.get("nama") or "",
+        "api_key": api_key, "session": session,
+        "profile_id": profile_id,
+        "profile_recreated": profile_recreated,
+        "dibuat": time.time(), "terakhir": time.time(),
+        "batas": reuse_detik(settings) or REUSE_MAKS_DETIK,
+        "sid_fp": _sid_fingerprint(account),
+        "proxy_on": bool(settings.get("proxy_on")),
+        "lock": threading.Lock(), "mau_lepas": False,
+        "sudah_lepas": False, "credits": 0.0,
+        "release_fn": deps.get("release_session", release_session),
+        "on_release": deps.get("on_session_release"),
+        "browser": None, "context": None, "page": None, "bukti": None,
+    }
     try:
-        session = create(api_key, account, settings)
-        session_id = session.get("id") or ""
-        profile_recreated = bool(session.pop("_profile_recreated", False))
-        profile_id = session.get("profileId") or (
-            "" if profile_recreated else profile_id)
         if deps.get("connect"):
             browser = deps["connect"](session)
         else:
@@ -563,169 +717,188 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
                 if _is_timeout_error(e):
                     raise StageTimeout("connect CDP", type(e).__name__)
                 raise
-            browser._pw = pw  # ditutup di finally bawah
-        try:
-            context = (browser.contexts[0] if browser.contexts
-                       else browser.new_context())
-            bukti = _inject_cookies(context, account)
-            if not bukti.get("sessionid_ada"):
-                return {"status": "login",
-                        "info": "cookie sessionid tidak terbaca sesudah "
-                                "inject; " + _bukti_login(
-                                    bukti, settings, profile_id),
-                        "profile_id": profile_id,
-                        "session_id": session_id,
-                        "profile_recreated": profile_recreated}
-            page = context.pages[0] if context.pages else context.new_page()
-            try:
-                # commit = respons pertama diterima. JANGAN
-                # domcontentloaded/load: lewat proxy lambat IG
-                # nyangkut splash >1 menit dan tombol tidak pernah
-                # dicek. Tombol/status di-poll di _tunggu_siap.
-                page.goto(url, wait_until="commit", timeout=T_GOTO_MS)
-            except Exception as e:
-                teks = str(e)
-                status = classify_page(teks, url)
-                if status == "proxy_failed":
-                    return {"status": "proxy_failed",
-                            "info": "proxy gagal di tahap goto: "
-                                    + classify_proxy_error(teks),
-                            "profile_id": profile_id,
-                        "session_id": session_id,
-                        "profile_recreated": profile_recreated}
-                if _is_timeout_error(e):
-                    raise StageTimeout("goto", type(e).__name__)
-                raise
-            # Poll tombol/status maks T_SPLASH_MS; splash/blank
-            # lebih lama -> StageTimeout -> retry IP rotate baru.
-            status = _tunggu_siap(page, aksi)
-            _dismiss_dialogs(page)
-            status = classify_page(_page_text(page), page.url)
-            if status == "blank":
-                # Teks kosong tapi tombol aksi terlihat (dari
-                # _tunggu_siap): lanjut ke klik, jangan vonis blank.
-                status = "ok"
-            if status == "not_found":
-                return {"status": "not_found",
-                        "info": "target tidak ditemukan / halaman tidak "
-                                "tersedia; klik belum terjadi; "
-                                + _bukti_login(bukti, settings,
-                                               profile_id, page),
-                        "profile_id": profile_id,
-                        "session_id": session_id,
-                        "profile_recreated": profile_recreated}
-            if status == "private" and aksi != "follow":
-                return {"status": "private",
-                        "info": "target private; konten tidak bisa dibuka, "
-                                "klik belum terjadi; "
-                                + _bukti_login(bukti, settings,
-                                               profile_id, page),
-                        "profile_id": profile_id,
-                        "session_id": session_id,
-                        "profile_recreated": profile_recreated}
-            if status not in ("ok", "private"):
-                return {"status": status,
-                        "info": f"halaman IG: {status}; "
-                                + _bukti_login(bukti, settings,
-                                               profile_id, page),
-                        "profile_id": profile_id,
-                        "session_id": session_id,
-                        "profile_recreated": profile_recreated}
-            if aksi is None:
-                return {"status": "ok",
-                        "info": "login IG terbukti, halaman bersih; "
-                                + _bukti_login(bukti, settings,
-                                               profile_id, page),
-                        "profile_id": profile_id,
-                        "session_id": session_id,
-                        "profile_recreated": profile_recreated}
-            if aksi == "follow" and settings.get(
-                    "screenshot_sebelum_follow"):
-                _screenshot(page, account)
-            try:
-                if aksi == "follow":
-                    hasil = _klik_follow(
-                        page, int(settings.get("tunggu_follow_ms")
-                                  or T_TUNGGU_MS),
-                        _klik_ms(settings))
-                elif aksi == "unfollow":
-                    hasil = _klik_unfollow(
-                        page, int(settings.get("tunggu_follow_ms")
-                                  or T_TUNGGU_MS),
-                        _klik_ms(settings))
-                else:
-                    hasil = _klik_like(
-                        page, int(settings.get("tunggu_like_ms")
-                                  or T_TUNGGU_MS),
-                        _klik_ms(settings))
-            except TargetUnavailable as e:
-                return {"status": e.status,
-                        "info": str(e) + "; tombol terlihat: "
-                                + _label_tombol(page) + "; "
-                                + _bukti_login(bukti, settings,
-                                               profile_id, page),
-                        "profile_id": profile_id,
-                        "session_id": session_id,
-                        "profile_recreated": profile_recreated}
-            if not hasil:
-                status = classify_page(_page_text(page), page.url)
-                if status != "ok":
-                    return {"status": status,
-                            "info": f"sesudah buka target: {status}; "
-                                    "tombol terlihat: "
-                                    + _label_tombol(page) + "; "
-                                    + _bukti_login(bukti, settings,
-                                                   profile_id, page),
-                            "profile_id": profile_id,
-                        "session_id": session_id,
-                        "profile_recreated": profile_recreated}
-                if not account.get("_debug_screenshot"):
-                    account["_debug_screenshot"] = True
-                    _screenshot(page, account)
-                return {"status": "macet",
-                        "info": f"tombol {aksi} tidak ketemu sesudah "
-                                "tunggu penuh; halaman terbaca tapi tombol "
-                                "tidak ada, klik belum terjadi; "
-                                "tombol terlihat: " + _label_tombol(page)
-                                + "; " + _bukti_login(
-                                    bukti, settings, profile_id, page),
-                        "profile_id": profile_id,
-                        "session_id": session_id,
-                        "profile_recreated": profile_recreated}
-            page.wait_for_timeout(random.randint(2500, 4000))
-            _dismiss_dialogs(page)
-            status = classify_page(_page_text(page), page.url)
-            if status != "ok":
-                return {"status": status, "clicked": True,
-                        "info": f"sesudah {hasil}: {status}",
-                        "profile_id": profile_id,
-                        "session_id": session_id,
-                        "profile_recreated": profile_recreated}
-            return {"status": "ok", "clicked": True,
-                    "info": hasil + ("; profile Steel expired/org lain, "
-                                     "profile baru dibuat" if profile_recreated
-                                     else "") + "; " + _bukti_login(
-                        bukti, settings, profile_id, page),
-                    "profile_id": profile_id,
-                        "session_id": session_id,
-                        "profile_recreated": profile_recreated}
-        finally:
-            try:
-                browser.close()
-            except Exception:
-                pass
-            pw = getattr(browser, "_pw", None)
-            if pw is not None:
-                try:
-                    pw.stop()
-                except Exception:
-                    pass
+            browser._pw = pw  # ditutup saat session dilepas
+        entry["browser"] = browser
+        context = (browser.contexts[0] if browser.contexts
+                   else browser.new_context())
+        entry["context"] = context
+        entry["bukti"] = _inject_cookies(context, account)
+        entry["page"] = (context.pages[0] if context.pages
+                         else context.new_page())
+    except BaseException:
+        _lepas_entry(entry, entry["release_fn"])
+        raise
+    return entry
+
+
+def _attempt_once(api_key, account, settings, url, aksi, deps):
+    """Satu percobaan. Session idle per akun dipakai ulang maks
+    12 menit antar tugas; dilepas kalau status buruk/timeout/
+    uncertain/umur habis. Raise StageTimeout (sebelum klik, boleh
+    retry session baru) / ClickUncertain (jangan retry)."""
+    nama = account.get("nama") or ""
+    batas = reuse_detik(settings)
+    simpan = bool(batas and deps.get("simpan_session", True))
+    entry = None
+    dipakai_ulang = False
+    with _POOL_LOCK:
+        lama = _POOL.get(nama)
+    if lama is not None:
+        lama["lock"].acquire()
+        if _entry_valid(lama, api_key, account, settings) and simpan:
+            entry = lama
+            dipakai_ulang = True
+            # Callback reservasi key terbaru (engine) menggantikan lama.
+            if deps.get("on_session_release"):
+                entry["on_release"] = deps["on_session_release"]
+            entry["release_fn"] = deps.get(
+                "release_session", release_session)
+        else:
+            # Expired/berubah/STOP: lepas dulu, buat baru di bawah.
+            _lepas_entry(lama, lama.get("release_fn"))
+            lama["lock"].release()
+    if entry is None:
+        entry = _buat_entry(api_key, account, settings, deps)
+        entry["lock"].acquire()
+        if simpan:
+            with _POOL_LOCK:
+                _POOL[nama] = entry
+            _pastikan_reaper()
+    credits = 0.0
+    try:
+        hasil = _attempt_pakai(entry, account, settings, url, aksi)
+        hasil["session_reused"] = dipakai_ulang
+        hasil["sessions_created"] = 0 if dipakai_ulang else 1
+        hasil["session_age_detik"] = int(time.time() - entry["dibuat"])
+        status = hasil.get("status")
+        boleh_simpan = bool(
+            simpan and not entry.get("mau_lepas")
+            and status not in _STATUS_LEPAS
+            and not hasil.get("uncertain")
+            and time.time() - entry["dibuat"] < batas)
+        hasil["session_alive"] = boleh_simpan
+        if boleh_simpan:
+            entry["terakhir"] = time.time()
+            if dipakai_ulang:
+                hasil["info"] = (hasil.get("info") or "") + (
+                    f"; session Steel dipakai ulang idle "
+                    f"(umur {hasil['session_age_detik'] // 60} menit"
+                    f"/{batas // 60})")
+        else:
+            credits = _lepas_entry(entry, entry["release_fn"])
+        return hasil
+    except BaseException:
+        # Timeout sebelum klik / klik uncertain / error: session
+        # tidak dipakai ulang, retry (kalau ada) session baru.
+        credits = _lepas_entry(entry, entry["release_fn"])
+        raise
     finally:
-        if session:
-            credits = release(api_key, session.get("id")) or 0.0
+        entry["lock"].release()
         box = deps.get("_credits_box")
         if box is not None:
             box["value"] = credits
+
+
+def _attempt_pakai(entry, account, settings, url, aksi):
+    """Aksi di session yang sudah connect. Return dict hasil."""
+    page = entry["page"]
+    bukti = entry["bukti"]
+    profile_id = entry["profile_id"]
+    session_id = entry["session"].get("id") or ""
+    profile_recreated = entry["profile_recreated"]
+
+    def hasil(status, info, clicked=False):
+        return {"status": status, "info": info, "clicked": clicked,
+                "profile_id": profile_id, "session_id": session_id,
+                "profile_recreated": profile_recreated}
+
+    if not bukti.get("sessionid_ada"):
+        return hasil("login",
+                     "cookie sessionid tidak terbaca sesudah inject; "
+                     + _bukti_login(bukti, settings, profile_id))
+    try:
+        # commit = respons pertama diterima. JANGAN
+        # domcontentloaded/load: lewat proxy lambat IG nyangkut
+        # splash >1 menit. Tombol/status di-poll di _tunggu_siap.
+        page.goto(url, wait_until="commit", timeout=T_GOTO_MS)
+    except Exception as e:
+        teks = str(e)
+        if classify_page(teks, url) == "proxy_failed":
+            return hasil("proxy_failed",
+                         "proxy gagal di tahap goto: "
+                         + classify_proxy_error(teks))
+        if _is_timeout_error(e):
+            raise StageTimeout("goto", type(e).__name__)
+        raise
+    # Poll tombol/status maks T_SPLASH_MS; splash/blank lebih lama
+    # -> StageTimeout -> retry session baru.
+    status = _tunggu_siap(page, aksi)
+    _dismiss_dialogs(page)
+    status = classify_page(_page_text(page), page.url)
+    if status == "blank":
+        status = "ok"  # tombol terlihat walau teks kosong
+    if status == "not_found":
+        return hasil("not_found",
+                     "target tidak ditemukan / halaman tidak tersedia; "
+                     "klik belum terjadi; " + _bukti_login(
+                         bukti, settings, profile_id, page))
+    if status == "private" and aksi != "follow":
+        return hasil("private",
+                     "target private; konten tidak bisa dibuka, klik "
+                     "belum terjadi; " + _bukti_login(
+                         bukti, settings, profile_id, page))
+    if status not in ("ok", "private"):
+        return hasil(status, f"halaman IG: {status}; " + _bukti_login(
+            bukti, settings, profile_id, page))
+    if aksi is None:
+        return hasil("ok", "login IG terbukti, halaman bersih; "
+                     + _bukti_login(bukti, settings, profile_id, page))
+    if aksi == "follow" and settings.get("screenshot_sebelum_follow"):
+        _screenshot(page, account)
+    try:
+        if aksi == "follow":
+            teks = _klik_follow(
+                page, int(settings.get("tunggu_follow_ms") or T_TUNGGU_MS),
+                _klik_ms(settings))
+        elif aksi == "unfollow":
+            teks = _klik_unfollow(
+                page, int(settings.get("tunggu_follow_ms") or T_TUNGGU_MS),
+                _klik_ms(settings))
+        else:
+            teks = _klik_like(
+                page, int(settings.get("tunggu_like_ms") or T_TUNGGU_MS),
+                _klik_ms(settings))
+    except TargetUnavailable as e:
+        return hasil(e.status,
+                     str(e) + "; tombol terlihat: " + _label_tombol(page)
+                     + "; " + _bukti_login(bukti, settings, profile_id,
+                                           page))
+    if not teks:
+        status = classify_page(_page_text(page), page.url)
+        if status != "ok":
+            return hasil(status,
+                         f"sesudah buka target: {status}; tombol "
+                         "terlihat: " + _label_tombol(page) + "; "
+                         + _bukti_login(bukti, settings, profile_id, page))
+        if not account.get("_debug_screenshot"):
+            account["_debug_screenshot"] = True
+            _screenshot(page, account)
+        return hasil("macet",
+                     f"tombol {aksi} tidak ketemu sesudah tunggu penuh; "
+                     "halaman terbaca tapi tombol tidak ada, klik belum "
+                     "terjadi; tombol terlihat: " + _label_tombol(page)
+                     + "; " + _bukti_login(bukti, settings, profile_id,
+                                           page))
+    page.wait_for_timeout(random.randint(2500, 4000))
+    _dismiss_dialogs(page)
+    status = classify_page(_page_text(page), page.url)
+    if status != "ok":
+        return hasil(status, f"sesudah {teks}: {status}", clicked=True)
+    return hasil("ok", teks + ("; profile Steel expired/org lain, "
+                               "profile baru dibuat" if profile_recreated
+                               else "") + "; " + _bukti_login(
+                                   bukti, settings, profile_id, page),
+                 clicked=True)
 
 
 def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
@@ -733,6 +906,7 @@ def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
     sleep = deps.get("sleep", time.sleep)
     attempt_fn = deps.get("attempt_once", _attempt_once)
     total_credits = 0.0
+    total_sessions = 0
     profile_id = account.get("steel_profile_id") or ""
     try:
         retry_maks = max(0, min(5, int(settings.get("retry_tugas",
@@ -756,6 +930,7 @@ def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
             hasil = attempt_fn(api_key, account, settings, url, aksi,
                                deps)
             total_credits += float(hasil.pop("_credits", 0) or 0)
+            total_sessions += int(hasil.get("sessions_created", 1) or 0)
             if (hasil.get("status") in ("proxy_failed", "blank")
                     and not hasil.get("clicked")
                     and percobaan <= retry_maks):
@@ -767,6 +942,9 @@ def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
             hasil.setdefault("clicked", False)
             hasil.setdefault("uncertain", False)
             hasil["attempts"] = percobaan
+            hasil["sessions_created"] = total_sessions
+            hasil.setdefault("session_alive", False)
+            hasil.setdefault("session_reused", False)
             hasil["credits_used"] = total_credits
             hasil["info"] = redact_secret(hasil.get("info") or "")
             hasil.setdefault("profile_id", profile_id)
@@ -780,7 +958,7 @@ def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
         except ClickUncertain as e:
             return {"status": "macet", "info": str(e),
                     "profile_id": profile_id, "clicked": True,
-                    "uncertain": True, "attempts": percobaan,
+                    "uncertain": True, "attempts": percobaan, "sessions_created": percobaan, "session_alive": False,
                     "credits_used": total_credits}
         except StageTimeout as e:
             # Timeout sebelum klik (goto/splash/CDP): retry session
@@ -796,7 +974,7 @@ def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
                             "(IP rotate berganti tiap retry), "
                             "klik belum terjadi",
                     "profile_id": profile_id, "clicked": False,
-                    "uncertain": False, "attempts": percobaan,
+                    "uncertain": False, "attempts": percobaan, "sessions_created": percobaan, "session_alive": False,
                     "proxy_salt": account.get("proxy_salt") or 0,
                     "credits_used": total_credits}
         except SteelError as e:
@@ -804,7 +982,7 @@ def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
                     "profile_id": "" if getattr(e, "profile_expired", False)
                     else profile_id, "session_id": "",
                     "profile_recreated": False, "clicked": False,
-                    "uncertain": False, "attempts": percobaan,
+                    "uncertain": False, "attempts": percobaan, "sessions_created": percobaan, "session_alive": False,
                     "credits_used": total_credits}
         except Exception as e:
             teks = f"{type(e).__name__}: {e}"
@@ -841,6 +1019,8 @@ def do_action(api_key, account, settings, action, target, _deps=None):
 def health_check(api_key, account, settings, _deps=None):
     deps = dict(_deps or {})
     deps.setdefault("attempt_once", _attempt_dengan_credits)
+    # Recheck manual: jangan tahan browser idle sesudahnya.
+    deps.setdefault("simpan_session", False)
     return _jalankan(api_key, account, settings,
                      f"https://www.instagram.com/{account['nama']}/",
                      aksi=None, _deps=deps)

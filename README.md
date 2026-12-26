@@ -33,7 +33,11 @@ panel) — sekarang ditangani retry + log jelas, bukan macet diam.
 
 ## Aturan main
 
-- Cap default **10/jam + 240/24 jam**, jeda **6 menit** (Setting).
+- Cap default **10/jam + 240/24 jam**, jeda **2 menit** (Setting;
+  10 follow/jam selesai ~20 menit). **Session Steel dipakai ulang
+  idle antar tugas maks 12 menit** per akun (tidak bikin session
+  baru tiap tugas; idle tetap $0,10/jam, dilepas umur 12 menit /
+  idle 4 menit / STOP / SUSPEND / Feedback / cap penuh).
 - Paralel **50** akun (min 5 API key Steel), stagger **15 detik**
   antar akun saat Jalankan Semua, jangan serentak (keputusan Egi).
   **Proxy opsional, bawaan MATI** — coba tanpa proxy dulu
@@ -46,7 +50,9 @@ panel) — sekarang ditangani retry + log jelas, bukan macet diam.
   Steel recover per API key, log error berulang digrup.
 - **Feedback**: parkir, berhenti total sampai cooldown habis,
   lalu **COBA LAGI manual** (1x recheck). Tidak ada auto-recheck.
-- **Suspend/challenge**: parkir total, recheck manual saja.
+- **Suspend/challenge**: langsung pindah tab **Suspend** + **STOP
+  total** (worker berhenti, tidak auto-restart, tidak ikut
+  Jalankan Semua), recheck manual saja.
   429 bukan suspend (istirahat 6 jam).
 - Hanya tugas sisa (`left`) > 500, follow+like reward tertinggi.
 - **Auto WD** > $0.10 ke wallet USDT BEP20 terdaftar di pr.social;

@@ -134,7 +134,7 @@ function kartu(a){
  <div class="box"><div class="k">Follow / Like hari ini</div><b>${a.follow_hari_ini||0} / ${a.like_hari_ini||0}</b></div>
  <div class="box"><div class="k">Kuota</div><b>${a.kuota===null||a.kuota===undefined?"mati":a.kuota}</b></div></div>
  ${a.rest_sisa_detik?`<div class="warn">Istirahat sisa ${Math.floor(a.rest_sisa_detik/3600)}j ${Math.floor(a.rest_sisa_detik%3600/60)}m</div>`:""}
- <div class="kecil" style="margin-top:8px">Profile Steel ${a.profile_set?"tersimpan":"belum"} · proxy ${a.proxy_gagal?'<b style="color:var(--red)">PROXY GAGAL</b>':a.proxy_cek_ok?("OK"+(a.proxy_ip?" exit "+esc(a.proxy_ip):"")):a.proxy_on?"nyala (rotate, belum dicek)":"MATI (tanpa proxy)"}${a.proxy_cek_time?" · cek "+new Date(a.proxy_cek_time*1000).toLocaleString("id-ID"):""}${a.proxy_cek_error?" · "+esc(a.proxy_cek_error):""} · sesi Steel ${a.steel_sessions} · credits ${a.steel_credits}${a.steel_last_session_id?` · <a href="https://app.steel.dev/sessions/${encodeURIComponent(a.steel_last_session_id)}" target="_blank" rel="noopener">🎬 Bukti session terakhir</a>`:""}</div>
+ <div class="kecil" style="margin-top:8px">Profile Steel ${a.profile_set?"tersimpan":"belum"} · proxy ${a.proxy_gagal?'<b style="color:var(--red)">PROXY GAGAL</b>':a.proxy_cek_ok?("OK"+(a.proxy_ip?" exit "+esc(a.proxy_ip):"")):a.proxy_on?"nyala (rotate, belum dicek)":"MATI (tanpa proxy)"}${a.proxy_cek_time?" · cek "+new Date(a.proxy_cek_time*1000).toLocaleString("id-ID"):""}${a.proxy_cek_error?" · "+esc(a.proxy_cek_error):""} · sesi Steel ${a.steel_sessions}${a.session_idle?` · session idle dipakai ulang (umur ${Math.floor(a.session_idle.umur_detik/60)}m, sisa ${Math.ceil(a.session_idle.sisa_detik/60)}m)`:""} · credits ${a.steel_credits}${a.steel_last_session_id?` · <a href="https://app.steel.dev/sessions/${encodeURIComponent(a.steel_last_session_id)}" target="_blank" rel="noopener">🎬 Bukti session terakhir</a>`:""}</div>
  ${a.info?`<div class="warn">! ${esc(a.info)}${a.wake_at&&a.wake_at>Date.now()/1000?`<span data-wake="${a.wake_at}">${sisaDetik(a.wake_at)}</span>`:sisa(a.feedback_until||a.rest_until)}</div>`:""}
  ${a.pending_uncertain?`<div class="warn">! Klik-uncertain lama: tugas diblokir, akun lanjut tugas lain.</div>`:""}
  <div class="acts">${a.running
@@ -260,7 +260,7 @@ function tabSetting(){
  ${num("s_pacing","Pacing global start pr.social (detik antar start, bawaan 1; 0=mati)",s.pacing_global_detik,0,30)}
  ${num("s_jam","Cap per jam (maks 10)",s.max_jam,1,10)}
  ${num("s_hari","Cap per 24 jam (maks 240)",s.max_hari,1,240)}
- ${num("s_jeda","Jeda antar aksi (menit)",s.jeda_menit,0,1440)}
+ ${num("s_jeda","Jeda antar aksi (menit, bawaan 2 — cap 10/jam selesai ~20 menit)",s.jeda_menit,0,1440)}
  ${num("s_jeda_aman","Jeda aman antar aksi (detik)",s.jeda_aman_detik,0,3600)}
  ${num("s_tahan","Tahan tugas sebelum aksi (detik)",s.tahan_tugas_detik,0,600)}
  ${num("s_cek_kosong","Jeda cek ulang saat tugas kosong (detik)",s.jeda_cek_kosong_detik,5,3600)}
@@ -276,6 +276,8 @@ function tabSetting(){
  ${num("s_klik_timeout","Timeout klik tombol (ms, bawaan 15000)",s.klik_timeout_ms,3000,30000,1000)}
  ${chk("s_batal_macet","Batalkan tugas macet saat mulai",s.batalkan_macet_awal)}
  ${chk("s_screenshot","Simpan screenshot sebelum Follow",s.screenshot_sebelum_follow)}
+ ${num("s_reuse","Session Steel dipakai ulang idle antar tugas maks (detik, bawaan 720=12 menit; 0=mati)",s.reuse_session_detik,0,720)}
+ <div class="kecil">Session idle tetap dihitung Steel $0,10/jam, tapi tidak bikin session baru tiap tugas. Dilepas otomatis umur 12 menit / idle 4 menit / STOP / SUSPEND / Feedback.</div>
  ${num("s_idle","Batas diam/maks sesi Steel (detik)",s.idle_session_detik,60,3600)}
  <div class="kecil">UA/viewport IG: bawaan Steel (cara lama yang berhasil), tidak diubah.</div>
  <h4>Keamanan &amp; istirahat</h4>
@@ -353,7 +355,7 @@ async function simpanSetting(){
  tunggu_like_ms:n("s_tunggu_like"),retry_tugas:n("s_retry"),klik_timeout_ms:n("s_klik_timeout"),
  batalkan_macet_awal:c("s_batal_macet"),hemat_media:false,
  screenshot_sebelum_follow:c("s_screenshot"),
- idle_session_detik:n("s_idle"),
+ idle_session_detik:n("s_idle"),reuse_session_detik:n("s_reuse"),
  istirahat_action_block_jam:n("s_istirahat"),
  lanjut_otomatis:c("s_lanjut_auto"),jeda_lanjut_detik:n("s_jeda_lanjut"),
  jeda_lapor_detik:n("s_jeda_lapor"),batas_cek_status:n("s_batas_cek"),

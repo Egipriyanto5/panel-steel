@@ -863,11 +863,12 @@ def test_log_profile_backoff_gone_bukti():
 
 def test_fix_egi_proxy_dan_pacing():
     d = eng.DEFAULT_SETTINGS
-    cek("default Egi paralel50 stagger15 proxy mati cap10 jeda6 pacing1",
+    cek("default Egi paralel50 stagger15 proxy mati cap10 jeda2 reuse720 pacing1",
         d["paralel"] == 50 and d["stagger_detik"] == 15
         and d["proxy_on"] is False
         and d["pacing_global_detik"] == 1
-        and d["max_jam"] == 10 and d["jeda_menit"] == 6
+        and d["max_jam"] == 10 and d["jeda_menit"] == 2
+        and d["reuse_session_detik"] == 720
         and d["tahan_tugas_detik"] == 60
         and d["jeda_cek_kosong_detik"] == 60
         and d["retry_tugas"] == 2 and d["klik_timeout_ms"] == 15000
@@ -877,21 +878,29 @@ def test_fix_egi_proxy_dan_pacing():
     # proxy mati + stagger15 (keputusan Egi), paralel50 tetap
     tmp = tempfile.mkdtemp()
     st0 = eng.Store(tmp)
-    st0.settings.update(paralel=50, stagger_detik=2, proxy_on=True)
+    st0.settings.update(paralel=50, stagger_detik=2, proxy_on=True,
+                        jeda_menit=6, reuse_session_detik=0)
+    # file live lama: belum ada flag migrasi
+    st0.settings.pop("migrasi_proxy_opsional", None)
+    st0.settings.pop("migrasi_session_reuse", None)
     st0.save()
     st1 = eng.Store(tmp)
-    cek("migrasi lama: paralel50 tetap, proxy mati, stagger15",
+    cek("migrasi lama: paralel50 proxy mati stagger15 jeda2 reuse720 cap10",
         st1.settings["paralel"] == 50
         and st1.settings["stagger_detik"] == 15
+        and st1.settings["jeda_menit"] == 2
+        and st1.settings["reuse_session_detik"] == 720
+        and st1.settings["max_jam"] == 10
         and st1.settings["proxy_on"] is False
         and not any("di-clamp" in e["text"] for e in st1.events))
     # sesudah migrasi, pilihan Egi dihormati (nyalakan lagi boleh)
-    st1.settings.update(proxy_on=True, stagger_detik=2)
+    st1.settings.update(proxy_on=True, stagger_detik=2, jeda_menit=6)
     st1.save()
     st2 = eng.Store(tmp)
     cek("sesudah migrasi pilihan proxy/stagger Egi tetap",
         st2.settings["proxy_on"] is True
-        and st2.settings["stagger_detik"] == 2)
+        and st2.settings["stagger_detik"] == 2
+        and st2.settings["jeda_menit"] == 6)
     # start_all stagger: delay i*15, bukan serentak
     e_st, store_st = buat_engine()
     store_st.settings.update(proxy_on=False, stagger_detik=15)
@@ -1381,6 +1390,128 @@ def test_sisa_istirahat_proxy_lama_bangun():
         "bersihkan_sisa_proxy_semua" in dash)
 
 
+
+def test_session_reuse_idle_dan_suspend_stop_total():
+    # --- session Steel dipakai ulang idle antar tugas maks 12 menit ---
+    sb.release_all_pooled()
+    buat = {"n": 0}
+    lepas = []
+
+    class PageReuse(FakeIGPage):
+        def goto(self, url, **kw):
+            self.url = url
+            # target baru: tombol Follow tampil lagi
+            for b in self.tombol:
+                b.visible = b.text.strip() == "Follow"
+
+    btn_follow = FakeBtn("Follow")
+    btn_following = FakeBtn("Following", visible=False)
+    btn_follow.on_click = lambda: (
+        setattr(btn_follow, "visible", False),
+        setattr(btn_following, "visible", True))
+    page = PageReuse("profil target", tombol=[btn_follow, btn_following])
+
+    class CtxReuse(FakeContext):
+        pages = [page]
+
+    class BrowserReuse:
+        contexts = [CtxReuse()]
+
+        def close(self):
+            pass
+
+    def create(api_key, account, settings):
+        buat["n"] += 1
+        return {"id": f"sess-reuse-{buat['n']}",
+                "websocketUrl": "ws://dummy", "profileId": "prof-dummy"}
+
+    def release(api_key, sid):
+        lepas.append(sid)
+        return 0.01
+
+    deps = {"create_session": create, "release_session": release,
+            "connect": lambda s: BrowserReuse(),
+            "sleep": lambda x: None}
+    akun = dict(AKUN, nama="akun_reuse")
+    setting = dict(SETTING, proxy_on=False, jeda_menit=2,
+                   reuse_session_detik=720, retry_tugas=0)
+    h1 = sb.do_action("k", akun, setting, "follow", "target_satu",
+                      _deps=deps)
+    h2 = sb.do_action("k", akun, setting, "follow", "target_dua",
+                      _deps=deps)
+    cek("session idle dipakai ulang antar tugas, tidak bikin baru",
+        h1["status"] == h2["status"] == "ok"
+        and buat["n"] == 1 and lepas == []
+        and h1["session_alive"] and h2["session_alive"]
+        and h2["session_reused"] and h2["sessions_created"] == 0
+        and sb.pooled_info("akun_reuse") is not None)
+    # Umur >12 menit: session lama dilepas, buat baru.
+    sb._POOL["akun_reuse"]["dibuat"] -= 721
+    h3 = sb.do_action("k", akun, setting, "follow", "target_tiga",
+                      _deps=deps)
+    cek("session umur >12 menit dilepas + buat baru",
+        h3["status"] == "ok" and buat["n"] == 2
+        and lepas == ["sess-reuse-1"] and not h3["session_reused"])
+    # STOP akun: session idle langsung dilepas.
+    sb.release_pooled("akun_reuse")
+    cek("STOP lepas session idle",
+        lepas == ["sess-reuse-1", "sess-reuse-2"]
+        and sb.pooled_info("akun_reuse") is None)
+    # SUSPEND: session tidak dipakai ulang, langsung dilepas.
+    page.teks = "We suspended your account"
+    h4 = sb.do_action("k", akun, setting, "follow", "target_empat",
+                      _deps=deps)
+    cek("suspend: session langsung dilepas, tidak idle",
+        h4["status"] == "suspend" and not h4["session_alive"]
+        and lepas[-1] == "sess-reuse-3"
+        and sb.pooled_info("akun_reuse") is None)
+    page.teks = "profil target"
+
+    # --- engine: SUSPEND langsung tab Suspend + STOP total ---
+    e, store = buat_engine()
+    store.settings.update(proxy_on=False, jeda_menit=2,
+                          reuse_session_detik=720, stagger_detik=15,
+                          tahan_tugas_detik=0, pacing_global_detik=0)
+    a = e.add_account("akun_suspend", '[{"name":"token","value":"t"},'
+                      '{"name":"kd","value":"k"}]', "123%3Adummy")
+    a["account_id"] = 1
+    ambil = {"n": 0}
+
+    def fetch_tasks(akun_, larang):
+        ambil["n"] += 1
+        return [{"action": "follow",
+                 "row": {"id": 77, "reward": 0.001, "left": 999,
+                         "target": "target_suspend"}}]
+
+    e.pr.fetch_tasks = fetch_tasks
+    e.pr._post = lambda akun_, path, body=None: {"ok": True}
+    asli = sb.do_action
+    sb.do_action = lambda *x, **k: {
+        "status": "suspend", "info": "challenge_required dummy",
+        "clicked": False, "attempts": 1, "sessions_created": 1,
+        "session_alive": False, "profile_id": "prof-dummy",
+        "session_id": "sess-suspend"}
+    try:
+        e.start("akun_suspend")
+        batas = time.time() + 5
+        while "akun_suspend" in e.running and time.time() < batas:
+            time.sleep(0.05)
+        time.sleep(0.3)
+    finally:
+        sb.do_action = asli
+    st = e.public_status()
+    kartu = [x for x in st["accounts"] if x["nama"] == "akun_suspend"][0]
+    cek("SUSPEND langsung tab Suspend + STOP total, tidak jalan lagi",
+        a["suspend_parked"] and kartu["tab"] == "suspend"
+        and kartu["status"] == "SUSPEND" and not kartu["running"]
+        and "akun_suspend" not in e.running
+        and "akun_suspend" not in e.desired
+        and ambil["n"] == 1 and st["stats"]["suspend"] == 1)
+    cek("SUSPEND tidak ikut Jalankan Semua / start ditolak",
+        "recheck manual" in e.start("akun_suspend"))
+    e.stop_all()
+
+
 if __name__ == "__main__":
     test_retry_sebelum_klik()
     test_timeout_habis()
@@ -1411,4 +1542,5 @@ if __name__ == "__main__":
     test_stagger_countdown_wake()
     test_splash_proxy_lambat_retry_ip_baru()
     test_sisa_istirahat_proxy_lama_bangun()
+    test_session_reuse_idle_dan_suspend_stop_total()
     print(f"\n{LULUS} test lulus, 0 gagal.")

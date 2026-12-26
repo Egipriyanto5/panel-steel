@@ -6,7 +6,9 @@ tanpa CAS/fingerprint/tombstone. Fokus perbaikan cuma
 timeout koneksi browser (di steel_browser.py).
 
 Aturan aman yang dipertahankan (sederhana):
-- cap per jam/hari + jeda antar aksi (setting, default 10/240/6mnt)
+- cap per jam/hari + jeda antar aksi (setting, default 10/240/2mnt;
+  10 follow/jam selesai ~20 menit, session Steel dipakai ulang
+  idle antar tugas maks 12 menit, tidak bikin session baru tiap tugas)
 - paralel tetap maks 50, stagger 15 detik antar akun (keputusan Egi:
   jangan jalan serentak), stok API key maks 10 browser/key
   (50 akun = min 5 key); proxy OPSIONAL default MATI (keputusan Egi
@@ -45,9 +47,10 @@ DATA_DIR = os.environ.get("PANEL_DATA_DIR") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "data")
 
 DEFAULT_SETTINGS = {
-    "max_jam": 10, "max_hari": 240, "jeda_menit": 6, "paralel": 50,
+    "max_jam": 10, "max_hari": 240, "jeda_menit": 2, "paralel": 50,
     "steel_api_key": "", "steel_api_keys": [], "proxy_on": False, "proxy_host": "",
-    "migrasi_proxy_opsional": False,
+    "migrasi_proxy_opsional": False, "migrasi_session_reuse": False,
+    "reuse_session_detik": 720,   # session idle dipakai ulang maks 12mnt
     "proxy_port": 823, "proxy_user": "", "proxy_pass": "",
     "proxy_scheme": "http",
     "wd_auto": True, "ua": UA_DEFAULT,
@@ -92,6 +95,7 @@ _NUM_SPEC = {
     "retry_tugas": (0, 5), "istirahat_action_block_jam": (1, 168),
     "jeda_lanjut_detik": (0, 3600), "jeda_lapor_detik": (0, 120),
     "batas_cek_status": (1, 10), "idle_session_detik": (60, 3600),
+    "reuse_session_detik": (0, 720),
     "kuota_maks": (0.5, 100), "kuota_refill_per_jam": (0.1, 100),
     "kuota_follow": (0.1, 10), "kuota_like": (0.1, 10),
     "kuota_min_like": (0, 100), "tahan_tugas_detik": (0, 600),
@@ -109,7 +113,7 @@ _NUM_SPEC = {
 _FLOAT_KEYS = {k for k in _NUM_SPEC if k.startswith("kuota_")
                or k in ("offset_timezone_jam", "steel_wallet_last",
                         "steel_wallet_baseline")}
-_BOOL_KEYS = {"proxy_on", "migrasi_proxy_opsional", "wd_auto", "batalkan_macet_awal", "hemat_media",
+_BOOL_KEYS = {"proxy_on", "migrasi_proxy_opsional", "migrasi_session_reuse", "wd_auto", "batalkan_macet_awal", "hemat_media",
               "screenshot_sebelum_follow", "lanjut_otomatis", "kuota_aktif",
               "auto_start", "auto_restart", "unfollow_aktif",
               "surfing_aktif"}
@@ -591,6 +595,8 @@ def steel_key_id(api_key):
 _SUSPEND = re.compile(
     r"challenge_required|checkpoint|account_disabled|suspended_account"
     r"|we suspended your account|your account has been suspended"
+    r"|account (?:was |has been )?(?:suspended|disabled)"
+    r"|we disabled your account|your account was disabled"
     r"|confirm it'?s you|verify your identity|unusual activity"
     r"|akun.{0,30}(?:ditangguhkan|dinonaktifkan)"
     r"|aktivitas tidak biasa|konfirmasi bahwa ini kamu", re.I)
@@ -978,6 +984,10 @@ class Store:
             except Exception:
                 continue
         if not isinstance(data, dict):
+            # Instal baru: default sudah proxy mati/stagger15/jeda2/
+            # reuse720, migrasi tidak perlu menimpa pilihan pertama Egi.
+            self.settings["migrasi_proxy_opsional"] = True
+            self.settings["migrasi_session_reuse"] = True
             return
         if isinstance(data.get("settings"), dict):
             rahasia = {k: data["settings"].get(k) or ""
@@ -998,6 +1008,23 @@ class Store:
                 except (TypeError, ValueError):
                     self.settings["stagger_detik"] = 15
                 self.settings["migrasi_proxy_opsional"] = True
+            # Migrasi sekali (26 Des, ide Egi): session Steel idle
+            # dipakai ulang antar tugas maks 12 menit + jeda follow
+            # 2 menit (cap tetap 10/jam, selesai ~20 menit), tanpa
+            # proxy + stagger 15 tetap. Setting live lama jeda 6
+            # diubah sekali; sesudah itu pilihan Egi dihormati.
+            if not self.settings.get("migrasi_session_reuse"):
+                self.settings["jeda_menit"] = 2
+                self.settings["reuse_session_detik"] = 720
+                self.settings["max_jam"] = min(
+                    10, int(self.settings.get("max_jam") or 10))
+                self.settings["proxy_on"] = False
+                try:
+                    if int(self.settings.get("stagger_detik") or 0) < 15:
+                        self.settings["stagger_detik"] = 15
+                except (TypeError, ValueError):
+                    self.settings["stagger_detik"] = 15
+                self.settings["migrasi_session_reuse"] = True
             # Paralel di atas maks ter-clamp + diperingatkan.
             # Paralel 50 tetap jalan.
             try:
@@ -1230,6 +1257,14 @@ class PrClient:
         return info
 
 
+def _session_idle_info(nama):
+    try:
+        import steel_browser
+        return steel_browser.pooled_info(nama)
+    except Exception:
+        return None
+
+
 # ---------- engine / worker ----------
 class Engine:
     def __init__(self, store=None, wd_loop=True):
@@ -1259,6 +1294,10 @@ class Engine:
             paralel_efektif(self.store.settings))
         self.key_lock = threading.Lock()
         self.key_load = {}
+        # Reservasi slot API key per akun selama session Steel idle
+        # dipakai ulang (maks 12 menit): session idle tetap makan
+        # 1 dari 10 browser/key, jadi slot tidak dilepas antar tugas.
+        self._key_reservasi = {}
         self.wd_lock = threading.Lock()
         self.bersihkan_sisa_proxy_semua()
         if wd_loop:
@@ -1316,6 +1355,45 @@ class Engine:
             kid = steel_key_id(api_key)
             self.key_load[kid] = max(0, self.key_load.get(kid, 1) - 1)
 
+    def acquire_key_akun(self, nama, stop=None):
+        """Key untuk akun ini; session idle yang masih hidup pakai
+        reservasi yang sama (tidak makan slot baru)."""
+        with self.key_lock:
+            lama = self._key_reservasi.get(nama)
+        if lama and lama in steel_keys(self.store.settings):
+            return lama
+        if lama:
+            self._lepas_reservasi(nama)
+        api_key = self.acquire_key(stop)
+        if api_key:
+            with self.key_lock:
+                self._key_reservasi[nama] = api_key
+        return api_key
+
+    def _lepas_reservasi(self, nama):
+        with self.key_lock:
+            api_key = self._key_reservasi.pop(nama, None)
+        if api_key:
+            self.release_key(api_key)
+
+    def _deps_steel(self, nama):
+        return {"on_session_release": lambda: self._lepas_reservasi(nama)}
+
+    def _selesai_steel(self, nama, hasil):
+        """Session tidak hidup lagi = reservasi slot dilepas.
+        (Callback pool biasanya sudah melepas; ini pengaman mock/
+        jalur tanpa pool.)"""
+        if not (hasil or {}).get("session_alive"):
+            self._lepas_reservasi(nama)
+
+    def _lepas_session_akun(self, nama):
+        try:
+            import steel_browser
+            steel_browser.release_pooled(nama)
+        except Exception:
+            pass
+        self._lepas_reservasi(nama)
+
     def _auto_start(self):
         if steel_keys(self.store.settings):
             self.store.log("Auto-start: Jalankan Semua saat panel aktif.")
@@ -1327,6 +1405,8 @@ class Engine:
         wallet = self.store.settings.get("steel_wallet_last")
         baseline = self.store.settings.get("steel_wallet_baseline")
         self.store.settings = dict(DEFAULT_SETTINGS)
+        self.store.settings["migrasi_proxy_opsional"] = True
+        self.store.settings["migrasi_session_reuse"] = True
         self.store.settings.update(rahasia)
         self.store.settings["steel_wallet_last"] = wallet
         self.store.settings["steel_wallet_baseline"] = baseline
@@ -1420,8 +1500,9 @@ class Engine:
             ev = self.running.pop(nama, None)
         if ev:
             ev.set()
+            self._lepas_session_akun(nama)
             self._set_status(nama, "berhenti", "STOP dari dashboard")
-            return f"[{nama}] STOP (session Steel aktif dilepas sesudah aksi ini)."
+            return f"[{nama}] STOP (session Steel idle dilepas)."
         return f"[{nama}] memang tidak jalan."
 
     def start_all(self):
@@ -1555,12 +1636,11 @@ class Engine:
         import steel_browser
         nama = a["nama"]
         self._set_status(nama, "recheck manual", "")
-        api_key = self.acquire_key()
-        try:
-            hasil = steel_browser.health_check(
-                api_key, a, self.store.settings)
-        finally:
-            self.release_key(api_key)
+        api_key = self.acquire_key_akun(nama)
+        hasil = steel_browser.health_check(
+            api_key, a, self.store.settings,
+            _deps=self._deps_steel(nama))
+        self._selesai_steel(nama, hasil)
         self._catat_steel(a, hasil, api_key)
         if hasil["status"] == "ok":
             a.update(feedback_until=0, feedback_count=0, feedback_info="",
@@ -1968,8 +2048,11 @@ class Engine:
                     profiles.pop(steel_key_id(api_key), None)
         if hasil.get("session_id"):
             a["steel_last_session_id"] = str(hasil["session_id"])[:80]
-        a["steel_sessions"] = int(a.get("steel_sessions") or 0) + \
-            int(hasil.get("attempts") or 1)
+        # Session idle dipakai ulang bukan session baru: hitung
+        # hanya yang benar-benar dibuat (sessions_created).
+        a["steel_sessions"] = int(a.get("steel_sessions") or 0) + int(
+            hasil.get("sessions_created", hasil.get("attempts") or 1)
+            or 0)
         try:
             a["steel_credits"] = float(a.get("steel_credits") or 0) + \
                 float(hasil.get("credits_used") or 0)
@@ -1993,9 +2076,25 @@ class Engine:
                               else ". Recheck manual sesudah cooldown."),
                            "feedback", nama)
         elif hasil == "suspend":
+            # SUSPEND: langsung tab Suspend + STOP TOTAL sekarang.
+            # Worker dihentikan, desired dibuang (tidak auto-restart,
+            # tidak ikut Jalankan Semua), session idle dilepas,
+            # pending dibersihkan. Recheck manual saja.
             a["suspend_parked"] = True
             a["suspend_info"] = str(info)[:200]
-            self.store.log(f"[{nama}] SUSPEND/challenge, parkir total. "
+            a["feedback_until"] = 0
+            a["feedback_info"] = ""
+            a["pending"] = None
+            with self.lock:
+                self.desired.discard(nama)
+                ev = self.running.pop(nama, None)
+            if ev:
+                ev.set()
+            self._lepas_session_akun(nama)
+            self._set_status(nama, "SUSPEND",
+                             a["suspend_info"] or "suspend/challenge")
+            self.store.log(f"[{nama}] SUSPEND/challenge, langsung "
+                           "pindah tab Suspend + STOP total. "
                            "Recheck manual saja.", "suspend", nama)
         elif hasil == "rate_limit":
             a["rest_until"] = now + 6 * 3600
@@ -2029,6 +2128,11 @@ class Engine:
                 f"[{nama}] PROXY GAGAL, akun dijeda "
                 f"{PROXY_JEDA_DETIK // 60} menit (Ganti IP).",
                 "error", nama)
+        if hasil in ("feedback", "rate_limit", "please_wait", "login",
+                     "proxy_failed"):
+            # Istirahat panjang: session idle dilepas sekarang,
+            # tidak bakar kredit nunggu cooldown.
+            self._lepas_session_akun(nama)
         self.store.save()
 
     def _worker(self, a, stop, delay=0):
@@ -2095,6 +2199,7 @@ class Engine:
                 state, tunggu = cap_wait(a.get("history"), now,
                                          s["max_jam"], s["max_hari"])
                 if state != "ok":
+                    self._lepas_session_akun(nama)
                     if not self._sleep_countdown(
                             nama, f"cap {state}",
                             f"{s['max_jam']}/jam {s['max_hari']}/hari penuh",
@@ -2120,6 +2225,7 @@ class Engine:
                             kosong, stop):
                         break
         finally:
+            self._lepas_session_akun(nama)
             with self.lock:
                 if self.running.get(nama) is stop:
                     del self.running[nama]
@@ -2183,12 +2289,11 @@ class Engine:
             for target in pilih_unfollow(a, s, now):
                 if time.time() > batas:
                     break
-                api_key = self.acquire_key()
-                try:
-                    hasil = steel_browser.do_action(
-                        api_key, a, s, "unfollow", target)
-                finally:
-                    self.release_key(api_key)
+                api_key = self.acquire_key_akun(a["nama"])
+                hasil = steel_browser.do_action(
+                    api_key, a, s, "unfollow", target,
+                    _deps=self._deps_steel(a["nama"]))
+                self._selesai_steel(a["nama"], hasil)
                 self._catat_steel(a, hasil, api_key)
                 if hasil["status"] == "ok":
                     a["followed"] = [f for f in a.get("followed") or []
@@ -2594,17 +2699,16 @@ class Engine:
                             self.store.save()
                             return True
                         self._set_status(nama, tugas["action"], "", target)
-                    api_key = self.acquire_key(stop)
+                    api_key = self.acquire_key_akun(nama, stop)
                     if api_key is None:
                         clear_pending_lama(a)
                         self.store.save()
                         return True
-                    try:
-                        hasil = steel_browser.do_action(
-                            api_key, a, self.store.settings,
-                            tugas["action"], target)
-                    finally:
-                        self.release_key(api_key)
+                    hasil = steel_browser.do_action(
+                        api_key, a, self.store.settings,
+                        tugas["action"], target,
+                        _deps=self._deps_steel(nama))
+                    self._selesai_steel(nama, hasil)
                     self._catat_steel(a, hasil, api_key)
                     if hasil.get("uncertain"):
                         # Klik mungkin terjadi: tugas diblokir 7 hari
@@ -2673,7 +2777,12 @@ class Engine:
                                  "macet": "MACET"}.get(
                                      hasil["status"],
                                      hasil["status"].upper())
-                        self._set_status(nama, label.lower(), info, target)
+                        if hasil["status"] == "suspend":
+                            # Sudah tab Suspend + STOP total di _parkir;
+                            # jangan timpa status SUSPEND.
+                            self._set_status(nama, "SUSPEND", info, target)
+                        else:
+                            self._set_status(nama, label.lower(), info, target)
                         self.store.log(
                             f"[{nama}] {tugas['action']} {target} "
                             f"GAGAL — {label}: {info} "
@@ -2825,6 +2934,7 @@ class Engine:
                         (a.get("proxy_until") or 0) > now
                         or a.get("proxy_cek_ok") is False)),
                 "steel_sessions": a.get("steel_sessions") or 0,
+                "session_idle": _session_idle_info(a["nama"]),
                 "steel_last_session_id": a.get(
                     "steel_last_session_id") or "",
                 "steel_credits": round(float(a.get("steel_credits") or 0), 4),
