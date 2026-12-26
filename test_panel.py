@@ -1,7 +1,9 @@
 """Test mock/static Panel Steel BARU. Semua dummy, tanpa network/live.
 Jalankan: python3 test_panel.py
 """
+import base64
 import json
+import subprocess
 import os
 import sys
 import tempfile
@@ -303,6 +305,41 @@ def test_import_feedback():
         'body.get("password")' not in dash.split("/api/export")[1][:500]
         and "b_status" in dash and "Import GAGAL" in dash
         and "importFile" in dash)
+
+    # backup panel lama JSON polos + password re-auth diterima
+    baru, ganti = e.import_data(json.dumps({"app": "Panel Tugas",
+        "backupVersion": 1, "accounts": [
+            {"nama": "akun_lama", "sessionid": "789%3Adummy",
+             "cookieToken": "tok", "cookieKd": "kd"}]}),
+        password="dummy-pass")
+    cek("backup panel lama + password masuk, cookie camelCase",
+        (baru, ganti) == (1, 0)
+        and store.find("akun_lama")["cookie_token"] == "tok")
+    # ZIP berpassword (ZipCrypto) berisi JSON backup
+    with tempfile.TemporaryDirectory() as td:
+        jf = os.path.join(td, "panel-tugas-backup.json")
+        zf = os.path.join(td, "backup.zip")
+        open(jf, "w").write(json.dumps({"accounts": [
+            {"nama": "akun_zip", "sessionid": "111%3Adummy",
+             "cookie_token": "tz", "cookie_kd": "kz"}]}))
+        subprocess.run(["zip", "-j", "-P", "dummy-pass", zf, jf],
+                       check=True, capture_output=True)
+        b64 = base64.b64encode(open(zf, "rb").read()).decode()
+        try:
+            e.import_data(password="salah", filename="backup.zip",
+                          data_b64=b64); ok = False
+        except ValueError as ex:
+            ok = "password backup salah" in str(ex)
+        cek("ZIP backup password salah ditolak jelas", ok)
+        baru, ganti = e.import_data(password="dummy-pass",
+                                    filename="backup.zip",
+                                    data_b64=b64)
+        cek("ZIP backup berpassword ter-decrypt + import",
+            (baru, ganti) == (1, 0)
+            and store.find("akun_zip")["cookie_token"] == "tz")
+    cek("dashboard ada input password backup",
+        "ISI PASSWORD BACKUP PANEL LAMA" in dash
+        and "backup_password" in dash and ".zip" in dash)
 
 
 if __name__ == "__main__":

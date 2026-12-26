@@ -14,7 +14,10 @@ Aturan aman yang dipertahankan (sederhana):
 - Auto WD > $0.10: intent disimpan sebelum POST, status unknown
   tidak pernah di-submit ulang
 """
+import base64
 import hashlib
+import io
+import zipfile
 import json
 import math
 import os
@@ -781,11 +784,56 @@ class Engine:
                 "accounts": self.store.accounts,
                 "wd_log": self.store.wd_log}
 
-    def import_data(self, text):
+
+    @staticmethod
+    def _buka_zip_backup(raw, password):
+        try:
+            z = zipfile.ZipFile(io.BytesIO(raw))
+        except Exception:
+            raise ValueError("file ZIP backup rusak / bukan ZIP valid")
+        names = [n for n in z.namelist()
+                 if n.lower().endswith(".json") and not n.endswith("/")]
+        if not names:
+            raise ValueError("ZIP backup tidak berisi file JSON akun")
+        try:
+            isi = z.read(names[0],
+                         pwd=(str(password or "").encode() or None))
+        except RuntimeError:
+            raise ValueError(
+                "password backup salah / belum diisi — isi password "
+                "backup panel lama lalu import lagi")
+        except Exception:
+            raise ValueError(
+                "ZIP backup tidak bisa dibuka (password salah atau "
+                "enkripsi ZIP tidak didukung, pakai ZipCrypto)")
+        return isi.decode("utf-8", "replace")
+
+    def import_data(self, text="", password="", filename="",
+                    data_b64=""):
+        # Backup panel lama: JSON polos (password = re-auth dashboard
+        # lama, file sendiri tidak terenkripsi) ATAU ZIP berpassword
+        # berisi JSON. Password tidak pernah disimpan/dilog.
+        if data_b64:
+            try:
+                raw = base64.b64decode(data_b64, validate=True)
+            except Exception:
+                raise ValueError("file import rusak (base64 tidak valid)")
+            if raw[:2] == b"PK" or str(filename).lower().endswith(".zip"):
+                text = self._buka_zip_backup(raw, password)
+            else:
+                text = raw.decode("utf-8", "replace")
+        elif isinstance(text, (bytes, bytearray)) and text[:2] == b"PK":
+            text = self._buka_zip_backup(bytes(text), password)
         try:
             data = json.loads(text)
         except Exception:
-            raise ValueError("file import bukan JSON valid")
+            raise ValueError(
+                "file import bukan JSON valid — kalau backup ZIP "
+                "berpassword, isi password backup panel lama dulu")
+        if isinstance(data, dict) and data.get("encrypted"):
+            raise ValueError(
+                "backup terenkripsi format tidak dikenal; export ulang "
+                "dari panel lama (JSON/ZIP berpassword)")
         rows = data if isinstance(data, list) else \
             data.get("accounts") if isinstance(data, dict) else None
         if not isinstance(rows, list):
@@ -807,6 +855,13 @@ class Engine:
                     continue
                 a = new_account(nama)
                 a.update({k: v for k, v in row.items() if k in a})
+                for lama, baru_k in (("cookieDoor", "cookie_door"),
+                                     ("cookieToken", "cookie_token"),
+                                     ("cookieKd", "cookie_kd"),
+                                     ("accountId", "account_id"),
+                                     ("proxySalt", "proxy_salt")):
+                    if row.get(lama) not in (None, ""):
+                        a[baru_k] = row[lama]
                 if row.get("suspend_recheck_at"):
                     a["suspend_parked"] = True
                 old = self.store.find(a["nama"])

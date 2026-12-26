@@ -82,7 +82,7 @@ label{font-size:13px;color:var(--mut)}
 <button class="stop" onclick="stopSemua()">■ STOP SEMUA</button>
 </div></div>
 <script>
-let csrf="",data=null,tab="akun",cari="",riwayatFilter="semua",importFile=null,importStatus="",importBusy=false;
+let csrf="",data=null,tab="akun",cari="",riwayatFilter="semua",importFile=null,importStatus="",importBusy=false,importPass="";
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 async function api(path,body){try{const r=await fetch(path,{method:body?"POST":"GET",
@@ -216,8 +216,10 @@ function tabSetting(){
  <p class="kecil">File export = akses login akun (cookie + sessionid).
  API key Steel &amp; password proxy tidak ikut.</p>
  <div class="acts"><button onclick="exportAkun()">EXPORT</button></div>
- <label>Import file backup (JSON)</label>
- <input id="b_file" type="file" accept=".json,application/json" onchange="pilihImport(this)">
+ <label>Import file backup panel lama (JSON / ZIP berpassword)</label>
+ <input id="b_file" type="file" accept=".json,.zip,application/json,application/zip" onchange="pilihImport(this)">
+ <label>&lt;&lt;&lt; ISI PASSWORD BACKUP PANEL LAMA DI SINI &gt;&gt;&gt; (kosongkan kalau backup tanpa password)</label>
+ <input id="b_pass" type="password" autocomplete="off" value="${esc(importPass)}" oninput="importPass=this.value">
  <div id="b_status" class="kecil" style="margin:8px 0">${esc(importStatus)}</div>
  <div class="acts"><button id="b_btn" class="primary" ${importBusy?"disabled":""} onclick="importAkun()">${importBusy?"MENGIMPORT...":"IMPORT FILE ITU"}</button></div></div>`;}
 async function simpanSetting(){await api("/api/setting",{
@@ -239,6 +241,8 @@ function setImportStatus(t){importStatus=t;const el=$("b_status");
 async function pilihImport(input){importFile=input.files[0]||null;
  if(!importFile){setImportStatus("Belum ada file dipilih.");return;}
  setImportStatus("File dipilih: "+importFile.name+" ("+Math.ceil(importFile.size/1024)+" KB). Tekan IMPORT FILE ITU.");
+ if(importFile.name.toLowerCase().endsWith(".zip")){
+  setImportStatus("File ZIP dipilih: "+importFile.name+" — isi PASSWORD BACKUP di bawah, lalu IMPORT FILE ITU.");return;}
  try{const j=JSON.parse(await importFile.text());
   const rows=Array.isArray(j)?j:j.accounts;
   if(Array.isArray(rows))setImportStatus("File dipilih: "+importFile.name+" — "+rows.length+" akun. Tekan IMPORT FILE ITU.");
@@ -249,12 +253,16 @@ async function importAkun(){
  if(!f){setImportStatus("Pilih file JSON dulu.");return;}
  if(importBusy)return;importBusy=true;gambar();
  setImportStatus("Mengimport "+f.name+" ... jangan tutup halaman.");
- try{const text=await f.text();JSON.parse(text);
-  const j=await api("/api/import",{text:text,filename:f.name});
-  if(j._status>=200&&j._status<300){importFile=null;
+ try{const buf=new Uint8Array(await f.arrayBuffer());
+  let bin="";for(let i=0;i<buf.length;i+=32768)
+   bin+=String.fromCharCode.apply(null,buf.subarray(i,i+32768));
+  const pw=($("b_pass")&&$("b_pass").value)||importPass||"";
+  const j=await api("/api/import",{data_b64:btoa(bin),filename:f.name,
+   backup_password:pw});
+  if(j._status>=200&&j._status<300){importFile=null;importPass="";
    setImportStatus("✅ "+(j.pesan||"Import selesai."));}
   else setImportStatus("❌ Import GAGAL: "+(j.pesan||("HTTP "+j._status)));
- }catch(e){setImportStatus("❌ Import GAGAL, file bukan JSON valid: "+e.message);}
+ }catch(e){setImportStatus("❌ Import GAGAL: "+e.message);}
  importBusy=false;await muat();
  const el=$("b_status");if(el)el.textContent=importStatus;}
 function gambar(){
@@ -475,7 +483,11 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/api/export":
                     return self._json({"pesan": "Export siap diunduh.",
                                        "data": ENGINE.export_data()})
-                baru, ganti = ENGINE.import_data(body.get("text") or "")
+                baru, ganti = ENGINE.import_data(
+                    body.get("text") or "",
+                    password=body.get("backup_password") or "",
+                    filename=body.get("filename") or "",
+                    data_b64=body.get("data_b64") or "")
                 return self._json(
                     {"pesan": f"Import selesai: {baru} akun baru, {ganti} diganti, total {baru+ganti} akun masuk.", "baru": baru, "ganti": ganti})
             return self._json({"pesan": "Tidak ketemu."}, 404)
