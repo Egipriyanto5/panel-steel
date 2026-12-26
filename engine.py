@@ -1325,6 +1325,8 @@ class Engine:
         # dipakai ulang (maks 12 menit): session idle tetap makan
         # 1 dari 10 browser/key, jadi slot tidak dilepas antar tugas.
         self._key_reservasi = {}
+        self._key_habis = set()       # kid kredit habis, skip rotate
+        self._key_penuh_until = {}    # kid -> penuh sementara
         self.wd_lock = threading.Lock()
         self.bersihkan_sisa_proxy_semua()
         if wd_loop:
@@ -1353,19 +1355,35 @@ class Engine:
     def refresh_semaphore(self):
         # Semaphore baru hanya untuk aksi berikutnya; yang sedang jalan
         # tetap melepas semaphore lamanya lewat referensi lokal.
+        # Setting disimpan = stok key mungkin diganti/ditambah:
+        # tandai kredit habis/penuh dibersihkan, dicoba lagi.
+        self._key_habis = set()
+        self._key_penuh_until = {}
         self.semaphore = threading.Semaphore(
             paralel_efektif(self.store.settings))
 
-    def acquire_key(self, stop=None):
-        """Ambil key paling longgar, maks 10 browser/key. None=STOP."""
+    def acquire_key(self, stop=None, exclude=None):
+        """Rotate otomatis: key paling longgar, maks 10 browser/key,
+        skip key kredit habis / exclude (sudah dicoba tugas ini).
+        Semua penuh = tunggu slot bebas (tugas belum di-claim).
+        "" = tidak ada key layak, None = STOP."""
+        exclude = set(exclude or ())
         while stop is None or not stop.is_set():
             keys = steel_keys(self.store.settings)
             if not keys:
                 return ""
             with self.key_lock:
-                bebas = [k for k in keys
+                layak = [k for k in keys
+                         if steel_key_id(k) not in exclude
+                         and steel_key_id(k) not in self._key_habis]
+                if not layak:
+                    return ""
+                now = time.time()
+                bebas = [k for k in layak
                          if self.key_load.get(steel_key_id(k), 0)
-                         < STEEL_PER_KEY]
+                         < STEEL_PER_KEY
+                         and self._key_penuh_until.get(
+                             steel_key_id(k), 0) <= now]
                 if bebas:
                     key = min(bebas, key=lambda k: self.key_load.get(
                         steel_key_id(k), 0))
@@ -1382,16 +1400,21 @@ class Engine:
             kid = steel_key_id(api_key)
             self.key_load[kid] = max(0, self.key_load.get(kid, 1) - 1)
 
-    def acquire_key_akun(self, nama, stop=None):
+    def acquire_key_akun(self, nama, stop=None, exclude=None):
         """Key untuk akun ini; session idle yang masih hidup pakai
-        reservasi yang sama (tidak makan slot baru)."""
+        reservasi yang sama (tidak makan slot baru). Reservasi key
+        kredit habis/exclude dilepas, rotate ke key berikutnya."""
+        exclude = set(exclude or ())
         with self.key_lock:
             lama = self._key_reservasi.get(nama)
-        if lama and lama in steel_keys(self.store.settings):
+            lama_habis = lama and steel_key_id(lama) in self._key_habis
+        if lama and lama in steel_keys(self.store.settings) \
+                and not lama_habis \
+                and steel_key_id(lama) not in exclude:
             return lama
         if lama:
-            self._lepas_reservasi(nama)
-        api_key = self.acquire_key(stop)
+            self._lepas_session_akun(nama)
+        api_key = self.acquire_key(stop, exclude)
         if api_key:
             with self.key_lock:
                 self._key_reservasi[nama] = api_key
@@ -1413,13 +1436,74 @@ class Engine:
         if not (hasil or {}).get("session_alive"):
             self._lepas_reservasi(nama)
 
-    def _lepas_session_akun(self, nama):
+    def _lepas_session_akun(self, nama, paksa=False):
+        """Hapus session browser + bebaskan slot key sekarang."""
         try:
             import steel_browser
-            steel_browser.release_pooled(nama)
+            steel_browser.release_pooled(nama, paksa=paksa)
         except Exception:
             pass
         self._lepas_reservasi(nama)
+
+    def _tandai_key(self, api_key, kind):
+        if not api_key:
+            return
+        kid = steel_key_id(api_key)
+        with self.key_lock:
+            if kind == "kredit":
+                self._key_habis.add(kid)
+            else:
+                self._key_penuh_until[kid] = time.time() + 60
+
+    def _steel_rotate(self, nama, a, fn, stop=None):
+        """Jalankan fn(api_key) untuk tugas yang SAMA. Key penuh
+        (10 browser) / kredit habis sebelum klik = tandai key itu,
+        lepas session+reservasi, rotate key berikutnya, ulangi fn
+        tugas sama — tidak skip, tidak blokir tugas, pending tetap.
+        Return (hasil, api_key_terakhir)."""
+        dicoba = set()
+        while True:
+            api_key = self.acquire_key_akun(nama, stop, dicoba)
+            if api_key is None:
+                return ({"status": "key_habis", "key_habis": "penuh",
+                         "info": "STOP saat menunggu key Steel",
+                         "clicked": False, "attempts": 0,
+                         "sessions_created": 0, "session_alive": False},
+                        "")
+            if not api_key:
+                return ({"status": "key_habis", "key_habis": "kredit",
+                         "info": "semua API key Steel kredit habis / "
+                                 "belum diisi — tambah key di Setting, "
+                                 "tugas ini tidak di-skip",
+                         "clicked": False, "attempts": 0,
+                         "sessions_created": 0, "session_alive": False},
+                        "")
+            hasil = fn(api_key)
+            self._selesai_steel(nama, hasil)
+            self._catat_steel(a, hasil, api_key)
+            if hasil.get("status") != "key_habis" \
+                    or hasil.get("clicked"):
+                return hasil, api_key
+            kind = hasil.get("key_habis") or "penuh"
+            dicoba.add(steel_key_id(api_key))
+            self._tandai_key(api_key, kind)
+            self._lepas_session_akun(nama)
+            sisa = [k for k in steel_keys(self.store.settings)
+                    if steel_key_id(k) not in dicoba
+                    and steel_key_id(k) not in self._key_habis]
+            self.store.log(
+                f"[{nama}] API key Steel "
+                f"{'kredit habis' if kind == 'kredit' else 'penuh 10 browser'}, "
+                f"rotate otomatis ke key berikutnya, lanjut tugas "
+                f"yang sama (tidak skip)."
+                if sisa else
+                f"[{nama}] API key Steel "
+                f"{'kredit habis' if kind == 'kredit' else 'penuh 10 browser'} "
+                f"dan tidak ada key lain — tambah key di Setting, "
+                f"tugas tidak di-skip/diblokir.",
+                "error", nama)
+            if not sisa:
+                return hasil, api_key
 
     def _auto_start(self):
         if steel_keys(self.store.settings):
@@ -1680,12 +1764,10 @@ class Engine:
         import steel_browser
         nama = a["nama"]
         self._set_status(nama, "recheck manual", "")
-        api_key = self.acquire_key_akun(nama)
-        hasil = steel_browser.health_check(
-            api_key, a, self.store.settings,
-            _deps=self._deps_steel(nama))
-        self._selesai_steel(nama, hasil)
-        self._catat_steel(a, hasil, api_key)
+        hasil, api_key = self._steel_rotate(
+            nama, a, lambda k: steel_browser.health_check(
+                k, a, self.store.settings,
+                _deps=self._deps_steel(nama)))
         if hasil["status"] == "ok":
             a.update(feedback_until=0, feedback_count=0, feedback_info="",
                      suspend_parked=False, suspend_info="", rest_until=0,
@@ -2148,11 +2230,11 @@ class Engine:
                 ev = self.running.pop(nama, None)
             if ev:
                 ev.set()
-            self._lepas_session_akun(nama)
+            self._lepas_session_akun(nama, paksa=True)
             self._set_status(nama, "SUSPEND",
                              a["suspend_info"] or "suspend/challenge")
             self.store.log(f"[{nama}] SUSPEND/challenge, langsung "
-                           "pindah tab Suspend + STOP total. "
+                           "pindah tab Suspend + STOP total, session browser dihapus slot bebas. "
                            "Recheck manual saja.", "suspend", nama)
         elif hasil == "rate_limit":
             a["rest_until"] = now + 6 * 3600
@@ -2180,12 +2262,12 @@ class Engine:
                 ev = self.running.pop(nama, None)
             if ev:
                 ev.set()
-            self._lepas_session_akun(nama)
+            self._lepas_session_akun(nama, paksa=True)
             self._set_status(nama, "LOGOUT",
                              a["logout_info"])
             self.store.log(f"[{nama}] LOGOUT (halaman login IG), "
-                           "langsung pindah tab STOP/LOGOUT + STOP "
-                           "total. Perbaiki sessionid di tab itu.",
+                           "langsung pindah tab STOP/LOGOUT + STOP total, session browser dihapus slot bebas. "
+                           "Perbaiki sessionid di tab itu.",
                            "logout", nama)
         elif hasil == "proxy_failed" and not self.store.settings.get("proxy_on"):
             # Tanpa proxy: ini kegagalan koneksi IG biasa, bukan
@@ -2380,12 +2462,10 @@ class Engine:
             for target in pilih_unfollow(a, s, now):
                 if time.time() > batas:
                     break
-                api_key = self.acquire_key_akun(a["nama"])
-                hasil = steel_browser.do_action(
-                    api_key, a, s, "unfollow", target,
-                    _deps=self._deps_steel(a["nama"]))
-                self._selesai_steel(a["nama"], hasil)
-                self._catat_steel(a, hasil, api_key)
+                hasil, api_key = self._steel_rotate(
+                    a["nama"], a, lambda k, t=target: steel_browser.do_action(
+                        k, a, s, "unfollow", t,
+                        _deps=self._deps_steel(a["nama"])))
                 if hasil["status"] == "ok":
                     a["followed"] = [f for f in a.get("followed") or []
                                      if f.get("target") != target]
@@ -2647,6 +2727,17 @@ class Engine:
         # Proxy nyala wajib sehat sebelum claim: gagal = jeda akun,
         # tugas tidak di-claim, Steel session tidak dibuat.
         # Proxy mati: _proxy_sehat True, langsung ambil tugas.
+        # Slot key diambil SEBELUM fetch/claim: 10 browser/key penuh
+        # = rotate key lain / tunggu di sini, tugas belum di-claim
+        # jadi tidak ada tugas ke-skip/expired gara-gara key penuh.
+        api_key_awal = self.acquire_key_akun(nama, stop)
+        if api_key_awal is None:
+            return True
+        if not api_key_awal:
+            self._set_status(nama, "key habis",
+                             "semua API key Steel kredit habis / "
+                             "belum diisi, tambah key di Setting")
+            return False
         if not self._proxy_sehat(a):
             self._parkir(a, "proxy_failed",
                          a.get("proxy_cek_error")
@@ -2790,17 +2881,22 @@ class Engine:
                             self.store.save()
                             return True
                         self._set_status(nama, tugas["action"], "", target)
-                    api_key = self.acquire_key_akun(nama, stop)
-                    if api_key is None:
-                        clear_pending_lama(a)
+                    hasil, api_key = self._steel_rotate(
+                        nama, a,
+                        lambda k: steel_browser.do_action(
+                            k, a, self.store.settings,
+                            tugas["action"], target,
+                            _deps=self._deps_steel(nama)), stop)
+                    if hasil.get("status") == "key_habis":
+                        # Semua key habis/penuh: pending TETAP,
+                        # tugas tidak diblokir/di-skip. Tambah key
+                        # di Setting lalu tugas ini dilanjut.
                         self.store.save()
-                        return True
-                    hasil = steel_browser.do_action(
-                        api_key, a, self.store.settings,
-                        tugas["action"], target,
-                        _deps=self._deps_steel(nama))
-                    self._selesai_steel(nama, hasil)
-                    self._catat_steel(a, hasil, api_key)
+                        self._set_status(
+                            nama, "key habis",
+                            hasil.get("info") or "key Steel habis",
+                            target)
+                        return False
                     if hasil.get("uncertain"):
                         # Klik mungkin terjadi: tugas diblokir 7 hari
                         # (tidak diklik ulang), pending DIBERSIHKAN,

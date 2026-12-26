@@ -97,6 +97,20 @@ def _profile_expired(pesan):
             or "different organization" in t or "does not exist" in t))
 
 
+def _key_habis_pesan(pesan, status_code=0):
+    """kredit|penuh|'' — key ini tidak bisa bikin session lagi."""
+    t = str(pesan or "").lower()
+    if status_code == 402 or any(x in t for x in (
+            "insufficient", "out of credit", "no credit", "credit",
+            "balance", "billing", "payment required", "quota")):
+        return "kredit"
+    if status_code == 429 or any(x in t for x in (
+            "concurren", "too many session", "session limit",
+            "maximum session", "browser limit", "too many request")):
+        return "penuh"
+    return ""
+
+
 def create_session(api_key, account, settings):
     if not api_key:
         raise SteelError("API key Steel belum diisi di Setting")
@@ -145,7 +159,13 @@ def create_session(api_key, account, settings):
             akun["steel_profile_id"] = ""
             akun["steel_profiles"] = {steel_key_id(api_key): ""}
             continue
-        if r.status_code in (408, 429, 502, 503, 504):
+        kind = _key_habis_pesan(pesan, r.status_code)
+        if kind:
+            err = SteelError(
+                f"Steel key {'kredit habis' if kind == 'kredit' else 'penuh (10 browser)'}: {pesan}")
+            err.key_habis = kind
+            raise err
+        if r.status_code in (408, 502, 503, 504):
             raise StageTimeout("create session", f"HTTP {r.status_code}")
         err = SteelError(f"Steel buat session gagal: {pesan}")
         err.profile_expired = _profile_expired(pesan)
@@ -244,13 +264,17 @@ def _lepas_entry(entry, release_fn=None):
     return entry["credits"]
 
 
-def release_pooled(nama):
-    """STOP akun: lepas session idle akun itu sekarang. Kalau lagi
-    aksi, tandai mau_lepas (dilepas sesudah aksi, tidak di-yank)."""
+def release_pooled(nama, paksa=False):
+    """STOP akun: hapus session browser sekarang, slot bebas.
+    paksa=True (suspend/logout): tutup walau lock lagi dipegang.
+    Tanpa paksa, kalau lagi aksi tandai mau_lepas saja."""
     with _POOL_LOCK:
         entry = _POOL.get(nama)
     if not entry:
         return False
+    if paksa:
+        _lepas_entry(entry, entry.get("release_fn"))
+        return True
     if entry["lock"].acquire(blocking=False):
         try:
             _lepas_entry(entry, entry.get("release_fn"))
@@ -988,6 +1012,15 @@ def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
                     "proxy_salt": account.get("proxy_salt") or 0,
                     "credits_used": total_credits}
         except SteelError as e:
+            if getattr(e, "key_habis", ""):
+                return {"status": "key_habis", "key_habis": e.key_habis,
+                        "info": str(e), "profile_id": profile_id,
+                        "session_id": "", "profile_recreated": False,
+                        "clicked": False, "uncertain": False,
+                        "attempts": percobaan,
+                        "sessions_created": percobaan,
+                        "session_alive": False,
+                        "credits_used": total_credits}
             return {"status": "macet", "info": str(e),
                     "profile_id": "" if getattr(e, "profile_expired", False)
                     else profile_id, "session_id": "",

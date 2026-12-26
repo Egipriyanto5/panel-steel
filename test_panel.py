@@ -765,7 +765,7 @@ def test_pending_penuh_cap_lanjut():
     e.pr.fetch_wallet = lambda akun: {"balance": 0}
     e._pace_submit = lambda akun, stop: True
     e._api_check = lambda *x: None
-    e.acquire_key = lambda stop=None: "k"
+    e.acquire_key = lambda stop=None, exclude=None: "k"
     e.release_key = lambda k: None
     hasil_steel = [
         {"status": "blank", "info": "blank", "clicked": False,
@@ -1568,6 +1568,99 @@ def test_login_stop_logout_stop_total():
     e.stop_all()
 
 
+def test_rotate_key_penuh_kredit_lanjut_tugas_sama():
+    import steel_browser as sb
+    cek("pesan kredit habis terdeteksi",
+        sb._key_habis_pesan("Insufficient credits", 402) == "kredit"
+        and sb._key_habis_pesan("quota exceeded") == "kredit")
+    cek("pesan penuh 10 browser terdeteksi",
+        sb._key_habis_pesan("concurrency limit reached") == "penuh"
+        and sb._key_habis_pesan("Too many requests", 429) == "penuh"
+        and sb._key_habis_pesan("profile not found") == "")
+    e, store = buat_engine()
+    store.settings["steel_api_keys"] = ["k1", "k2", "k3"]
+    store.settings["steel_api_key"] = "k1"
+    a = e.add_account("akun_rotate", '[ {"name":"token","value":"t"},'
+                      '{"name":"kd","value":"k"}]', "123%3Adummy")
+    a["pending"] = {"task_id": 7, "action": "follow",
+                    "target": "target_sama", "clicked": False}
+    panggilan = []
+    def fn(api_key):
+        panggilan.append(api_key)
+        if api_key == "k1":
+            return {"status": "key_habis", "key_habis": "kredit",
+                    "info": "kredit habis", "clicked": False,
+                    "attempts": 1, "sessions_created": 0,
+                    "session_alive": False}
+        if api_key == "k2":
+            return {"status": "key_habis", "key_habis": "penuh",
+                    "info": "penuh 10 browser", "clicked": False,
+                    "attempts": 1, "sessions_created": 0,
+                    "session_alive": False}
+        return {"status": "ok", "info": "klik berhasil",
+                "clicked": True, "attempts": 1,
+                "sessions_created": 1, "session_alive": False}
+    hasil, dipakai = e._steel_rotate("akun_rotate", a, fn)
+    cek("key kredit habis+penuh rotate, tugas sama lanjut sampai ok",
+        panggilan == ["k1", "k2", "k3"] and dipakai == "k3"
+        and hasil["status"] == "ok"
+        and a["pending"]["task_id"] == 7)
+    cek("key kredit habis ditandai skip berikutnya",
+        eng.steel_key_id("k1") in e._key_habis
+        and e.acquire_key(exclude={eng.steel_key_id("k2"),
+                                   eng.steel_key_id("k3")}) == "")
+    # Semua key habis: hasil key_habis, pending tidak dibuang.
+    e2, store2 = buat_engine()
+    store2.settings["steel_api_keys"] = ["only"]
+    store2.settings["steel_api_key"] = "only"
+    a2 = e2.add_account("akun_habis", '[ {"name":"token","value":"t"},'
+                        '{"name":"kd","value":"k"}]', "123%3Adummy")
+    a2["pending"] = {"task_id": 8, "clicked": False}
+    hasil2, _ = e2._steel_rotate(
+        "akun_habis", a2, lambda k: {
+            "status": "key_habis", "key_habis": "kredit",
+            "info": "kredit habis", "clicked": False, "attempts": 1,
+            "sessions_created": 0, "session_alive": False})
+    cek("semua key habis: tidak skip, pending tetap",
+        hasil2["status"] == "key_habis"
+        and a2["pending"]["task_id"] == 8)
+    # 10 browser di k1 penuh -> acquire berikutnya rotate k2.
+    e3, store3 = buat_engine()
+    store3.settings["steel_api_keys"] = ["ka", "kb"]
+    store3.settings["steel_api_key"] = "ka"
+    diambil = [e3.acquire_key() for _ in range(11)]
+    from collections import Counter as _C
+    cek("11 browser tersebar rotate 2 key maks 10/key",
+        _C(diambil) == _C({"ka": 6, "kb": 5}))
+    dash = pathlib.Path(__file__).with_name("dashboard.py").read_text()
+    cek("dashboard teks rotate otomatis lanjut tugas sama",
+        "rotate otomatis" in dash and "tidak skip" in dash)
+    # Suspend/logout: session browser dihapus, slot key bebas.
+    import steel_browser as _sb
+    for status, nama_akun in (("suspend", "akun_susp_slot"),
+                              ("login", "akun_log_slot")):
+        e4, store4 = buat_engine()
+        store4.settings["steel_api_keys"] = ["ks"]
+        store4.settings["steel_api_key"] = "ks"
+        a4 = e4.add_account(nama_akun, '[ {"name":"token","value":"t"},'
+                            '{"name":"kd","value":"k"}]', "123%3Adummy")
+        key4 = e4.acquire_key_akun(nama_akun)
+        dilepas = []
+        _sb._POOL[nama_akun] = {
+            "nama": nama_akun, "lock": threading.Lock(),
+            "browser": None, "api_key": key4,
+            "session": {"id": "sess-slot"}, "sudah_lepas": False,
+            "release_fn": lambda k, sid: dilepas.append(sid) or 0.0,
+            "on_release": lambda n=nama_akun: e4._lepas_reservasi(n)}
+        e4._parkir(a4, status, "dummy")
+        cek(f"{status}: session browser dihapus + slot key bebas",
+            nama_akun not in _sb._POOL and dilepas == ["sess-slot"]
+            and nama_akun not in e4._key_reservasi
+            and e4.key_load.get(eng.steel_key_id("ks"), 0) == 0)
+        e4.stop_all()
+    e.stop_all(); e2.stop_all(); e3.stop_all()
+
+
 if __name__ == "__main__":
     test_retry_sebelum_klik()
     test_timeout_habis()
@@ -1600,4 +1693,5 @@ if __name__ == "__main__":
     test_sisa_istirahat_proxy_lama_bangun()
     test_session_reuse_idle_dan_suspend_stop_total()
     test_login_stop_logout_stop_total()
+    test_rotate_key_penuh_kredit_lanjut_tugas_sama()
     print(f"\n{LULUS} test lulus, 0 gagal.")

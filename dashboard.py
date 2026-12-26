@@ -263,7 +263,7 @@ function tabSetting(){
  return `<div class="panel"><h3>Setting</h3>
  <label>&lt;&lt;&lt; ISI API KEY STEEL DI SINI, 1 KEY PER BARIS &gt;&gt;&gt; (stok ${s.steel_api_key_count||0}, butuh minimal ${s.steel_api_key_needed||1}; kosongkan kalau tidak diganti)</label>
  <textarea id="s_key" rows="5" autocomplete="off" placeholder="key1&#10;key2&#10;key3&#10;key4&#10;key5"></textarea>
- <div class="kecil">Steel maks 10 browser bersamaan per API key. Paralel 50 = stok minimal 5 API key. Pacing global + cek proxy sebelum claim mengurangi Too many requests.</div>
+ <div class="kecil">Steel maks 10 browser bersamaan per API key — rotate otomatis: key penuh/kredit habis langsung pindah key berikutnya dan lanjut tugas yang sama, tidak skip. Paralel 50 = stok minimal 5 API key.</div>
  <h4>Mode &amp; tugas</h4>
  ${sel("s_mode","Mode akun",s.mode_akun,[["satu","Satu akun"],["bergantian","Bergantian saat kuota habis"],["bersamaan","Semua bersamaan (paralel maks 50)"]])}
  ${sel("s_jenis","Jenis tugas IG",s.jenis_tugas,[["semua","Semua (Follow + Like)"],["follow","Hanya Follow"],["like","Hanya Like"]])}
