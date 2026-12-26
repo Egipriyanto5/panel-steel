@@ -88,19 +88,21 @@ def create_session(api_key, account, settings):
         raise SteelError("API key Steel belum diisi di Setting")
     kurang = proxy_missing(settings)
     if kurang:
-        raise SteelError("proxy wajib: " + ", ".join(kurang)
-                         + " — session Steel TIDAK dibuat tanpa proxy")
+        raise SteelError("proxy nyala tapi belum lengkap: "
+                         + ", ".join(kurang)
+                         + " — lengkapi atau matikan proxy di Setting")
     if not ig_cookies(account):
         raise SteelError("sessionid kosong — cookie IG tidak bisa "
                          "di-inject, session tidak dibuat")
     akun = account
     for percobaan in range(2):
         body = steel_payload(akun, settings, api_key)
-        if not body.get("proxyUrl"):
-            # DILARANG fallback diam-diam tanpa proxy.
+        if settings.get("proxy_on") and not body.get("proxyUrl"):
+            # Proxy nyala tapi rusak: jangan fallback diam-diam.
+            # Proxy MATI memang tanpa proxyUrl (keputusan Egi).
             raise SteelError(
-                "proxy wajib tapi proxyUrl kosong/format salah — "
-                "session Steel TIDAK dibuat tanpa proxy")
+                "proxy nyala tapi proxyUrl kosong/format salah — "
+                "lengkapi atau matikan proxy di Setting")
         try:
             r = requests.post(
                 STEEL_BASE + "/v1/sessions",

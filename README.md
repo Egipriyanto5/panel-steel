@@ -34,10 +34,13 @@ panel) — sekarang ditangani retry + log jelas, bukan macet diam.
 ## Aturan main
 
 - Cap default **10/jam + 240/24 jam**, jeda **6 menit** (Setting).
-- Paralel **50** akun (min 5 API key Steel), stagger **2 detik**
-  antar akun saat Jalankan Semua (keputusan Egi). Dari fix Yus:
-  cek proxy sebelum claim (gagal = akun dijeda, tugas tidak
-  di-claim, tombol CEK PROXY per akun/semua), pacing global
+- Paralel **50** akun (min 5 API key Steel), stagger **15 detik**
+  antar akun saat Jalankan Semua, jangan serentak (keputusan Egi).
+  **Proxy opsional, bawaan MATI** — coba tanpa proxy dulu
+  (keputusan Egi 26 Des, sticky/rotate bermasalah terus); kalau
+  dinyalakan di Setting, cek proxy sebelum claim (gagal = akun
+  dijeda, tugas tidak di-claim, tombol CEK PROXY per akun/semua).
+  Pacing global
   fetch+start pr.social default 1 detik antar request (0=mati),
   semaphore sebelum claim, blacklist tugas persisten, profile
   Steel recover per API key, log error berulang digrup.

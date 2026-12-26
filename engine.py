@@ -7,9 +7,11 @@ timeout koneksi browser (di steel_browser.py).
 
 Aturan aman yang dipertahankan (sederhana):
 - cap per jam/hari + jeda antar aksi (setting, default 10/240/6mnt)
-- paralel tetap maks 50, stagger 2 detik (keputusan Egi), stok API
-  key maks 10 browser/key (50 akun = min 5 key); dari fix Yus diambil
-  proxy health-check sebelum claim + pacing global ringan fetch+start
+- paralel tetap maks 50, stagger 15 detik antar akun (keputusan Egi:
+  jangan jalan serentak), stok API key maks 10 browser/key
+  (50 akun = min 5 key); proxy OPSIONAL default MATI (keputusan Egi
+  26 Des: coba tanpa proxy, sticky/rotate bermasalah terus) — kalau
+  dinyalakan lagi, health-check sebelum claim; pacing global ringan fetch+start
   pr.social (default 1 detik antar request) + semaphore SEBELUM claim
 - Feedback/Suspend/challenge: parkir + berhenti total,
   recheck MANUAL saja (tombol COBA LAGI), tidak ada auto-recheck
@@ -44,7 +46,8 @@ DATA_DIR = os.environ.get("PANEL_DATA_DIR") or os.path.join(
 
 DEFAULT_SETTINGS = {
     "max_jam": 10, "max_hari": 240, "jeda_menit": 6, "paralel": 50,
-    "steel_api_key": "", "steel_api_keys": [], "proxy_on": True, "proxy_host": "",
+    "steel_api_key": "", "steel_api_keys": [], "proxy_on": False, "proxy_host": "",
+    "migrasi_proxy_opsional": False,
     "proxy_port": 823, "proxy_user": "", "proxy_pass": "",
     "proxy_scheme": "http",
     "wd_auto": True, "ua": UA_DEFAULT,
@@ -69,7 +72,7 @@ DEFAULT_SETTINGS = {
     "kuota_follow": 1.0, "kuota_like": 0.5, "kuota_min_like": 2.0,
     "tahan_tugas_detik": 60, "jeda_aman_detik": 10,
     "jeda_cek_kosong_detik": 60,
-    "stagger_detik": 2, "pacing_global_detik": 1,
+    "stagger_detik": 15, "pacing_global_detik": 1,
     "klik_timeout_ms": 15000,
     "auto_start": False, "auto_restart": False,
     "jeda_restart_detik": 5, "batas_log": 2000,
@@ -106,7 +109,7 @@ _NUM_SPEC = {
 _FLOAT_KEYS = {k for k in _NUM_SPEC if k.startswith("kuota_")
                or k in ("offset_timezone_jam", "steel_wallet_last",
                         "steel_wallet_baseline")}
-_BOOL_KEYS = {"proxy_on", "wd_auto", "batalkan_macet_awal", "hemat_media",
+_BOOL_KEYS = {"proxy_on", "migrasi_proxy_opsional", "wd_auto", "batalkan_macet_awal", "hemat_media",
               "screenshot_sebelum_follow", "lanjut_otomatis", "kuota_aktif",
               "auto_start", "auto_restart", "unfollow_aktif",
               "surfing_aktif"}
@@ -247,7 +250,7 @@ MIN_LEFT = 500
 MAX_TASK_PAGE = 9
 SUBMIT_GAP = 5.0
 WD_MIN = 0.10
-STAGGER_DETIK = 2
+STAGGER_DETIK = 15
 STEEL_PER_KEY = 10
 
 
@@ -369,17 +372,18 @@ def proxy_url(settings, nama=None, salt=0):
 
 
 def proxy_missing(settings):
-    # Proxy WAJIB: tanpa proxy Steel jalan dari IP Steel bersama dan
-    # sessionid gampang kena blank/challenge. Tidak ada mode tanpa
-    # proxy dan TIDAK ada fallback diam-diam tanpa proxy.
+    # Proxy OPSIONAL (keputusan Egi 26 Des): default MATI, coba tanpa
+    # proxy dulu. Mati = tidak ada yang kurang, session Steel dibuat
+    # tanpa proxyUrl. Kalau dinyalakan, wajib lengkap (tidak ada
+    # fallback diam-diam ke tanpa proxy saat setting nyala tapi rusak).
     if not settings.get("proxy_on"):
-        return ["proxy wajib NYALA (Setting > Proxy rotate)"]
+        return []
     kurang = []
     err = proxy_format_error(settings)
     if err:
         kurang.append(err)
     if not _clean(settings.get("proxy_host")):
-        kurang.append("proxy wajib: host proxy kosong")
+        kurang.append("host proxy kosong")
     if not _clean(settings.get("proxy_user")):
         kurang.append("username proxy kosong")
     if not str(settings.get("proxy_pass") or "").strip():
@@ -948,8 +952,21 @@ class Store:
             mentah = data["settings"]
             self.settings = clean_settings(mentah)
             self.settings.update(rahasia)
+            # Migrasi sekali (26 Des, keputusan Egi): proxy jadi
+            # opsional default MATI + stagger 15 detik jangan
+            # serentak. Setting live lama (proxy nyala/stagger 2)
+            # diubah sekali; sesudah itu pilihan Egi di Setting
+            # (proxy nyala lagi / stagger lain) tetap dihormati.
+            if not self.settings.get("migrasi_proxy_opsional"):
+                self.settings["proxy_on"] = False
+                try:
+                    if int(self.settings.get("stagger_detik") or 0) < 15:
+                        self.settings["stagger_detik"] = 15
+                except (TypeError, ValueError):
+                    self.settings["stagger_detik"] = 15
+                self.settings["migrasi_proxy_opsional"] = True
             # Paralel di atas maks ter-clamp + diperingatkan.
-            # Paralel 50 / stagger 2 adalah setting Egi, tetap jalan.
+            # Paralel 50 tetap jalan.
             try:
                 if int(mentah.get("paralel") or 0) > PARALEL_MAKS:
                     self._peringatan_clamp = (
@@ -1316,7 +1333,7 @@ class Engine:
                     "stop dulu atau ganti mode di Setting.")
         kurang = proxy_missing(self.store.settings)
         if kurang:
-            return "Proxy wajib, belum lengkap: " + ", ".join(kurang)
+            return "Proxy nyala tapi belum lengkap: " + ", ".join(kurang) + " (atau matikan proxy di Setting)"
         # Worker belum jalan = pending apa pun adalah pending lama.
         # Bersihkan (uncertain diblokir 7 hari, tidak diklik ulang)
         # supaya akun lanjut tugas lain, tidak parkir selamanya.
@@ -1916,8 +1933,15 @@ class Engine:
             a["sesi_mati"] = True
             self.store.log(f"[{nama}] SESI MATI, perbaiki sessionid.",
                            "error", nama)
+        elif hasil == "proxy_failed" and not self.store.settings.get("proxy_on"):
+            # Tanpa proxy: ini kegagalan koneksi IG biasa, bukan
+            # proxy. Jeda pendek saja, jangan label PROXY GAGAL.
+            a["rest_until"] = now + 600
+            a["rest_info"] = "koneksi IG gagal tanpa proxy, jeda 10 menit"
+            self.store.log(f"[{nama}] koneksi IG gagal (tanpa proxy), "
+                           "jeda 10 menit.", "error", nama)
         elif hasil == "proxy_failed":
-            # Proxy mati: jeda akun, jangan claim beruntun lewat
+            # Proxy gagal: jeda akun, jangan claim beruntun lewat
             # proxy yang sama. Saran Ganti IP di dashboard.
             a["proxy_until"] = now + PROXY_JEDA_DETIK
             a["proxy_info"] = str(info)[:200]
@@ -2178,6 +2202,18 @@ class Engine:
         Hasil sehat di-cache 5 menit per akun+salt."""
         s = self.store.settings
         now = time.time()
+        if not s.get("proxy_on"):
+            # Proxy mati = mode tanpa proxy, bukan gagal. Bersihkan
+            # sisa jeda/label PROXY GAGAL lama supaya akun jalan.
+            if a.get("proxy_until") or a.get("proxy_cek_ok") is False:
+                a.update(proxy_until=0, proxy_info="",
+                         proxy_cek_ok=None, proxy_cek_error="",
+                         proxy_ip="")
+                if (a.get("rest_info") or "").startswith("proxy"):
+                    a["rest_until"] = 0
+                    a["rest_info"] = ""
+                self.store.save()
+            return True
         if (not paksa and a.get("proxy_cek_ok")
                 and now - float(a.get("proxy_cek_time") or 0) < 300
                 and a.get("_proxy_cek_salt") == (a.get("proxy_salt") or 0)):
@@ -2225,6 +2261,10 @@ class Engine:
 
     def cek_proxy(self, nama=""):
         """Aksi dashboard: cek proxy 1 akun / semua akun."""
+        if not self.store.settings.get("proxy_on"):
+            return ("Proxy MATI (mode tanpa proxy) — tidak ada yang "
+                    "dicek, akun tidak dijeda. Nyalakan di Setting "
+                    "kalau mau pakai proxy lagi.")
         if nama:
             a = self.store.find(nama)
             if not a:
@@ -2319,9 +2359,15 @@ class Engine:
     def _satu_tugas_isi(self, a, stop):
         import steel_browser
         nama = a["nama"]
-        self._set_status(nama, "cek proxy", "cek proxy sebelum ambil tugas")
-        # Proxy wajib + sehat sebelum claim: gagal = jeda akun,
+        if self.store.settings.get("proxy_on"):
+            self._set_status(nama, "cek proxy",
+                             "cek proxy sebelum ambil tugas")
+        else:
+            self._set_status(nama, "tanpa proxy",
+                             "mode tanpa proxy, ambil tugas")
+        # Proxy nyala wajib sehat sebelum claim: gagal = jeda akun,
         # tugas tidak di-claim, Steel session tidak dibuat.
+        # Proxy mati: _proxy_sehat True, langsung ambil tugas.
         if not self._proxy_sehat(a):
             self._parkir(a, "proxy_failed",
                          a.get("proxy_cek_error")
@@ -2504,9 +2550,10 @@ class Engine:
                             # Proxy gagal sebelum klik: tugas TIDAK
                             # diblokir (akun lain boleh ambil),
                             # akun ini yang dijeda di _parkir.
-                            a["proxy_cek_ok"] = False
-                            a["proxy_cek_time"] = int(time.time())
-                            a["proxy_cek_error"] = info[:200]
+                            if self.store.settings.get("proxy_on"):
+                                a["proxy_cek_ok"] = False
+                                a["proxy_cek_time"] = int(time.time())
+                                a["proxy_cek_error"] = info[:200]
                         else:
                             # Gagal sebelum klik: tidak kena cap/jeda,
                             # target ini diblokir, langsung tugas lain.
@@ -2536,7 +2583,9 @@ class Engine:
                         label = {"blank": "IG BLANK",
                                  "private": "TARGET PRIVATE",
                                  "not_found": "TARGET TIDAK DITEMUKAN",
-                                 "proxy_failed": "PROXY GAGAL",
+                                 "proxy_failed": (
+                                     "PROXY GAGAL" if self.store.settings.get("proxy_on")
+                                     else "KONEKSI IG GAGAL"),
                                  "timeout": "TIMEOUT SEBELUM KLIK",
                                  "macet": "MACET"}.get(
                                      hasil["status"],

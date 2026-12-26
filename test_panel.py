@@ -280,10 +280,12 @@ def test_payload_profile_proxy():
     s_sticky_lama = dict(s, proxy_user="user__cr.id;sessid.abc;sessttl.3600")
     cek("parameter sticky lama di setting dibuang",
         eng.proxy_url(s_sticky_lama, "akun_contoh", 0) == url)
-    cek("proxy mati = tanpa proxyUrl tapi proxy WAJIB",
+    cek("proxy mati = opsional, tanpa proxyUrl, tidak ada yang kurang",
         "proxyUrl" not in eng.steel_payload(akun, SETTING)
-        and eng.proxy_missing(SETTING)
-        and "wajib" in eng.proxy_missing(SETTING)[0])
+        and eng.proxy_missing(SETTING) == []
+        and eng.DEFAULT_SETTINGS["proxy_on"] is False)
+    cek("proxy nyala tapi kosong = kurang, harus lengkap/matikan",
+        eng.proxy_missing(dict(SETTING, proxy_on=True)))
     body2 = eng.steel_payload(akun, s, "key-dummy")
     kue = {c["name"]: c for c in eng.ig_cookies(akun)}
     cek("cookie IG inject Playwright domain/path/secure + ds",
@@ -301,12 +303,27 @@ def test_payload_profile_proxy():
     cek("normalize sessionid label/kutip/cookie lain",
         eng.normalize_sessionid(' sessionid="123%3Aabc"; csrftoken=x ')
         == "123%3Aabc")
+    # create session TANPA proxy boleh (proxy opsional default mati)
+    bodies_np = []
+    class RespNP:
+        status_code = 200
+        def json(self): return {"id": "s1", "websocketUrl": "ws://x",
+                                "profileId": "prof-dummy"}
+    asli_post_np = sb.requests.post
+    sb.requests.post = lambda url, headers=None, json=None, timeout=None: (
+        bodies_np.append(json) or RespNP())
     try:
-        sb.create_session("k", akun, SETTING)
-        cek("create session tanpa proxy ditolak", False)
+        sess_np = sb.create_session("k", akun, SETTING)
+    finally:
+        sb.requests.post = asli_post_np
+    cek("create session tanpa proxy jalan, body tanpa proxyUrl",
+        sess_np["id"] == "s1" and "proxyUrl" not in bodies_np[0])
+    try:
+        sb.create_session("k", akun, dict(SETTING, proxy_on=True))
+        cek("proxy nyala tapi kosong ditolak", False)
     except sb.SteelError as e:
-        cek("create session tanpa proxy ditolak",
-            "proxy wajib" in str(e))
+        cek("proxy nyala tapi kosong ditolak",
+            "belum lengkap" in str(e))
     # injeksi: cookie lama dibersihkan, bukti tanpa secret
     ctx = FakeContext()
     ctx._cookies = [{"name": "sessionid", "value": "lama"}]
@@ -482,7 +499,8 @@ def test_batal_macet_dan_reset_setting():
     cek("reset setting ke bawaan, API key tetap",
         store.settings["max_jam"] == 10
         and store.settings["paralel"] == 50
-        and store.settings["stagger_detik"] == 2
+        and store.settings["stagger_detik"] == 15
+        and store.settings["proxy_on"] is False
         and store.settings["steel_api_key"] == "dummy")
 
 
@@ -845,8 +863,9 @@ def test_log_profile_backoff_gone_bukti():
 
 def test_fix_egi_proxy_dan_pacing():
     d = eng.DEFAULT_SETTINGS
-    cek("default Egi paralel50 stagger2 cap10 jeda6 pacing1 klik15s",
-        d["paralel"] == 50 and d["stagger_detik"] == 2
+    cek("default Egi paralel50 stagger15 proxy mati cap10 jeda6 pacing1",
+        d["paralel"] == 50 and d["stagger_detik"] == 15
+        and d["proxy_on"] is False
         and d["pacing_global_detik"] == 1
         and d["max_jam"] == 10 and d["jeda_menit"] == 6
         and d["tahan_tugas_detik"] == 60
@@ -854,16 +873,50 @@ def test_fix_egi_proxy_dan_pacing():
         and d["retry_tugas"] == 2 and d["klik_timeout_ms"] == 15000
         and d["auto_start"] is False and d["kuota_aktif"] is False
         and d["unfollow_aktif"] is False and d["surfing_aktif"] is False)
-    # setting lama paralel50/stagger2 TETAP (keputusan Egi)
+    # setting live lama proxy nyala/stagger2: migrasi sekali ke
+    # proxy mati + stagger15 (keputusan Egi), paralel50 tetap
     tmp = tempfile.mkdtemp()
     st0 = eng.Store(tmp)
-    st0.settings.update(paralel=50, stagger_detik=2)
+    st0.settings.update(paralel=50, stagger_detik=2, proxy_on=True)
     st0.save()
     st1 = eng.Store(tmp)
-    cek("setting lama 50/2 tetap, tanpa peringatan clamp",
+    cek("migrasi lama: paralel50 tetap, proxy mati, stagger15",
         st1.settings["paralel"] == 50
-        and st1.settings["stagger_detik"] == 2
+        and st1.settings["stagger_detik"] == 15
+        and st1.settings["proxy_on"] is False
         and not any("di-clamp" in e["text"] for e in st1.events))
+    # sesudah migrasi, pilihan Egi dihormati (nyalakan lagi boleh)
+    st1.settings.update(proxy_on=True, stagger_detik=2)
+    st1.save()
+    st2 = eng.Store(tmp)
+    cek("sesudah migrasi pilihan proxy/stagger Egi tetap",
+        st2.settings["proxy_on"] is True
+        and st2.settings["stagger_detik"] == 2)
+    # start_all stagger: delay i*15, bukan serentak
+    e_st, store_st = buat_engine()
+    store_st.settings.update(proxy_on=False, stagger_detik=15)
+    delays = []
+    e_st.start = lambda nama, delay=0: delays.append(delay) or "ok"
+    for nm in ("st_a", "st_b", "st_c"):
+        e_st.add_account(nm, '[{"name":"token","value":"t"},'
+                         '{"name":"kd","value":"k"}]', "123%3Adummy")
+    e_st.start_all()
+    cek("Jalankan Semua stagger 0/15/30 detik, tidak serentak",
+        delays == [0, 15, 30])
+    # proxy mati: cek_proxy tidak memarkir, _proxy_sehat True
+    e_np, store_np = buat_engine()
+    e_np.cek_proxy_akun = lambda a, paksa=False: eng.Engine.cek_proxy_akun(e_np, a, paksa)
+    store_np.settings["proxy_on"] = False
+    a_np = e_np.add_account("akun_np", '[{"name":"token","value":"t"},'
+                            '{"name":"kd","value":"k"}]', "123%3Adummy")
+    a_np["proxy_until"] = time.time() + 9999
+    a_np["proxy_cek_ok"] = False
+    a_np["rest_info"] = "proxy gagal lama"
+    a_np["rest_until"] = time.time() + 9999
+    cek("proxy mati sehat + sisa jeda proxy lama dibersihkan",
+        e_np._proxy_sehat(a_np) is True
+        and a_np["proxy_until"] == 0 and a_np["rest_until"] == 0
+        and "MATI" in e_np.cek_proxy("akun_np"))
     # pacing global: slot kedua menunggu gap
     e, store = buat_engine()
     store.settings["pacing_global_detik"] = 1
