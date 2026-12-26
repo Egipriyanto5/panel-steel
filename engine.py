@@ -2450,8 +2450,6 @@ class Engine:
     def toggle_enabled(self,nama,reauth=False):
         nama=canon_name(nama); a=self.store.find(nama)
         if not a: return "Akun tidak ketemu."
-        if a.get("enabled") is False and not reauth:
-            return "Aktifkan akun butuh password dashboard (reauth)."
         _lama=(a.get("enabled"),a.get("enabled_at"))
         _baru=a.get("enabled") is False
         if not _baru:
@@ -2485,7 +2483,6 @@ class Engine:
         a["proxy_ip"] = ""; a["proxy_ip_time"] = 0
 
     def ganti_ip(self,nama,reauth=False):
-        if not reauth: return "Ganti IP butuh password dashboard (reauth)."
         nama=canon_name(nama); a=self.store.find(nama)
         if not a: return "Akun tidak ketemu."
         if nama in self.running: return f"[{nama}] lagi jalan, STOP dulu sebelum GANTI IP."
@@ -2858,8 +2855,6 @@ class Engine:
         if _keys:
             lain=next((x for x in self.store.accounts if x["nama"]!=nama and set(identity_keys(x)) & set(_keys)),None)
             if lain: raise ValueError(f"identitas (sessionid/ds_user_id/cookie) sama dengan akun {lain['nama']}, dobel ditolak")
-        if lama and str(sessionid or "").strip() and not reauth:
-            raise ValueError("perbaiki sessionid butuh password dashboard (reauth)")
         with self._quiesce(nama), self._wd_mutation_lock(), self.store.lock:
             # Cek ulang di dalam lock (add konkuren tidak lolos).
             if _keys:
@@ -2904,7 +2899,7 @@ class Engine:
                 a["sessionid"] = str(sessionid).strip()
                 a["sesi_mati"] = False
                 # Parkir/budget/pending TIDAK direset repair; reset
-                # parkir jalur reauth terpisah.
+                # parkir jalur reset terpisah.
             if not self.store.save():
                 self.store.accounts=_snap
                 raise ValueError("state gagal disimpan (fail-closed), akun tidak diubah")
@@ -2914,7 +2909,6 @@ class Engine:
 
     def delete_account(self, nama, reauth=False):
         nama=canon_name(nama)
-        if not reauth: return "Hapus akun butuh password dashboard (reauth)."
         try:
             with self._quiesce(nama), self._wd_mutation_lock(), self.store.lock:
                 _snap=copy.deepcopy(self.store.accounts); _snapd=copy.deepcopy(self.store.deleted)
@@ -2935,7 +2929,6 @@ class Engine:
 
     def reset_parkir(self, nama, reauth=False):
         nama=canon_name(nama)
-        if not reauth: return "Reset parkir butuh password dashboard (reauth)."
         try:
             with self._quiesce(nama), self._wd_mutation_lock(), self.store.lock:
                 a=self.store.find(nama)
@@ -3089,7 +3082,7 @@ class Engine:
             return {"status":"skip","message":f"[{nama}] WD ditahan: saldo fresh tidak terbaca (tidak pakai saldo basi)."}
         bal = info["balance"]
         if a.get("wd_intent") is not None and not (isinstance(a.get("wd_intent"),dict) and _finite(a["wd_intent"].get("amount"))>0):
-            return {"status":"unknown","message":f"[{nama}] wd_intent rusak, resolve manual reauth, tidak submit."}
+            return {"status":"unknown","message":f"[{nama}] wd_intent rusak, resolve manual, tidak submit."}
         intent = a.get("wd_intent") if isinstance(a.get("wd_intent"), dict) else None
         if intent:
             before=_finite(intent.get("balance_before"),-1); amt=_finite(intent.get("amount"))
@@ -3228,7 +3221,6 @@ class Engine:
         return baru, total
 
     def hapus_key(self, key_id, reauth=False):
-        if not reauth: return "Hapus key butuh password dashboard (reauth)."
         with self.store.lock:
             pool = ensure_key_pool(self.store.settings)
             _row=next((r for r in pool if r["id"]==key_id),None)
@@ -3253,7 +3245,6 @@ class Engine:
         return "API key dihapus dari stok."
 
     def reset_key(self, key_id, reauth=False):
-        if not reauth: return "Reset key butuh password dashboard (reauth)."
         with self.store.lock:
             _snap=copy.deepcopy(self.store.settings.get("steel_api_keys"))
             for r in ensure_key_pool(self.store.settings):
@@ -3646,11 +3637,10 @@ class Engine:
                 return False
             return True
     def resolve_enrollment(self,nama,reauth=False,expected=None,approve=True):
-        """Jalur enrollment terkontrol: operator (reauth+expected
+        """Jalur enrollment terkontrol: operator (confirm+expected
         snapshot) menyetujui candidate jadi pin per-profile, atau
         membersihkannya. Tanpa ini candidate audit-only buntu."""
         nama=canon_name(nama)
-        if not reauth: return "Enrollment butuh password dashboard (reauth)."
         if not isinstance(expected,dict): return "Enrollment ditolak: expected snapshot wajib."
         try:
             with self._quiesce(nama), self.store.lock:
@@ -4594,11 +4584,10 @@ class Engine:
         return False
 
     def resolve_pending(self, nama, reauth=False, expected=None):
-        """Selesaikan pending manual (reauth, semua state): hanya
+        """Selesaikan pending manual (confirm+expected, semua state): hanya
         sesudah Egi cek pr.social sendiri. Tidak klik ulang.
         Quiesce + rollback save gagal."""
         nama=canon_name(nama)
-        if not reauth: return "Resolve pending butuh password dashboard (reauth)."
         if not isinstance(expected,dict): return "Resolve pending ditolak: expected snapshot wajib."
         try:
             with self._quiesce(nama), self._wd_mutation_lock(), self.store.lock:
@@ -4623,11 +4612,10 @@ class Engine:
                     return "State gagal disimpan (fail-closed), pending tidak diselesaikan."
         except ValueError as e:
             return str(e)
-        self.store.log(f"[{nama}] pending tugas {p['id']} diselesaikan manual (reauth).","sistem",account=nama)
+        self.store.log(f"[{nama}] pending tugas {p['id']} diselesaikan manual.","sistem",account=nama)
         return f"[{nama}] pending diselesaikan manual, tugas {p['id']} diblokir 7 hari."
     def resolve_wd_intent(self,nama,reauth=False,expected=None):
         nama=canon_name(nama)
-        if not reauth: return "Resolve WD butuh password dashboard (reauth)."
         if not isinstance(expected,dict): return "Resolve WD ditolak: expected snapshot wajib."
         try:
             with self._quiesce(nama), self._wd_mutation_lock(), self.store.lock:
@@ -4658,8 +4646,7 @@ class Engine:
                 and not u.get("orphan_resolved")][-500:]
     def resolve_orphan(self,session_id,reauth=False,expected=None):
         """Tandai orphan sudah dicek manual di dashboard Steel
-        (reauth). Backend siap UI: cmd resolve_orphan + session_id."""
-        if not reauth: return "Resolve orphan butuh password dashboard (reauth)."
+        (confirm+expected). Backend siap UI: cmd resolve_orphan + session_id."""
         if not isinstance(expected,dict): return "Resolve orphan ditolak: expected snapshot wajib."
         sid=clean_steel_session_id(session_id)
         if not sid and not (isinstance(expected,dict) and expected.get("account")

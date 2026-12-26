@@ -3,7 +3,7 @@
 Sidebar Ringkasan/Akun/Feedback/Suspend/Biaya Steel/Log WD/Riwayat/
 Setting, stok+rotasi API key (masked), creditsUsed.
 Paralel total maks 50, per API key maks 10 browser (50 akun = min 5 key).
-Secret tidak dikirim ke browser kecuali file export (reauth, tanpa
+Secret tidak dikirim ke browser kecuali file export (login awal saja, tanpa
 API key/password proxy). Key Egi isi sendiri, hidden."""
 import copy, hashlib, hmac, ipaddress, json, math, os, re, secrets, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,7 +30,7 @@ INSTANCE_ID = hashlib.sha256(_INSTANCE_RAW.encode()).hexdigest()[:16]
 # mengisolasi /tmp antar instance).
 LOCK_DIR = os.environ.get("PANEL_LOCK_DIR") or os.path.join(
     os.environ.get("PANEL_DATA_DIR") or "data", "account-locks")
-LOGIN_GAGAL = {}; REAUTH_GAGAL={}
+LOGIN_GAGAL = {}
 # Lockout: maks 10 gagal/15 menit per IP klien ASLI (X-Forwarded-For
 # hanya dipercaya dari reverse proxy tepercaya, lihat _client_ip:
 # di belakang proxy semua orang tampak satu IP dan penyerang bisa
@@ -95,7 +95,7 @@ def _etag_cocok(body):
 
 # ---------- schema ketat dashboard (sebelum engine) ----------
 _NAMA_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
-_SETTING_KEYS = {"settings_etag", "reauth_password", "paralel", "max_jam",
+_SETTING_KEYS = {"settings_etag", "paralel", "max_jam",
     "max_hari", "jeda_menit", "fleet_attempt_jam", "fleet_attempt_hari",
     "wd_auto", "user_agent", "proxy_on", "proxy_host", "proxy_port",
     "proxy_user", "proxy_pass", "steel_api_key"}
@@ -590,8 +590,8 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   ${data.state_corrupt_no_backup?`<div class="alert rose"><div><h3>State korup tanpa backup valid — panel fail-closed</h3><p>Pulihkan state.json, akun tidak jalan.</p></div></div>`:""}${data.corrupt_restored?`<div class="alert rose"><div><h3>State korup dipulihkan dari backup</h3><p>Cek akun/parkir/pending sebelum jalan.</p></div></div>`:""}
   ${b.wallet_belum_sync?`<div class="alert rose"><div><h3>Saldo Wallet Steel belum sync</h3><p>Session ditahan (fail-closed) sampai sync di Biaya Steel.</p></div></div>`:""}
   ${b.release_unknown?`<div class="alert amber"><div><h3>${b.release_unknown} session release tidak terkonfirmasi (orphan)</h3><p>Session Steel mungkin masih hidup maks 5 menit (timeout session), biaya ditagih maksimum. Daftar + link bukti di tab Biaya Steel / Riwayat; cek di app.steel.dev, jangan buat session dobel buat akun yang sama.</p></div><button class="btn small" data-act="set" data-var="tab" data-val="biaya">Lihat orphan</button></div>`:""}
-  ${data.accounts.some(a=>a.pending_task)?`<div class="alert amber"><div><h3>${data.accounts.filter(a=>a.pending_task).length} akun pending tugas</h3><p>State uncertain/action_started tidak diklik ulang. Cek pr.social, lalu Resolve pending di card akun (reauth).</p></div></div>`:""}
-  ${data.accounts.some(a=>a.wd_unknown)?`<div class="alert rose"><div><h3>${data.accounts.filter(a=>a.wd_unknown).length} akun WD belum jelas</h3><p>wd_intent tersimpan, panel tidak submit ulang. Cek saldo/wallet, lalu Resolve WD di card akun / tab Log WD (reauth).</p></div><button class="btn small" data-act="set" data-var="tab" data-val="wd">Log WD</button></div>`:""}
+  ${data.accounts.some(a=>a.pending_task)?`<div class="alert amber"><div><h3>${data.accounts.filter(a=>a.pending_task).length} akun pending tugas</h3><p>State uncertain/action_started tidak diklik ulang. Cek pr.social, lalu Resolve pending di card akun.</p></div></div>`:""}
+  ${data.accounts.some(a=>a.wd_unknown)?`<div class="alert rose"><div><h3>${data.accounts.filter(a=>a.wd_unknown).length} akun WD belum jelas</h3><p>wd_intent tersimpan, panel tidak submit ulang. Cek saldo/wallet, lalu Resolve WD di card akun / tab Log WD.</p></div><button class="btn small" data-act="set" data-var="tab" data-val="wd">Log WD</button></div>`:""}
   ${b.budget_stop&&!b.wallet_belum_sync?`<div class="alert rose"><div><h3>Budget/sisa kredit Steel habis</h3><p>Session baru ditahan sampai sync/top-up.</p></div></div>`:""}
   ${b.alert?`<div class="alert amber"><div><h3>Estimasi kredit Steel menipis</h3><p>Sisa ${uang(b.sisa_estimasi)} · burn ${uang(b.burn_per_hari)}/hari. Tambah stok API key / top-up.</p></div><button class="btn small" data-act="set" data-var="tab" data-val="biaya">Biaya Steel</button></div>`:""}
   ${b.keys_sehat===0?`<div class="alert rose"><div><h3>Tidak ada API key Steel sehat</h3><p>Semua key habis/cooldown. Tambah key baru di Biaya Steel.</p></div><button class="btn small" data-act="set" data-var="tab" data-val="biaya">Tambah key</button></div>`:""}
@@ -659,7 +659,7 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   <button class="btn" data-act="exportWd">Export log</button></div>
   ${data.accounts.filter(a=>a.wd_unknown).map(a=>`<div class="alert rose mb12"><div>
    <h3>@${esc(a.nama)} — WD belum jelas</h3>
-   <p>wd_intent tersimpan sebelum POST; hasil tidak diketahui dan panel tidak submit ulang. Cek saldo pr.social + wallet dulu. Resolve hanya sesudah yakin (reauth); sesudahnya WD tidak armed sampai saldo turun.</p></div>
+   <p>wd_intent tersimpan sebelum POST; hasil tidak diketahui dan panel tidak submit ulang. Cek saldo pr.social + wallet dulu. Resolve hanya sesudah yakin; sesudahnya WD tidak armed sampai saldo turun.</p></div>
    <button class="btn small danger" data-act="resolveWd" data-nama="${esc(a.nama)}" data-amount="${esc(a.wd_intent_amount||0)}" data-created="${esc(a.wd_intent_created_at||0)}">Resolve WD</button></div>`).join("")}
   <div class="chips mb12">${["semua","submitted","repeated","error","unknown"]
    .map(f=>`<button class="chip ${wdFilter===f?"on":""}" data-act="set" data-var="wdFilter" data-val="${f}">${f}</button>`).join("")}</div>
@@ -739,40 +739,38 @@ function gambarDaftar(){let list=data.accounts.filter(a=>a.tab==="akun"&&a.nama.
  if(urut==="saldo")list.sort((x,y)=>(y.balance||0)-(x.balance||0));
  if(urut==="status")list.sort((x,y)=>(y.running-x.running)||x.nama.localeCompare(y.nama));
  $("daftar").innerHTML=`<div class="grid">${list.map(kartu).join("")||'<div class="panel empty">Tidak ada akun.</div>'}</div>`;}
-async function aksi(cmd,nama){let pw="";if(["toggle","ganti_ip","resolve_pending","resolve_wd"].includes(cmd)){pw=prompt("Password dashboard buat aksi ini:")||"";if(!pw)return;}await api("/api/aksi",{cmd,nama:nama||"",reauth_password:pw});muat();}
+async function aksi(cmd,nama){await api("/api/aksi",{cmd,nama:nama||""});muat();}
 async function resolvePending(d){if(!confirm("Resolve pending "+d.nama+" tugas #"+d.pid+" state "+d.state+"? Syarat: sudah cek pr.social sendiri DAN tidak ada panel/proses lain yang menjalankan akun ini. Tugas tidak diklik ulang dan diblokir 7 hari. Kalau pending berubah sejak layar dimuat, server menolak."))return;
- const pw=prompt("Password dashboard buat resolve pending:");if(pw)await api("/api/aksi",{cmd:"resolve_pending",nama:d.nama,confirm:"RESOLVE_PENDING",expected:{id:+d.pid,state:d.state,claimed_at:+d.claimed},reauth_password:pw});muat();}
+ await api("/api/aksi",{cmd:"resolve_pending",nama:d.nama,confirm:"RESOLVE_PENDING",expected:{id:+d.pid,state:d.state,claimed_at:+d.claimed}});muat();}
 async function resolveWd(d){if(!confirm("Resolve WD "+d.nama+" $"+Number(d.amount||0).toFixed(2)+"? Syarat: sudah cek saldo/wallet (WD mungkin sudah terkirim) DAN tidak ada panel/proses lain yang menjalankan akun ini. Sesudah resolve, WD tidak armed sampai saldo turun. Kalau wd_intent berubah sejak layar dimuat, server menolak."))return;
- const pw=prompt("Password dashboard buat resolve WD:");if(pw)await api("/api/aksi",{cmd:"resolve_wd",nama:d.nama,confirm:"RESOLVE_WD",expected:{amount:+d.amount,created_at:+d.created},reauth_password:pw});muat();}
+ await api("/api/aksi",{cmd:"resolve_wd",nama:d.nama,confirm:"RESOLVE_WD",expected:{amount:+d.amount,created_at:+d.created}});muat();}
 async function resolveOrphan(d){if(!confirm("Resolve orphan "+d.session+" akun "+d.account+"? Syarat: session sudah dicek di app.steel.dev, tidak hidup lagi, dan tidak ada panel lain yang memakainya."))return;
- const pw=prompt("Password dashboard buat resolve orphan:");if(pw)await api("/api/aksi",{cmd:"resolve_orphan",session_id:d.session,confirm:"RESOLVE_ORPHAN",expected:{account:d.account,time:+d.time},reauth_password:pw});muat();}
+ await api("/api/aksi",{cmd:"resolve_orphan",session_id:d.session,confirm:"RESOLVE_ORPHAN",expected:{account:d.account,time:+d.time}});muat();}
 async function enrollment(d){const setuju=d.cmd==="enrollment_approve";if(!confirm((setuju?"Setujui fingerprint ":"Bersihkan candidate ")+d.model+" / Android "+d.pv+" buat "+d.nama+"?"+(setuju?" Pin ini terikat profile Steel akun ini.":" Candidate dibuang, session berikut menilai ulang.")))return;
- const pw=prompt("Password dashboard buat enrollment:");if(pw)await api("/api/aksi",{cmd:d.cmd,nama:d.nama,confirm:setuju?"ENROLLMENT_APPROVE":"ENROLLMENT_CLEAR",expected:{model:d.model,platform_version:d.pv,enrollment_at:+d.at},reauth_password:pw});muat();}
-async function resetParkir(nama){const pw=prompt("Password dashboard buat reset parkir:");if(pw)await api("/api/aksi",{cmd:"reset",nama,reauth_password:pw});muat();}
-async function hapusAkun(nama){if(!confirm("Hapus "+nama+"?"))return;const pw=prompt("Password dashboard buat hapus akun:");if(pw)await api("/api/aksi",{cmd:"hapus",nama,reauth_password:pw});muat();}
-async function tambah(){let pw=prompt("Password dashboard (tambah/perbaiki akun):")||"";if(!pw)return;
- await api("/api/tambah",{nama:$("f_nama").value,cookie:$("f_cookie").value,sessionid:$("f_sessionid").value,reauth_password:pw});muat();}
-async function tambahKeys(){const pw=prompt("Password dashboard buat tambah key:");if(!pw)return;const j=await api("/api/keys",{action:"add",teks:$("k_teks").value,label:$("k_label").value,reauth_password:pw});
+ await api("/api/aksi",{cmd:d.cmd,nama:d.nama,confirm:setuju?"ENROLLMENT_APPROVE":"ENROLLMENT_CLEAR",expected:{model:d.model,platform_version:d.pv,enrollment_at:+d.at}});muat();}
+async function resetParkir(nama){if(!confirm("Reset parkir "+nama+"?"))return;await api("/api/aksi",{cmd:"reset",nama});muat();}
+async function hapusAkun(nama){if(!confirm("Hapus "+nama+"?"))return;await api("/api/aksi",{cmd:"hapus",nama});muat();}
+async function tambah(){await api("/api/tambah",{nama:$("f_nama").value,cookie:$("f_cookie").value,sessionid:$("f_sessionid").value});muat();}
+async function tambahKeys(){const j=await api("/api/keys",{action:"add",teks:$("k_teks").value,label:$("k_label").value});
  if(j.pesan)$("k_teks").value="";muat();}
-async function keyAksi(action,id){const pw=prompt("Password dashboard buat aksi key:")||"";if(!pw)return;
- await api("/api/keys",{action,id,reauth_password:pw});muat();}
-async function syncWallet(){const pw=prompt("Password dashboard buat sync Wallet:");if(!pw)return;await api("/api/wallet",{wallet_balance_usd:$("w_saldo").value,cost_alert_usd:$("w_alert").value,steel_budget_usd:$("w_budget").value,settings_etag:data.settings_etag||"",reauth_password:pw});muat();}
+async function keyAksi(action,id){await api("/api/keys",{action,id});muat();}
+async function syncWallet(){await api("/api/wallet",{wallet_balance_usd:$("w_saldo").value,cost_alert_usd:$("w_alert").value,steel_budget_usd:$("w_budget").value,settings_etag:data.settings_etag||""});muat();}
 function settingBody(){return{settings_etag:data.settings_etag||"",paralel:+$("s_paralel").value,max_jam:+$("s_jam").value,
  max_hari:+$("s_hari").value,jeda_menit:+$("s_jeda").value,fleet_attempt_jam:+$("s_fleet").value,fleet_attempt_hari:+$("s_fleet_hari").value,
  wd_auto:$("s_wd").checked,user_agent:$("s_user_agent").value,
  proxy_on:$("s_proxy_on").checked,proxy_host:$("s_proxy_host").value,
  proxy_port:+$("s_proxy_port").value,proxy_user:$("s_proxy_user").value,proxy_pass:$("s_proxy_pass").value};}
-async function simpanSetting(){const pw=prompt("Password dashboard buat simpan setting:");if(!pw)return;const b=settingBody();b.reauth_password=pw;await api("/api/setting",b);muat();}
-async function tesProxy(){const pw=prompt("Password dashboard buat simpan+tes proxy:");if(!pw)return;const b=settingBody();b.reauth_password=pw;await api("/api/proxy-save-test",b);muat();}
-async function unduh(path,nama,pw){const r=await fetch(path,{method:"POST",
- headers:{"Content-Type":"application/json","X-CSRF":csrf},body:JSON.stringify({reauth_password:pw||""})});
+async function simpanSetting(){await api("/api/setting",settingBody());muat();}
+async function tesProxy(){await api("/api/proxy-save-test",settingBody());muat();}
+async function unduh(path,nama){const r=await fetch(path,{method:"POST",
+ headers:{"Content-Type":"application/json","X-CSRF":csrf},body:"{}"});
  if(!r.ok){let pesan="";try{pesan=(await r.json()).pesan||"";}catch(e){}
   alert("Export GAGAL ("+r.status+"): "+(pesan||"tidak ada file yang dibuat"));return;}
  const b=await r.blob(),a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=nama;a.click();
  $("msg").textContent="Export terunduh: "+nama+" (snapshot saat export; file = akses login, simpan aman).";}
 function capWaktu(){return new Date().toISOString().replace(/[:.]/g,"-").slice(0,19);}
-async function exportAkun(){const pw=prompt("Password dashboard buat export:");if(pw)unduh("/api/export","panel-steel-backup-"+capWaktu()+".json",pw);}
-async function exportWd(){const pw=prompt("Password dashboard buat export log WD:");if(pw)unduh("/api/wd-log/export","panel-steel-wd-log-"+capWaktu()+".json",pw);}
+async function exportAkun(){unduh("/api/export","panel-steel-backup-"+capWaktu()+".json");}
+async function exportWd(){unduh("/api/wd-log/export","panel-steel-wd-log-"+capWaktu()+".json");}
 function ukuran(n){return n>=1048576?(n/1048576).toFixed(2)+" MB":Math.max(1,Math.round(n/1024))+" KB";}
 function setImpStatus(t,err){impStatus=t;impErr=!!err;const el=$("imp_status");
  if(el){el.textContent=t;el.className=err?"err":"";}}
@@ -799,9 +797,8 @@ async function pilihFile(input){const f=input.files&&input.files[0];
 function importAkun(){const f=impFile||($("imp_file")&&$("imp_file").files[0]);
  if(!f){setImpStatus("❌ Pilih file dulu.",true);return;}
  if(impBusy)return;
- const pw=prompt("Password dashboard buat import:");if(!pw)return;
  impBusy=true;setImpPct(0);setImpStatus("Mengirim "+f.name+"… 0%");
- const fd=new FormData();fd.append("file",f,f.name);fd.append("reauth_password",pw);
+ const fd=new FormData();fd.append("file",f,f.name);
  const xhr=new XMLHttpRequest();xhr.open("POST","/api/import");xhr.timeout=120000;
  xhr.setRequestHeader("X-CSRF",csrf);
  xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded/e.total*100);
@@ -1336,9 +1333,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 fields = eng.parse_multipart_form(raw, ctype)
                 nama_file, isi = fields.get("file") or (None, b"")
-                body = {"reauth_password": (fields.get("reauth_password") or (None, b""))[1]
-                        .decode("utf-8", "ignore"),
-                        "filename": nama_file or "", "text": isi.decode("utf-8")}
+                body = {"filename": nama_file or "", "text": isi.decode("utf-8")}
             except UnicodeDecodeError:
                 return self._kirim(400, json.dumps({"pesan":"file bukan teks JSON"}))
             except ValueError as e:
@@ -1347,35 +1342,9 @@ class Handler(BaseHTTPRequestHandler):
             try: body = json.loads(raw or b"{}")
             except Exception: return self._kirim(400, json.dumps({"pesan":"JSON tidak valid"}))
             if not isinstance(body,dict): return self._kirim(400, json.dumps({"pesan":"body harus objek JSON"}))
-        ip = self._client_ip()
-        # Reauth hanya dihitung/diperiksa untuk aksi yang memang
-        # membutuhkannya. Dulu password basi di body aksi tanpa
-        # reauth (stop/cek/logout) ikut tercatat gagal dan bisa
-        # mengunci pemilik; sebaliknya saat terkunci pesan lama
-        # "password salah" padahal password bisa benar.
-        _cmd = body.get("cmd") if path == "/api/aksi" else None
-        butuh_reauth = path in ("/api/tambah", "/api/keys", "/api/wallet",
-                                "/api/setting", "/api/proxy-save-test",
-                                "/api/export", "/api/wd-log/export",
-                                "/api/import") or _cmd in (
-            "toggle", "ganti_ip", "start_all", "start_ulang", "start",
-            "hapus", "reset", "resolve_pending", "resolve_wd",
-            "resolve_orphan")
-        reauth = False
-        if butuh_reauth:
-            if _reserve_gagal(REAUTH_GAGAL, ip) is None:
-                tunggu = _retry_after_gagal(REAUTH_GAGAL, ip)
-                return self._kirim(429, json.dumps({"pesan":
-                    f"Aksi berpassword terkunci sementara (maks 10 gagal/"
-                    f"15 menit per IP, 100 global). Coba lagi dalam "
-                    f"±{max(1, tunggu//60)} menit; percobaan selama "
-                    f"terkunci tidak memperpanjang lockout."}),
-                    headers={"Retry-After": str(tunggu)})
-            reauth = bool(PASSWORD) and hmac.compare_digest(
-                str(body.get("reauth_password") or "").encode(),
-                PASSWORD.encode())
-            if reauth: _sukses_gagal(REAUTH_GAGAL, ip)
-            # Gagal/kosong: reservasi tetap tercatat sebagai gagal.
+        # Password hanya login awal: sesi+CSRF valid = semua aksi
+        # boleh, tanpa prompt password lagi (permintaan Egi).
+        reauth = True
         try:
             if path == "/api/logout":
                 with LOCK: SESSIONS.pop(token, None)
@@ -1383,7 +1352,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self._kirim(200, json.dumps({"pesan":"Logout."}),
                     headers={"Set-Cookie":f"panel_steel=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure}"})
             elif path == "/api/tambah":
-                if not reauth: return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 if _disk_stale(): return self._kirim(409, json.dumps({"pesan":"Aksi ditahan: state disk berubah oleh proses lain, restart panel ini untuk sinkron."}))
                 if not isinstance(body.get("nama"), str) or \
                         not _NAMA_RE.fullmatch(body["nama"].strip()):
@@ -1395,7 +1363,6 @@ class Handler(BaseHTTPRequestHandler):
                 a = ENGINE.add_account(body.get("nama"), body.get("cookie"), body.get("sessionid"), reauth=reauth)
                 pesan = f"[{a['nama']}] tersimpan ({eng.account_state(a)})."
             elif path == "/api/keys":
-                if not reauth: return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 if _disk_stale(): return self._kirim(409, json.dumps({"pesan":"Aksi ditahan: state disk berubah oleh proses lain, restart panel ini untuk sinkron."}))
                 act = body.get("action")
                 if act not in ("add", "hapus", "reset"):
@@ -1414,14 +1381,12 @@ class Handler(BaseHTTPRequestHandler):
                              "Rotasi otomatis kalau key aktif habis/rate-limit."
                              if baru else "Tidak ada key baru (kosong/duplikat/terlalu pendek).")
                 elif act == "hapus":
-                    if not reauth: return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                     pesan = ENGINE.hapus_key(str(body.get("id") or ""), reauth=reauth)
                 elif act == "reset":
                     pesan = ENGINE.reset_key(str(body.get("id") or ""), reauth=reauth)
                 else:
                     pesan = "perintah key tidak dikenal"
             elif path == "/api/wallet":
-                if not reauth: return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 if _disk_stale(): return self._kirim(409, json.dumps({"pesan":"Aksi ditahan: state disk berubah oleh proses lain, restart panel ini untuk sinkron."}))
                 s = ENGINE.store.settings
                 try:
@@ -1463,8 +1428,6 @@ class Handler(BaseHTTPRequestHandler):
                 if nama and (not isinstance(nama, str) or
                              not _NAMA_RE.fullmatch(nama.strip())):
                     return self._kirim(400, json.dumps({"pesan":"nama akun tidak valid"}))
-                if cmd in ("toggle","ganti_ip","hapus","reset","resolve_pending","resolve_wd","resolve_orphan","enrollment_approve","enrollment_clear") and not reauth:
-                    return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 nama = nama.strip().lower() if isinstance(nama, str) else ""
                 # --- safe-resolve eksplisit: confirm token + expected
                 # snapshot dari layar. Pending/wd/orphan berubah sejak
@@ -1643,14 +1606,12 @@ class Handler(BaseHTTPRequestHandler):
                              "toggle": lambda: ENGINE.toggle_enabled(nama, reauth=reauth),
                              "cek": ENGINE.cek}[cmd]()
             elif path == "/api/setting":
-                if not reauth: return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 if _disk_stale(): return self._kirim(409, json.dumps({"pesan":"Aksi ditahan: state disk berubah oleh proses lain, restart panel ini untuk sinkron."}))
                 with ENGINE.store.lock:  # cek etag + simpan atomik thd perubahan lain
                     if not _etag_cocok(body):
                         return self._kirim(409, json.dumps({"pesan":"Form Setting basi (setting berubah di tempat lain). Data dimuat ulang, cek lalu simpan lagi."}))
                     pesan = apply_setting(body)
             elif path == "/api/proxy-save-test":
-                if not reauth: return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 if _disk_stale(): return self._kirim(409, json.dumps({"pesan":"Aksi ditahan: state disk berubah oleh proses lain, restart panel ini untuk sinkron."}))
                 with ENGINE.store.lock:
                     if not _etag_cocok(body):
@@ -1676,7 +1637,6 @@ class Handler(BaseHTTPRequestHandler):
                              f"Setting TETAP tersimpan, tes proxy GAGAL: {info}. "
                              "Akun tetap tidak jalan sampai proxy terbukti.")
             elif path == "/api/export":
-                if not reauth: return self._kirim(403, json.dumps({"pesan":"password salah"}))
                 st = ENGINE.store
                 if getattr(st, "state_corrupt_no_backup", False):
                     return self._kirim(409, json.dumps({"pesan":"Export ditolak: state korup tanpa backup valid. Pulihkan state.json dulu. Tidak ada file dibuat."}))
@@ -1726,7 +1686,6 @@ class Handler(BaseHTTPRequestHandler):
                     headers={"Content-Disposition":"attachment; filename=panel-steel-backup.json",
                              "X-Exported-At": str(int(data_export["exported_at"]))})
             elif path == "/api/wd-log/export":
-                if not reauth: return self._kirim(403, json.dumps({"pesan":"password salah"}))
                 if getattr(ENGINE.store, "state_corrupt_no_backup", False):
                     return self._kirim(409, json.dumps({"pesan":"Export ditolak: state korup tanpa backup valid. Tidak ada file dibuat."}))
                 with ENGINE.store.lock:
@@ -1746,8 +1705,6 @@ class Handler(BaseHTTPRequestHandler):
                              "X-WD-Unknown": str(_wd_unknown),
                              "X-Exported-At": str(int(time.time()))})
             elif path == "/api/import":
-                if not reauth:
-                    return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 if _disk_stale(): return self._kirim(409, json.dumps({"pesan":"Import ditahan: state disk berubah oleh proses lain, restart panel ini untuk sinkron."}))
                 try:
                     # Schema ketat dashboard dulu, baru engine.

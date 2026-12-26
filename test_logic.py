@@ -803,10 +803,11 @@ class TestP0Yus(unittest.TestCase):
             n[0]=0
             def fn2(k): n[0]+=1; return {"status":"uncertain","uncertain":True,"clicked":True,"info":"x","profile_id":"prof1","cost_usd":0}
             e._jalankan_steel(a,"follow",fn2); self.assertEqual(n[0],1)
-    def test_profile_per_key_dan_reset_reauth_import_parkir(self):
+    def test_profile_per_key_dan_reset_tanpa_password_import_parkir(self):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d); a["steel_profile_id"]="prof-key1"; a["feedback_count"]=1; a["feedback_until"]=time.time()+3600; st.save()
-            self.assertIn("reauth",e.reset_parkir("akun1"))
+            self.assertIn("dibersihkan",e.reset_parkir("akun1"))  # tanpa password, login awal saja
+            a["feedback_count"]=1; a["feedback_until"]=time.time()+3600; st.save()
             with self.assertRaises(ValueError):
                 e.import_data(json.dumps({"accounts":[{"nama":"bad name!","sessionid":"s"}]}))
             e.import_data(json.dumps({"settings":{"paralel":100,"jeda_menit":0},"accounts":[{"nama":"akun1","sessionid":"s2"}]}))
@@ -1020,13 +1021,12 @@ class TestAudit0439(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(d,"state.json.bak")))
             open(os.path.join(d,"state.json"),"w").write("{rusak")
             st2=eng.Store(d); self.assertTrue(st2.corrupt_restored); self.assertEqual(len(st2.accounts),1)
-    def test_stop_wait_dan_repair_reauth(self):
+    def test_stop_wait_dan_repair_tanpa_password(self):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d)
-            with self.assertRaises(ValueError): e.add_account("akun1","","sessionid-baru")
-            e.add_account("akun1","","sessionid-baru",reauth=True)
+            e.add_account("akun1","","sessionid-baru")  # repair tanpa password
             self.assertEqual(st.find("akun1")["sessionid"],"sessionid-baru")
-            self.assertIn("reauth",e.delete_account("akun1"))
+            self.assertIn("dihapus",e.delete_account("akun1"))  # hapus tanpa password
 
 
 class TestAudit0714(unittest.TestCase):
@@ -1209,11 +1209,11 @@ class TestAudit0735(unittest.TestCase):
             a["pending_task"]={"id":9,"action":"follow","target":"x","claimed_at":time.time(),"state":"uncertain","click_attempted":True}
             # Audit 08:08: pending uncertain + STOP + canary gagal
             # TIDAK bypass gate (juga bukan safe_resolve); jalan
-            # keluarnya resolve manual reauth di bawah, bukan klik.
+            # keluarnya resolve manual di bawah, bukan klik.
             self.assertFalse(e._gate("akun1"))
             self.assertFalse(e._gate("akun1",safe_resolve=True))
-            self.assertIn("reauth",e.resolve_pending("akun1"))
-            self.assertIn("diselesaikan",e.resolve_pending("akun1",reauth=True,expected={"id":9,"state":"uncertain","claimed_at":a["pending_task"]["claimed_at"]}))
+            self.assertIn("expected",e.resolve_pending("akun1"))  # tanpa password, expected tetap wajib
+            self.assertIn("diselesaikan",e.resolve_pending("akun1",expected={"id":9,"state":"uncertain","claimed_at":a["pending_task"]["claimed_at"]}))
             self.assertIsNone(a["pending_task"]); self.assertIn("9",a["blocked_tasks"])
     def test_export_tombstone_rem_import_restrictive(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1287,8 +1287,8 @@ class TestAudit0749(unittest.TestCase):
             e.pr._post=lambda *x,**k:{"ok":False,"code":"ANEH_BARU"}
             self.assertEqual(e._withdraw(a)["status"],"unknown")
             self.assertTrue(a["wd_intent"])
-            self.assertIn("reauth",e.resolve_wd_intent("akun1"))
-            self.assertIn("diselesaikan",e.resolve_wd_intent("akun1",reauth=True,expected=dict(a["wd_intent"])))
+            self.assertIn("expected",e.resolve_wd_intent("akun1"))
+            self.assertIn("diselesaikan",e.resolve_wd_intent("akun1",expected=dict(a["wd_intent"])))
             self.assertIsNone(a["wd_intent"]); self.assertFalse(a["wd_armed"])
     def test_import_transitif_probe_cooldown_dan_account_id(self):
         with tempfile.TemporaryDirectory() as d:
@@ -1436,13 +1436,16 @@ class TestAudit0808(unittest.TestCase):
                              "release_unknown":True,"ok":False,"cost_usd":0.1}]
             st.save()
             self.assertEqual([o["session_id"] for o in e.orphan_sessions()],[sid])
-            self.assertIn("reauth",e.resolve_orphan(sid))
-            self.assertEqual(len(e.orphan_sessions()),1)  # tanpa reauth tidak berubah
-            self.assertIn("dicek manual",e.resolve_orphan(sid,reauth=True,expected={"account":"akun1","time":st.steel_usage[0]["time"]}))
+            self.assertIn("expected",e.resolve_orphan(sid))
+            self.assertEqual(len(e.orphan_sessions()),1)  # tanpa expected tidak berubah
+            self.assertIn("dicek manual",e.resolve_orphan(sid,expected={"account":"akun1","time":st.steel_usage[0]["time"]}))
             self.assertEqual(e.orphan_sessions(),[])
             with open(os.path.join(os.path.dirname(__file__),"dashboard.py")) as f:
                 dash=f.read()
             self.assertIn('"resolve_orphan"',dash)  # whitelist cmd
+            self.assertNotIn('prompt("Password dashboard',dash)  # password cuma login awal
+            self.assertNotIn("reauth_password",dash)
+            self.assertIn('name="password"',dash)  # form login awal tetap
             self.assertIn("ENGINE.resolve_orphan(body.get(\"session_id\")",dash)
             self.assertIn('data-act="resolveOrphan"',dash)  # tombol UI
             self.assertIn('cmd:"resolve_orphan"',dash)

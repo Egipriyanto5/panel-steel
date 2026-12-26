@@ -210,8 +210,8 @@ Isi sendiri di dashboard:
    ```
    <<< TEMPEL API KEY STEEL DI SINI, SATU PER BARIS >>>
    ```
-4. Klik **TAMBAH KE STOK KEY** (diminta password dashboard lagi /
-   reauth). Key hanya tampil tersamar, tidak pernah ditampilkan utuh.
+4. Klik **TAMBAH KE STOK KEY** (tanpa password lagi; password hanya
+   login awal). Key hanya tampil tersamar, tidak pernah ditampilkan utuh.
 5. **Wajib juga: sync saldo Wallet** di tab Biaya Steel yang sama.
    Tanpa sync Wallet, session Steel ditahan (fail-closed) — panel
    tidak menebak sisa kredit. Sisa yang ditampilkan adalah estimasi
@@ -264,7 +264,7 @@ disimpan otomatis per akun dan dipakai lagi berikutnya.
 
 Perbaiki akun sesi mati: isi username yang sama + sessionid baru
 (ds_user_id sama). Parkir Feedback/Suspend/budget/pending TIDAK
-bersih otomatis; reset parkir jalur reauth terpisah. Sessionid
+bersih otomatis; reset parkir jalur terpisah. Sessionid
 akun IG lain (ds beda) = transplant: profile/pin/UA lama dibuang.
 
 ## Tab dashboard
@@ -289,9 +289,12 @@ akun IG lain (ds beda) = transplant: profile/pin/UA lama dibuang.
   (`DASHBOARD_BIND=0.0.0.0` / `PANEL_HOST_BIND=0.0.0.0`), password
   dan cookie bisa disadap di jaringan. Akses aman lewat HTTPS
   reverse proxy / SSH tunnel / Tailscale.
-- Aksi sensitif (tambah/perbaiki/hapus akun, key, setting, proxy,
-  export/import, start, toggle, ganti IP, reset parkir, sync Wallet)
-  meminta **reauth password dashboard** lagi, bukan cuma sesi login.
+- **Password dashboard hanya diminta saat login awal** (kayak panel
+  lama). Sesudah masuk, semua aksi — jalanin/stop akun, tambah/
+  perbaiki/hapus akun, key, setting, proxy, export/import, toggle,
+  ganti IP, reset parkir, sync Wallet, resolve — langsung jalan
+  tanpa prompt password lagi. Aksi destruktif/resolve tetap ada
+  konfirmasi klik biasa.
   File export = akses login semua akun (tanpa API key Steel &
   password proxy), jangan kirim ke siapa pun.
 - `data/` berisi cookie pr.social, sessionid IG, API key Steel,
@@ -318,7 +321,7 @@ jadi tidak perlu `playwright install` / download Chromium lokal.
 Dashboard gaya Panel Tugas: statistik saldo/akun/aktif/Feedback/Suspend,
 tab Akun/Feedback/Suspend/Log WD/Riwayat/Setting, card akun + IP proxy,
 JALANKAN SEMUA / JALANKAN ULANG / STOP SEMUA, COBA LAGI, GANTI IP,
-import/export backup (reauth password; API key Steel & password proxy
+import/export backup (tanpa password lagi; API key Steel & password proxy
 tidak ikut export dan dipertahankan saat import), setting paralel akun,
 SIMPAN + TES PROXY, export log WD. Mesin follow/like tetap Steel profile.
 Update via install.sh mempertahankan data/ + .env + API key + akun lama.
@@ -683,3 +686,12 @@ Yus+Poki atas zip ini + installer disposable-VM, lalu canary 1 akun
 sehat 1 attempt stop observasi 24 jam. Belum ada bukti Steel
 readback nyata, requirements.lock ber-hash, atau digest base
 terverifikasi; tidak dikarang.
+
+
+## Praktis: password cuma login awal
+Semua reauth/prompt password sesudah login dicopot (jalanin akun,
+tambah/perbaiki/hapus akun, key, setting, proxy, Wallet, export/
+import, toggle, ganti IP, reset parkir, resolve pending/WD/orphan,
+enrollment). Catatan audit lama di atas yang menyebut reauth sudah
+tidak berlaku. Sesi login + CSRF tetap wajib; konfirmasi klik untuk
+hapus/reset/resolve tetap ada.
