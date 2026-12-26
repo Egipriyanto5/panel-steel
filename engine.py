@@ -17,6 +17,8 @@ Aturan aman yang dipertahankan (sederhana):
   pr.social (default 1 detik antar request) + semaphore SEBELUM claim
 - Feedback/Suspend/challenge: parkir + berhenti total,
   recheck MANUAL saja (tombol COBA LAGI), tidak ada auto-recheck
+- Halaman login IG (Log in/Sign up/Open Instagram): langsung
+  tab STOP/LOGOUT + berhenti total, perbaiki sessionid di tab itu
 - pending task yang kliknya uncertain tidak pernah diklik ulang
 - Auto WD > $0.10: intent disimpan sebelum POST, status unknown
   tidak pernah di-submit ulang
@@ -607,7 +609,11 @@ _FEEDBACK = re.compile(
     r"|kami membatasi aktivitas", re.I)
 _RATE = re.compile(r"too many requests|\b429\b|rate.?limit", re.I)
 _WAIT = re.compile(r"please wait|wait a few minutes|tunggu beberapa menit", re.I)
-_LOGIN = re.compile(r"login_required|log in to instagram|masuk ke instagram", re.I)
+_LOGIN = re.compile(
+    r"login_required|log in to instagram|masuk ke instagram"
+    r"|log in or sign up|login or sign up", re.I)
+_LOGIN_TOMBOL = re.compile(r"\blog ?in\b|\bmasuk\b", re.I)
+_SIGNUP_TOMBOL = re.compile(r"\bsign ?up\b|\bdaftar\b", re.I)
 _PROXY_FAIL = re.compile(
     r"err_tunnel_connection_failed|err_proxy|proxy.*(?:failed|error)"
     r"|net::err_(?:connection|name_not_resolved|timed_out)", re.I)
@@ -650,6 +656,16 @@ def classify_page(text, url=""):
     if _WAIT.search(teks):
         return "please_wait"
     if re.search(r"/accounts/login", url or "") or _LOGIN.search(teks):
+        return "login"
+    # Halaman login IG tampil sebagai tombol "Open Instagram /
+    # Log in / Sign up" (log live 26 Des: tombol follow tidak
+    # ketemu, tombol terlihat open instagram,log in,sign up) —
+    # itu LOGOUT, bukan MACET. Kombinasi dua tombol ini tidak
+    # tampil di halaman profil yang sudah login.
+    if _LOGIN_TOMBOL.search(teks) and _SIGNUP_TOMBOL.search(teks):
+        return "login"
+    if re.search(r"open instagram", teks, re.I) and (
+            _LOGIN_TOMBOL.search(teks) or _SIGNUP_TOMBOL.search(teks)):
         return "login"
     if _PROXY_FAIL.search(teks):
         return "proxy_failed"
@@ -930,14 +946,19 @@ def account_tab(a, now=None):
     now = time.time() if now is None else now
     if a.get("suspend_parked"):
         return "suspend"
+    # LOGOUT: halaman login IG / sesi mati (termasuk state lama
+    # sesi_mati sebelum tab ini ada) langsung tab STOP/LOGOUT,
+    # tidak nyangkut di tab Akun.
+    if a.get("logout_parked") or a.get("sesi_mati"):
+        return "logout"
     if (a.get("feedback_until") or 0) > now:
         return "feedback"
     return "akun"
 
 
 def account_state(a):
-    if a.get("sesi_mati"):
-        return "SESI MATI"
+    if a.get("logout_parked") or a.get("sesi_mati"):
+        return "LOGOUT"
     if not a.get("sessionid"):
         return "BELUM SESSIONID"
     if not (a.get("cookie_kd") and a.get("cookie_token")):
@@ -1043,6 +1064,11 @@ class Store:
                 a.setdefault(k, v)
             if a.get("suspend_recheck_at") and not a.get("suspend_parked"):
                 a["suspend_parked"] = True  # parkir lama tetap parkir
+            if a.get("sesi_mati") and not a.get("logout_parked"):
+                # State lama SESI MATI -> tab STOP/LOGOUT.
+                a["logout_parked"] = True
+                a["logout_info"] = a.get("logout_info") or (
+                    "halaman login IG / sesi mati, perbaiki sessionid")
             normalize_account(a)
             if not self.settings.get("proxy_on"):
                 # Proxy mati (termasuk hasil migrasi): sisa istirahat
@@ -1130,7 +1156,8 @@ def new_account(nama):
             "balance": -1, "balance_time": 0, "approved": -1,
             "sesi_mati": False, "feedback_until": 0, "feedback_count": 0,
             "feedback_info": "", "suspend_parked": False,
-            "suspend_info": "", "rest_until": 0, "rest_info": "",
+            "suspend_info": "", "logout_parked": False,
+            "logout_info": "", "rest_until": 0, "rest_info": "",
             "last_action": 0, "last_submit": 0, "wd_armed": True,
             "wd_intent": None, "wd_error_time": 0,
             "steel_sessions": 0, "steel_credits": 0.0, "macet_count": 0,
@@ -1456,12 +1483,16 @@ class Engine:
         a = self.store.find(nama)
         if not a:
             return f"Akun {nama} tidak ketemu."
+        if a.get("suspend_parked"):
+            return f"[{nama}] parkir Suspend — pakai COBA LAGI (recheck manual)."
+        if a.get("logout_parked") or a.get("sesi_mati"):
+            return (f"[{nama}] LOGOUT (halaman login IG) — perbaiki "
+                    "sessionid di tab STOP/LOGOUT, atau COBA LAGI "
+                    "(recheck manual).")
         if account_state(a) != "LENGKAP":
             return f"[{nama}] belum lengkap: {account_state(a)}."
         if not steel_keys(self.store.settings):
             return "API key Steel belum diisi di Setting."
-        if a.get("suspend_parked"):
-            return f"[{nama}] parkir Suspend — pakai COBA LAGI (recheck manual)."
         if (a.get("feedback_until") or 0) > time.time():
             return f"[{nama}] parkir Feedback sampai cooldown habis."
         if self.store.settings.get("mode_akun") == "satu" and \
@@ -1501,7 +1532,16 @@ class Engine:
         if ev:
             ev.set()
             self._lepas_session_akun(nama)
-            self._set_status(nama, "berhenti", "STOP dari dashboard")
+            a = self.store.find(nama) or {}
+            if a.get("logout_parked") or a.get("sesi_mati"):
+                self._set_status(nama, "LOGOUT",
+                                 a.get("logout_info") or
+                                 "halaman login IG, perbaiki sessionid")
+            elif a.get("suspend_parked"):
+                self._set_status(nama, "SUSPEND",
+                                 a.get("suspend_info") or "")
+            else:
+                self._set_status(nama, "berhenti", "STOP dari dashboard")
             return f"[{nama}] STOP (session Steel idle dilepas)."
         return f"[{nama}] memang tidak jalan."
 
@@ -1561,6 +1601,7 @@ class Engine:
         st = self.public_status()["stats"]
         return (f"CEK: {st['total']} akun, {st['aktif']} aktif, "
                 f"{st['feedback']} Feedback, {st['suspend']} Suspend, "
+                f"{st.get('logout', 0)} Logout, "
                 f"saldo ${st['saldo']:.4f}.")
 
     # ----- tambah / hapus / parkir -----
@@ -1590,6 +1631,8 @@ class Engine:
             if str(sessionid or "").strip():
                 a["sessionid"] = normalize_sessionid(sessionid)
                 a["sesi_mati"] = False
+                a["logout_parked"] = False
+                a["logout_info"] = ""
                 a["feedback_until"] = a["feedback_count"] = 0
                 a["feedback_info"] = ""
                 a["suspend_parked"] = False
@@ -1615,7 +1658,8 @@ class Engine:
             return "Akun tidak ketemu."
         a.update(feedback_until=0, feedback_count=0, feedback_info="",
                  suspend_parked=False, suspend_info="", rest_until=0,
-                 rest_info="", sesi_mati=False)
+                 rest_info="", sesi_mati=False, logout_parked=False,
+                 logout_info="")
         clear_pending_lama(a)
         self.store.save()
         return f"[{nama}] parkir dibersihkan manual."
@@ -1645,13 +1689,22 @@ class Engine:
         if hasil["status"] == "ok":
             a.update(feedback_until=0, feedback_count=0, feedback_info="",
                      suspend_parked=False, suspend_info="", rest_until=0,
-                     sesi_mati=False)
+                     sesi_mati=False, logout_parked=False, logout_info="")
             self.store.save()
             self._set_status(nama, "bersih", "recheck manual bersih")
             self.store.log(f"[{nama}] recheck manual BERSIH.", "sukses", nama)
         else:
             self._parkir(a, hasil["status"], hasil.get("info") or "")
-            self._set_status(nama, hasil["status"], hasil.get("info") or "")
+            if hasil["status"] == "login":
+                self._set_status(nama, "LOGOUT",
+                                 a.get("logout_info") or
+                                 "halaman login IG, perbaiki sessionid")
+            elif hasil["status"] == "suspend":
+                self._set_status(nama, "SUSPEND",
+                                 a.get("suspend_info") or "")
+            else:
+                self._set_status(nama, hasil["status"],
+                                 hasil.get("info") or "")
 
     # ----- import / export sederhana -----
     def export_data(self):
@@ -1768,6 +1821,11 @@ class Engine:
                             break
                 if row.get("suspend_recheck_at"):
                     a["suspend_parked"] = True
+                if a.get("sesi_mati") and not a.get("logout_parked"):
+                    a["logout_parked"] = True
+                    a["logout_info"] = a.get("logout_info") or (
+                        "halaman login IG / sesi mati, "
+                        "perbaiki sessionid")
                 normalize_account(a)
                 old = self.store.find(a["nama"])
                 if old:
@@ -2104,9 +2162,31 @@ class Engine:
             a["rest_until"] = now + 3600
             a["rest_info"] = "Please wait a few minutes"
         elif hasil == "login":
+            # LOGOUT: halaman login IG = langsung tab STOP/LOGOUT
+            # + STOP TOTAL sekarang (seperti Suspend). Worker
+            # dihentikan, desired dibuang (tidak auto-restart,
+            # tidak ikut Jalankan Semua), session idle dilepas,
+            # pending dibersihkan. Perbaiki sessionid di tab
+            # STOP/LOGOUT atau COBA LAGI manual.
             a["sesi_mati"] = True
-            self.store.log(f"[{nama}] SESI MATI, perbaiki sessionid.",
-                           "error", nama)
+            a["logout_parked"] = True
+            a["logout_info"] = str(info)[:200] or (
+                "halaman login IG, perbaiki sessionid")
+            a["feedback_until"] = 0
+            a["feedback_info"] = ""
+            a["pending"] = None
+            with self.lock:
+                self.desired.discard(nama)
+                ev = self.running.pop(nama, None)
+            if ev:
+                ev.set()
+            self._lepas_session_akun(nama)
+            self._set_status(nama, "LOGOUT",
+                             a["logout_info"])
+            self.store.log(f"[{nama}] LOGOUT (halaman login IG), "
+                           "langsung pindah tab STOP/LOGOUT + STOP "
+                           "total. Perbaiki sessionid di tab itu.",
+                           "logout", nama)
         elif hasil == "proxy_failed" and not self.store.settings.get("proxy_on"):
             # Tanpa proxy: ini kegagalan koneksi IG biasa, bukan
             # proxy. Jeda pendek saja, jangan label PROXY GAGAL.
@@ -2158,6 +2238,12 @@ class Engine:
                     self._set_status(nama, "SUSPEND",
                                      a.get("suspend_info") or "")
                     break
+                if a.get("logout_parked") or a.get("sesi_mati"):
+                    self._set_status(nama, "LOGOUT",
+                                     a.get("logout_info") or
+                                     "halaman login IG, "
+                                     "perbaiki sessionid")
+                    break
                 if (a.get("feedback_until") or 0) > now:
                     self._set_status(nama, "FEEDBACK",
                                      a.get("feedback_info") or "")
@@ -2193,8 +2279,11 @@ class Engine:
                                     and istirahat_proxy(a)))):
                         break
                     continue
-                if a.get("sesi_mati"):
-                    self._set_status(nama, "SESI MATI", "perbaiki sessionid")
+                if a.get("logout_parked") or a.get("sesi_mati"):
+                    self._set_status(nama, "LOGOUT",
+                                     a.get("logout_info") or
+                                     "halaman login IG, "
+                                     "perbaiki sessionid")
                     break
                 state, tunggu = cap_wait(a.get("history"), now,
                                          s["max_jam"], s["max_hari"])
@@ -2231,13 +2320,14 @@ class Engine:
                     del self.running[nama]
                 mau_jalan = nama in self.desired
             if (self.status.get(nama) or {}).get("status") not in (
-                    "FEEDBACK", "SUSPEND", "SESI MATI"):
+                    "FEEDBACK", "SUSPEND", "LOGOUT", "SESI MATI"):
                 self._set_status(nama, "berhenti", "")
             # Auto-restart hanya untuk berhenti tak terduga: TIDAK untuk
             # Suspend/Feedback/sesi mati, dan tidak kalau user STOP.
             if (mau_jalan and not stop.is_set()
                     and self.store.settings.get("auto_restart")
                     and not a.get("suspend_parked")
+                    and not a.get("logout_parked")
                     and not a.get("sesi_mati")
                     and (a.get("feedback_until") or 0) <= time.time()):
                 jeda_r = int(self.store.settings.get(
@@ -2284,7 +2374,8 @@ class Engine:
         for a in list(self.store.accounts):
             if time.time() > batas:
                 break
-            if account_tab(a) != "akun" or a.get("sesi_mati"):
+            if account_tab(a) != "akun" or a.get("sesi_mati") \
+                    or a.get("logout_parked"):
                 continue
             for target in pilih_unfollow(a, s, now):
                 if time.time() > batas:
@@ -2767,7 +2858,8 @@ class Engine:
                                     f"MACET {MACET_BATAS}x beruntun, "
                                     f"jeda {MACET_JEDA_DETIK // 60} menit")
                         self._parkir(a, hasil["status"], info)
-                        label = {"blank": "IG BLANK",
+                        label = {"login": "LOGOUT",
+                                 "blank": "IG BLANK",
                                  "private": "TARGET PRIVATE",
                                  "not_found": "TARGET TIDAK DITEMUKAN",
                                  "proxy_failed": (
@@ -2781,6 +2873,10 @@ class Engine:
                             # Sudah tab Suspend + STOP total di _parkir;
                             # jangan timpa status SUSPEND.
                             self._set_status(nama, "SUSPEND", info, target)
+                        elif hasil["status"] == "login":
+                            # Sudah tab STOP/LOGOUT + STOP total di
+                            # _parkir; jangan timpa status LOGOUT.
+                            self._set_status(nama, "LOGOUT", info, target)
                         else:
                             self._set_status(nama, label.lower(), info, target)
                         self.store.log(
@@ -2902,7 +2998,8 @@ class Engine:
                 "running": a["nama"] in self.running,
                 "status": rt.get("status") or account_state(a),
                 "info": rt.get("info") or a.get("feedback_info")
-                        or a.get("suspend_info") or "",
+                        or a.get("suspend_info")
+                        or a.get("logout_info") or "",
                 "target": rt.get("target") or "-",
                 "wake_at": float(rt.get("wake_at") or 0),
                 "wake_sisa_detik": max(
@@ -2980,6 +3077,7 @@ class Engine:
             "aktif": sum(1 for x in akun if x["running"]),
             "feedback": sum(1 for x in akun if x["tab"] == "feedback"),
             "suspend": sum(1 for x in akun if x["tab"] == "suspend"),
+            "logout": sum(1 for x in akun if x["tab"] == "logout"),
             "stop": sum(1 for x in akun
                         if not x["running"] and x["tab"] == "akun"),
             "macet": sum(1 for x in akun if x["status"] == "macet"),

@@ -41,7 +41,7 @@ input,textarea,select{background:var(--panel2);color:var(--txt);border:1px solid
 .pill.on{color:var(--grn);border-color:rgba(52,211,153,.45)}
 .hero{background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:20px;margin:16px 0 12px}
 .hero .k{color:var(--mut);font-size:12px;letter-spacing:.12em}.hero .saldo{font-size:42px;font-weight:900}
-.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:10px;margin:12px 0}
+.stats{display:grid;grid-template-columns:repeat(6,1fr);gap:10px;margin:12px 0}
 .stat{background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:13px}
 .stat .k{color:var(--mut);font-size:13px}.stat b{font-size:26px;display:block}
 .tabs{display:flex;gap:6px;background:var(--panel2);border:1px solid var(--line);border-radius:14px;padding:6px;margin:10px 0;overflow-x:auto}
@@ -116,7 +116,7 @@ function sisaDetik(ts){if(!ts)return"";let d=Math.ceil(ts-Date.now()/1000);
  if(d<=0)return" (bangun, lanjut...)";
  return " ("+(d>=60?Math.floor(d/60)+"m "+(d%60)+"d":d+"d")+" lagi)";}
 function kelasSt(a){const s=String(a.status).toLowerCase();
- if(a.tab!=="akun"||s==="macet"||s==="sesi mati")return"bad";
+ if(a.tab!=="akun"||s==="macet"||s==="logout"||s==="sesi mati")return"bad";
  if(s.includes("jeda")||s.includes("nunggu")||s.includes("cooldown"))return"warn";
  return a.running?"ok":"";}
 function kartu(a){
@@ -141,6 +141,9 @@ function kartu(a){
   ?`<button class="stop" onclick="aksi('stop','${esc(a.nama)}')">STOP</button>`
   :(a.tab==="akun"
     ?`<button class="jalan" onclick="aksi('start','${esc(a.nama)}')">▶ JALANKAN</button>`
+    :a.tab==="logout"
+    ?`<button class="jalan" onclick="perbaikiSessionid('${esc(a.nama)}')">PERBAIKI SESSIONID</button>
+      <button onclick="aksi('recheck','${esc(a.nama)}')">COBA LAGI (recheck manual)</button>`
     :`<button class="jalan" onclick="aksi('recheck','${esc(a.nama)}')">COBA LAGI (recheck manual)</button>`)}
  <button onclick="aksi('cek_ig','${esc(a.nama)}')">CEK IG</button>
  <button onclick="aksi('refresh_wallet','${esc(a.nama)}')">PERBARUI SALDO</button>
@@ -166,11 +169,19 @@ async function simpanAkun(){const j=await api("/api/tambah",{nama:$("f_nama").va
  cookie:$("f_cookie").value,sessionid:$("f_sess").value,
  steel_profile_id:$("f_profile").value,ua:$("f_ua").value});
  if(j._status>=200&&j._status<300)hapusDirty("f_");muat(true);}
+function perbaikiSessionid(nama){const n=$("f_nama"),s=$("f_sess");
+ if(n)n.value=nama;if(s){s.value="";s.focus();
+  s.scrollIntoView({behavior:"smooth",block:"center"});}
+ $("msg").textContent="Tempel sessionid baru untuk "+nama+" lalu SIMPAN AKUN.";}
 function daftarAkun(tabNama){
  let list=data.accounts.filter(a=>a.tab===tabNama);
  if(cari)list=list.filter(a=>a.nama.toLowerCase().includes(cari.toLowerCase()));
  let h=`<div class="tools"><input id="cari_akun" placeholder="Cari akun…" value="${esc(cari)}"
   oninput="cari=this.value" onchange="gambar(true)"></div>`;
+ if(tabNama==="logout"){h+=`<div class="panel"><h3>STOP/LOGOUT — halaman login IG</h3>
+  <div class="kecil">Akun di sini berhenti total (tidak ikut Jalankan Semua).
+  Perbaiki: tekan PERBAIKI SESSIONID di kartu akun, tempel sessionid baru di form
+  di bawah, SIMPAN AKUN — akun balik ke tab Akun.</div></div>`+formAkun();}
  if(tabNama==="akun"){h+=formAkun();
   const catatan=data.events.slice(0,5);
   if(catatan.length)h+=`<div class="panel"><h3>Catatan terbaru</h3>${
@@ -201,7 +212,8 @@ function tabDompet(){
  </table><h4>Riwayat pencairan</h4>${tabWD()}</div>`;}
 function tabRiwayat(){
  const cats=[["semua","Semua"],["sukses","Sukses"],["error","Error"],
-  ["feedback","Feedback"],["suspend","Suspend"],["wd","WD"],["sistem","Sistem"]];
+  ["feedback","Feedback"],["suspend","Suspend"],["logout","Logout"],
+  ["wd","WD"],["sistem","Sistem"]];
  let list=data.events;
  if(riwayatFilter!=="semua")list=list.filter(e=>(e.kategori||"sistem")===riwayatFilter);
  if(riwayatAkun)list=list.filter(e=>(e.akun||"")===riwayatAkun);
@@ -277,7 +289,7 @@ function tabSetting(){
  ${chk("s_batal_macet","Batalkan tugas macet saat mulai",s.batalkan_macet_awal)}
  ${chk("s_screenshot","Simpan screenshot sebelum Follow",s.screenshot_sebelum_follow)}
  ${num("s_reuse","Session Steel dipakai ulang idle antar tugas maks (detik, bawaan 720=12 menit; 0=mati)",s.reuse_session_detik,0,720)}
- <div class="kecil">Session idle tetap dihitung Steel $0,10/jam, tapi tidak bikin session baru tiap tugas. Dilepas otomatis umur 12 menit / idle 4 menit / STOP / SUSPEND / Feedback.</div>
+ <div class="kecil">Session idle tetap dihitung Steel $0,10/jam, tapi tidak bikin session baru tiap tugas. Dilepas otomatis umur 12 menit / idle 4 menit / STOP / SUSPEND / LOGOUT / Feedback.</div>
  ${num("s_idle","Batas diam/maks sesi Steel (detik)",s.idle_session_detik,60,3600)}
  <div class="kecil">UA/viewport IG: bawaan Steel (cara lama yang berhasil), tidak diubah.</div>
  <h4>Keamanan &amp; istirahat</h4>
@@ -432,16 +444,18 @@ function gambar(paksa){
  <div class="sub">${st.total} akun · ${esc(data.settings.jenis_tugas)} ·
  mode ${esc(data.settings.mode_akun)} · auto WD &gt; $0.10 ·
  penghasilan hari ini $${(st.earn_today||0).toFixed(4)} ·
- ${st.feedback} Feedback · ${st.suspend} Suspend</div>
+ ${st.feedback} Feedback · ${st.suspend} Suspend · ${st.logout||0} Logout</div>
  ${st.circuit_until&&st.circuit_until>Date.now()/1000?`<div class="warn">Jeda otomatis pr.social (backoff/circuit breaker) sampai ${new Date(st.circuit_until*1000).toLocaleString("id-ID")}, lanjut sendiri sesudahnya.</div>`:""}</div>
  <div class="stats">
  <div class="stat"><div class="k">Aktif</div><b>${st.aktif}</b></div>
  <div class="stat"><div class="k">STOP</div><b>${st.stop}</b></div>
  <div class="stat"><div class="k">Macet</div><b>${st.macet}</b></div>
  <div class="stat"><div class="k">Feedback</div><b>${st.feedback}</b></div>
- <div class="stat"><div class="k">Suspend</div><b>${st.suspend}</b></div></div>`;
+ <div class="stat"><div class="k">Suspend</div><b>${st.suspend}</b></div>
+ <div class="stat"><div class="k">Logout</div><b>${st.logout||0}</b></div></div>`;
  const tabs=[["akun","Akun",data.accounts.filter(a=>a.tab==="akun").length],
   ["feedback","Feedback",st.feedback],["suspend","Suspend",st.suspend],
+  ["logout","STOP/LOGOUT",st.logout||0],
   ["dompet","Dompet",null],["wd","Log WD",data.wd_log.length],
   ["riwayat","Riwayat",data.events.length],
   ["biaya","Biaya Steel",null],["setting","Setting",null]];
@@ -457,6 +471,7 @@ function gambar(paksa){
   tab==="akun"?daftarAkun("akun"):
   tab==="feedback"?daftarAkun("feedback"):
   tab==="suspend"?daftarAkun("suspend"):
+  tab==="logout"?daftarAkun("logout"):
   tab==="dompet"?tabDompet():tab==="wd"?tabWD():tab==="riwayat"?tabRiwayat():
   tab==="biaya"?tabBiaya():tabSetting();
  pulihkanDirty(fokus);

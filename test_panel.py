@@ -1512,6 +1512,62 @@ def test_session_reuse_idle_dan_suspend_stop_total():
     e.stop_all()
 
 
+def test_login_stop_logout_stop_total():
+    # Klasifikasi halaman login dari log live: tombol Open
+    # Instagram / Log in / Sign up = LOGOUT, bukan MACET.
+    cek("tombol open instagram+log in+sign up = login",
+        eng.classify_page("open instagram,log in,sign up") == "login"
+        and eng.classify_page("Log in Sign up") == "login"
+        and eng.classify_page("Masuk Daftar") == "login")
+    cek("profil normal tidak salah login",
+        eng.classify_page("Follow 100 posts Following") == "ok"
+        and eng.classify_page("Follow Log in") == "ok")
+
+    e, store = buat_engine()
+    store.settings.update(proxy_on=False, stagger_detik=0)
+    a = e.add_account("akun_logout", '[{"name":"token","value":"t"},'
+                      '{"name":"kd","value":"k"}]', "123%3Adummy")
+    a["pending"] = {"task_id": 99, "uncertain": False}
+    ev = threading.Event()
+    e.running["akun_logout"] = ev
+    e.desired.add("akun_logout")
+    e._parkir(a, "login", "tombol follow tidak ketemu, halaman login")
+    st = e.public_status()
+    kartu = [x for x in st["accounts"] if x["nama"] == "akun_logout"][0]
+    cek("LOGIN langsung tab STOP/LOGOUT + STOP total",
+        a["logout_parked"] and a["sesi_mati"] and a["pending"] is None
+        and kartu["tab"] == "logout" and kartu["status"] == "LOGOUT"
+        and kartu["state"] == "LOGOUT" and not kartu["running"]
+        and "akun_logout" not in e.running
+        and "akun_logout" not in e.desired and ev.is_set()
+        and st["stats"]["logout"] == 1)
+    cek("LOGOUT start ditolak, arahkan perbaiki sessionid",
+        "STOP/LOGOUT" in e.start("akun_logout"))
+    cek("LOGOUT tidak ikut Jalankan Semua",
+        "Tidak ada akun" in e.start_all()
+        and "akun_logout" not in e.running)
+    # State lama sesi_mati (sebelum tab ini ada) ikut tab logout.
+    lama = eng.new_account("akun_lama")
+    lama.update(sessionid="123%3Adummy", cookie_token="t",
+                cookie_kd="k", sesi_mati=True)
+    cek("state lama sesi_mati masuk tab STOP/LOGOUT",
+        eng.account_tab(lama) == "logout"
+        and eng.account_state(lama) == "LOGOUT")
+    # Perbaiki sessionid: parkir bersih, balik tab Akun.
+    e.add_account("akun_logout", "", "456%3Adummybaru")
+    cek("sessionid baru membersihkan LOGOUT, balik tab Akun",
+        not a["logout_parked"] and not a["sesi_mati"]
+        and eng.account_tab(a) == "akun"
+        and eng.account_state(a) == "LENGKAP")
+    # Dashboard: tab + tombol perbaiki sessionid ada.
+    dash = pathlib.Path(__file__).with_name("dashboard.py").read_text()
+    cek("dashboard tab STOP/LOGOUT + PERBAIKI SESSIONID",
+        '"logout","STOP/LOGOUT"' in dash
+        and "PERBAIKI SESSIONID" in dash
+        and "perbaikiSessionid" in dash)
+    e.stop_all()
+
+
 if __name__ == "__main__":
     test_retry_sebelum_klik()
     test_timeout_habis()
@@ -1543,4 +1599,5 @@ if __name__ == "__main__":
     test_splash_proxy_lambat_retry_ip_baru()
     test_sisa_istirahat_proxy_lama_bangun()
     test_session_reuse_idle_dan_suspend_stop_total()
+    test_login_stop_logout_stop_total()
     print(f"\n{LULUS} test lulus, 0 gagal.")

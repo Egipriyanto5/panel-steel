@@ -551,6 +551,13 @@ def _klasifikasi_tombol_hilang(page, aksi):
     Return (status, info) atau None kalau halaman ok tapi tombol
     memang tidak ada (skip+blacklist tugas, bukan parkir akun)."""
     status = classify_page(_page_text(page), getattr(page, "url", ""))
+    if status == "ok":
+        # Teks body terbaca tapi tombol aksi tidak ada: cek label
+        # tombol yang terlihat — "open instagram,log in,sign up"
+        # adalah halaman login (LOGOUT), bukan MACET.
+        if classify_page(_label_tombol(page),
+                         getattr(page, "url", "")) == "login":
+            status = "login"
     if status in ("login", "suspend", "feedback", "rate_limit",
                   "please_wait", "proxy_failed"):
         return status, (f"tombol {aksi} tidak ketemu, halaman "
@@ -875,6 +882,9 @@ def _attempt_pakai(entry, account, settings, url, aksi):
                                            page))
     if not teks:
         status = classify_page(_page_text(page), page.url)
+        if status == "ok" and classify_page(
+                _label_tombol(page), page.url) == "login":
+            status = "login"
         if status != "ok":
             return hasil(status,
                          f"sesudah buka target: {status}; tombol "
