@@ -477,6 +477,13 @@ def test_adaptasi_50_akun():
         "Password dashboard salah" not in dash
         and "ISI PASSWORD BACKUP PANEL LAMA" in dash
         and "1 KEY PER BARIS" in dash)
+    cek("polling tidak menghapus input Setting dirty",
+        "dirtyInputs" in dash
+        and 'addEventListener("input",catatDirty)' in dash
+        and 'addEventListener("change",catatDirty)' in dash
+        and "pulihkanDirty(fokus)" in dash
+        and 'hapusDirty("s_")' in dash
+        and "el.setSelectionRange(fokus.awal,fokus.akhir)" in dash)
 
 
 if __name__ == "__main__":

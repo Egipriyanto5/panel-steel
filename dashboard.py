@@ -84,6 +84,18 @@ label{font-size:13px;color:var(--mut)}
 </div></div>
 <script>
 let csrf="",data=null,tab="akun",cari="",riwayatFilter="semua",riwayatAkun="",importFile=null,importStatus="",importBusy=false,importPass="";
+let dirtyInputs={};
+function catatDirty(e){const el=e.target;if(!el||!el.id||el.type==="file")return;
+ dirtyInputs[el.id]={value:el.value,checked:!!el.checked};}
+document.addEventListener("input",catatDirty);
+document.addEventListener("change",catatDirty);
+function hapusDirty(prefix){Object.keys(dirtyInputs).forEach(k=>{
+ if(k.startsWith(prefix))delete dirtyInputs[k];});}
+function pulihkanDirty(fokus){Object.entries(dirtyInputs).forEach(([id,v])=>{
+  const el=$(id);if(!el||el.type==="file")return;
+  if(el.type==="checkbox")el.checked=v.checked;else el.value=v.value;});
+ if(fokus&&fokus.id){const el=$(fokus.id);if(el){el.focus();
+  try{el.setSelectionRange(fokus.awal,fokus.akhir);}catch(e){}}}}
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 async function api(path,body){const r=await fetch(path,{method:body?"POST":"GET",
@@ -93,7 +105,9 @@ async function api(path,body){const r=await fetch(path,{method:body?"POST":"GET"
  if(j.pesan)$("msg").textContent=j.pesan;return j;}
 async function muat(){data=await api("/api/status");gambar();}
 async function logout(){await api("/api/logout",{});location.reload();}
-async function aksi(a,nama){await api("/api/aksi",{aksi:a,nama:nama||""});muat();}
+async function aksi(a,nama){const j=await api("/api/aksi",{aksi:a,nama:nama||""});
+ if(j._status>=200&&j._status<300){if(a==="reset_setting")hapusDirty("s_");
+  if(a==="hapus_semua")hapusDirty("f_");}muat();}
 function stopSemua(){if(confirm("Stop semua akun yang jalan?"))aksi("stop_all");}
 function sisa(ts){if(!ts)return"";let d=Math.max(0,ts-Date.now()/1000);
  return " ("+Math.floor(d/3600)+"j "+Math.floor(d%3600/60)+"m lagi)";}
@@ -143,13 +157,14 @@ function formAkun(){return `<div class="panel"><h3>Tambah / Perbaiki Akun</h3>
  <button class="primary" onclick="simpanAkun()">SIMPAN AKUN</button>
  <div class="acts"><button class="stop" onclick="if(confirm('Hapus SEMUA akun dari panel?'))aksi('hapus_semua')">KOSONGKAN SEMUA AKUN</button></div>
  <div class="kecil">Perbaiki akun: isi username sama + sessionid baru, parkir bersih otomatis. Kosongkan kotak yang tidak diganti.</div></div>`;}
-async function simpanAkun(){await api("/api/tambah",{nama:$("f_nama").value,
+async function simpanAkun(){const j=await api("/api/tambah",{nama:$("f_nama").value,
  cookie:$("f_cookie").value,sessionid:$("f_sess").value,
- steel_profile_id:$("f_profile").value,ua:$("f_ua").value});muat();}
+ steel_profile_id:$("f_profile").value,ua:$("f_ua").value});
+ if(j._status>=200&&j._status<300)hapusDirty("f_");muat();}
 function daftarAkun(tabNama){
  let list=data.accounts.filter(a=>a.tab===tabNama);
  if(cari)list=list.filter(a=>a.nama.toLowerCase().includes(cari.toLowerCase()));
- let h=`<div class="tools"><input placeholder="Cari akun…" value="${esc(cari)}"
+ let h=`<div class="tools"><input id="cari_akun" placeholder="Cari akun…" value="${esc(cari)}"
   oninput="cari=this.value;gambar()"></div>`;
  if(tabNama==="akun"){h+=formAkun();
   const catatan=data.events.slice(0,5);
@@ -185,7 +200,7 @@ function tabRiwayat(){
  let list=data.events;
  if(riwayatFilter!=="semua")list=list.filter(e=>(e.kategori||"sistem")===riwayatFilter);
  if(riwayatAkun)list=list.filter(e=>(e.akun||"")===riwayatAkun);
- return `<div class="tools"><select style="width:220px;margin:0"
+ return `<div class="tools"><select id="riwayat_akun" style="width:220px;margin:0"
    onchange="riwayatAkun=this.value;gambar()">
    <option value="">Semua akun</option>
    ${data.accounts.map(a=>`<option value="${esc(a.nama)}" ${riwayatAkun===a.nama?"selected":""}>${esc(a.nama)}</option>`).join("")}
@@ -318,7 +333,7 @@ function tabSetting(){
  <div class="acts"><button id="b_btn" class="primary" ${importBusy?"disabled":""} onclick="importAkun()">${importBusy?"MENGIMPORT...":"IMPORT FILE ITU"}</button></div></div>`;}
 async function simpanSetting(){
  const v=id=>$(id).value,n=id=>+$(id).value,c=id=>$(id).checked;
- await api("/api/setting",{
+ const j=await api("/api/setting",{
  steel_api_key:v("s_key"),mode_akun:v("s_mode"),jenis_tugas:v("s_jenis"),
  paralel:n("s_paralel"),max_jam:n("s_jam"),max_hari:n("s_hari"),
  jeda_menit:n("s_jeda"),jeda_aman_detik:n("s_jeda_aman"),
@@ -350,7 +365,8 @@ async function simpanSetting(){
  steel_wallet_last:n("s_wallet")||0,
  proxy_on:c("s_proxy_on"),proxy_host:v("s_phost"),
  proxy_port:n("s_pport"),proxy_user:v("s_puser"),
- proxy_pass:v("s_ppass")});muat();}
+ proxy_pass:v("s_ppass")});
+ if(j._status>=200&&j._status<300)hapusDirty("s_");muat();}
 async function exportAkun(){
  const j=await api("/api/export",{});
  if(!j.data)return;
@@ -379,7 +395,7 @@ async function importAkun(){
   const pw=($("b_pass")&&$("b_pass").value)||importPass||"";
   const j=await api("/api/import",{data_b64:btoa(bin),filename:f.name,
    backup_password:pw});
-  if(j._status>=200&&j._status<300){importFile=null;importPass="";
+  if(j._status>=200&&j._status<300){importFile=null;importPass="";delete dirtyInputs.b_pass;
    setImportStatus("\u2705 "+(j.pesan||"Import selesai."));}
   else setImportStatus("\u274c Import GAGAL: "+(j.pesan||("HTTP "+j._status)));
  }catch(e){setImportStatus("\u274c Import GAGAL: "+e.message);}
@@ -387,6 +403,8 @@ async function importAkun(){
  const el=$("b_status");if(el)el.textContent=importStatus;}
 function gambar(){
  if(!data||!data.stats)return;
+ const aktif=document.activeElement;
+ const fokus=aktif&&aktif.id?{id:aktif.id,awal:aktif.selectionStart,akhir:aktif.selectionEnd}:null;
  const st=data.stats;
  const sis=$("sistem");
  sis.textContent=st.running?"Sistem berjalan":"Sistem berhenti";
@@ -418,6 +436,7 @@ function gambar(){
   tab==="suspend"?daftarAkun("suspend"):
   tab==="dompet"?tabDompet():tab==="wd"?tabWD():tab==="riwayat"?tabRiwayat():
   tab==="biaya"?tabBiaya():tabSetting();
+ pulihkanDirty(fokus);
 }
 muat();setInterval(()=>{if(!document.hidden&&!(tab==="setting"&&(importFile||importBusy)))muat();},5000);
 </script></body></html>"""
