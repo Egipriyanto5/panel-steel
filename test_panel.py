@@ -1078,6 +1078,70 @@ def test_fix_egi_proxy_dan_pacing():
         and "dummy-pass" not in dash)
 
 
+def test_stagger_countdown_wake():
+    e, store = buat_engine()
+    a = e.add_account("akun_stagger", '[{"name":"token","value":"t"},'
+                      '{"name":"kd","value":"k"}]', "123%3Adummy")
+    a["account_id"] = 1
+    # Worker stagger 2 detik: wake_at terisi, lalu bangun & ambil tugas
+    ambil = {"n": 0}
+    def fetch_kosong(akun, larang):
+        ambil["n"] += 1
+        return []
+    e.pr.fetch_tasks = fetch_kosong
+    store.settings["jeda_cek_kosong_detik"] = 60
+    t0 = time.time()
+    e.start("akun_stagger", delay=2)
+    time.sleep(0.3)
+    st = e.public_status()["accounts"][0]
+    cek("stagger countdown wake_at live, bukan teks statis",
+        st["status"] == "stagger" and st["wake_at"] > time.time()
+        and 0 < st["wake_sisa_detik"] <= 2
+        and "mulai dalam" not in st["info"])
+    batas = time.time() + 5
+    while ambil["n"] == 0 and time.time() < batas:
+        time.sleep(0.1)
+    cek("worker bangun sesudah stagger 2 detik, ambil tugas",
+        ambil["n"] >= 1 and time.time() - t0 < 5)
+    st = e.public_status()["accounts"][0]
+    cek("status stagger basi dibersihkan sesudah bangun",
+        st["status"] != "stagger")
+    e.stop("akun_stagger")
+    # GET daftar tugas bebas antre pacing, POST tetap kena gap
+    e2, store2 = buat_engine()
+    store2.settings["pacing_global_detik"] = 5
+    e2._pace_next = time.time() + 30
+    t0 = time.time()
+    e2._pace_global({"nama": "a"}, kind="get")
+    cek("GET tugas tidak antre pacing menit-menitan",
+        time.time() - t0 < 0.5)
+    # Antre pacing tanpa reservasi hantu: 5 penunggu POST bersamaan
+    # tidak memesan slot 5x gap ke masa depan.
+    e3, store3 = buat_engine()
+    store3.settings["pacing_global_detik"] = 1
+    e3._pace_global({"nama": "pertama"})
+    hasil = []
+    def antre(nama):
+        e3._pace_global({"nama": nama})
+        hasil.append(nama)
+    ths = [threading.Thread(target=antre, args=(f"akun{i}",),
+                            daemon=True) for i in range(5)]
+    for th in ths:
+        th.start()
+    time.sleep(0.3)
+    cek("pacing tanpa reservasi slot hantu jauh",
+        e3._pace_next - time.time() <= 1.1)
+    for th in ths:
+        th.join(10)
+    cek("semua antre pacing akhirnya bangun", len(hasil) == 5)
+    # Dashboard countdown tick 1 detik tanpa rerender
+    dash = (pathlib.Path(__file__).parent / "dashboard.py").read_text()
+    cek("dashboard countdown live data-wake",
+        "data-wake" in dash and "sisaDetik" in dash
+        and "bangun, lanjut" in dash)
+
+
+
 if __name__ == "__main__":
     test_retry_sebelum_klik()
     test_timeout_habis()
@@ -1105,4 +1169,5 @@ if __name__ == "__main__":
     test_pending_penuh_cap_lanjut()
     test_log_profile_backoff_gone_bukti()
     test_fix_egi_proxy_dan_pacing()
+    test_stagger_countdown_wake()
     print(f"\n{LULUS} test lulus, 0 gagal.")

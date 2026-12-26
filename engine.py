@@ -1099,7 +1099,10 @@ class PrClient:
 
     def _get(self, a, path, referer="/tasks"):
         if self.pacing is not None:
-            self.pacing(a)
+            # GET daftar tugas tidak antre pacing (22 akun x s.d. 18
+            # request @1 dtk global = antre menit-menitan, status
+            # stagger terlihat stuck). Backoff tetap dicek.
+            self.pacing(a, kind="get")
         r = requests.get(self.base + path,
                          headers=self._headers(a, referer),
                          timeout=self.timeout)
@@ -1110,7 +1113,7 @@ class PrClient:
 
     def _post(self, a, path, body=None, referer="/tasks"):
         if self.pacing is not None:
-            self.pacing(a)
+            self.pacing(a, kind="post")
         r = requests.post(self.base + path,
                           headers=self._headers(a, referer),
                           json=body or {}, timeout=self.timeout)
@@ -1780,14 +1783,32 @@ class Engine:
         return {"status": "error", "message": msg}
 
     # ----- worker -----
-    def _set_status(self, nama, status, info="", target="-"):
+    def _set_status(self, nama, status, info="", target="-",
+                    wake_at=0):
         with self.lock:
             self.status[nama] = {"status": status,
                                  "info": str(info)[:200],
-                                 "target": target, "time": time.time()}
+                                 "target": target, "time": time.time(),
+                                 "wake_at": float(wake_at or 0)}
 
     def _sleep(self, detik, stop):
         return not stop.wait(max(0, detik))
+
+    def _sleep_countdown(self, nama, status, info, detik, stop,
+                         target="-"):
+        """Tidur dengan wake_at: dashboard hitung mundur live dari
+        wake_at, bukan teks statis "mulai dalam 2 detik" yang tidak
+        pernah berubah. Bangun tepat waktu / langsung saat STOP."""
+        detik = max(0, float(detik or 0))
+        self._set_status(nama, status, info, target,
+                         wake_at=time.time() + detik)
+        ok = self._sleep(detik, stop)
+        if ok:
+            # Bersihkan teks countdown basi begitu bangun, walau
+            # langkah berikutnya (fetch/proxy) lama.
+            self._set_status(nama, "jalan", "bangun, lanjut cek tugas",
+                             target)
+        return ok
 
     def _terlarang(self, a):
         # Hanya blokir berjangka + pending aktif + inflight + tugas
@@ -1908,9 +1929,9 @@ class Engine:
         nama = a["nama"]
         try:
             if delay:
-                self._set_status(nama, "stagger",
-                                 f"mulai dalam {int(delay)} detik")
-                if not self._sleep(delay, stop):
+                if not self._sleep_countdown(
+                        nama, "stagger", "mulai sesudah stagger",
+                        delay, stop):
                     return
             while not stop.is_set():
                 s = self.store.settings
@@ -1924,17 +1945,19 @@ class Engine:
                                      a.get("feedback_info") or "")
                     if not s.get("lanjut_otomatis"):
                         break
-                    if not self._sleep(min(60, a["feedback_until"] - now),
-                                       stop):
+                    if not self._sleep_countdown(
+                            nama, "FEEDBACK",
+                            a.get("feedback_info") or "",
+                            min(60, a["feedback_until"] - now), stop):
                         break
                     continue
                 if a.get("feedback_until"):
                     # cooldown habis: jeda tambahan lalu lanjut
                     jeda_lanjut = int(s.get("jeda_lanjut_detik") or 0)
                     if jeda_lanjut:
-                        self._set_status(nama, "istirahat",
-                                         f"jeda lanjut {jeda_lanjut} detik")
-                        if not self._sleep(jeda_lanjut, stop):
+                        if not self._sleep_countdown(
+                                nama, "istirahat", "jeda lanjut",
+                                jeda_lanjut, stop):
                             break
                     a["feedback_until"] = 0
                     a["feedback_info"] = ""
@@ -1942,9 +1965,9 @@ class Engine:
                     self.store.log(f"[{nama}] istirahat selesai, lanjut "
                                    "otomatis.", "sistem", nama)
                 if (a.get("rest_until") or 0) > now:
-                    self._set_status(nama, "istirahat",
-                                     a.get("rest_info") or "")
-                    if not self._sleep(min(60, a["rest_until"] - now), stop):
+                    if not self._sleep_countdown(
+                            nama, "istirahat", a.get("rest_info") or "",
+                            min(60, a["rest_until"] - now), stop):
                         break
                     continue
                 if a.get("sesi_mati"):
@@ -1953,9 +1976,10 @@ class Engine:
                 state, tunggu = cap_wait(a.get("history"), now,
                                          s["max_jam"], s["max_hari"])
                 if state != "ok":
-                    self._set_status(nama, f"cap {state}",
-                                     f"{s['max_jam']}/jam {s['max_hari']}/hari penuh")
-                    if not self._sleep(min(300, tunggu), stop):
+                    if not self._sleep_countdown(
+                            nama, f"cap {state}",
+                            f"{s['max_jam']}/jam {s['max_hari']}/hari penuh",
+                            min(300, tunggu), stop):
                         break
                     continue
                 jeda = max(jeda_wait(a.get("last_action") or 0, now,
@@ -1963,16 +1987,18 @@ class Engine:
                            jeda_wait(a.get("last_action") or 0, now,
                                      int(s.get("jeda_aman_detik") or 0) / 60))
                 if jeda > 0:
-                    self._set_status(
-                        nama, "jeda",
-                        f"jeda {s['jeda_menit']} menit / aman "
-                        f"{s.get('jeda_aman_detik')} detik")
-                    if not self._sleep(min(60, jeda), stop):
+                    if not self._sleep_countdown(
+                            nama, "jeda",
+                            f"jeda {s['jeda_menit']} menit / aman "
+                            f"{s.get('jeda_aman_detik')} detik",
+                            min(60, jeda), stop):
                         break
                     continue
                 if not self._satu_tugas(a, stop):
                     kosong = int(s.get("jeda_cek_kosong_detik") or 60)
-                    if not self._sleep(kosong, stop):
+                    if not self._sleep_countdown(
+                            nama, "nunggu", "cek tugas lagi",
+                            kosong, stop):
                         break
         finally:
             with self.lock:
@@ -2072,16 +2098,23 @@ class Engine:
         return dilakukan
 
     # ----- pacing global + circuit breaker + proxy health -----
-    def _pace_global(self, a=None):
-        """Gerbang global request pr.social (fetch + start + check).
+    def _pace_global(self, a=None, kind="post"):
+        """Gerbang global request pr.social.
 
-        Satu slot per pacing_global_detik untuk SEMUA akun, dan
-        backoff/circuit dicek sebelum TIAP request, bukan cuma di
-        awal ronde. Dipanggil PrClient sebelum tiap _get/_post."""
+        Backoff/circuit dicek sebelum TIAP request. Gap pacing hanya
+        untuk POST (start/api-check): GET daftar tugas bebas gap,
+        kalau tidak 22 akun antre 1 request/detik global dan terlihat
+        stuck di stagger. Tanpa reservasi slot masa depan: dulu tiap
+        request memesan slot +1 dtk tanpa batas, antrean hantu
+        menit-menitan tetap menghalangi worker baru walau yang lama
+        sudah STOP. Sekarang hanya satu slot berikutnya yang dijaga;
+        penunggu bangun, coba lagi, status countdown live."""
         nama = (a or {}).get("nama") or ""
         stop = self._pace_stop.get(threading.get_ident())
         if stop is not None and not self._start_backoff_wait(nama, stop):
             raise Exception("stop saat pacing global")
+        if kind == "get":
+            return True
         try:
             v = self.store.settings.get("pacing_global_detik")
             gap = max(0, min(30, int(1 if v is None else v)))
@@ -2089,18 +2122,25 @@ class Engine:
             gap = 1
         if gap <= 0:
             return True     # pacing mati; backoff di atas tetap jalan
-        with self._pace_lock:
-            now = time.time()
-            mulai = max(now, self._pace_next)
-            self._pace_next = mulai + gap
-            tunggu = mulai - now
-        if tunggu > 0:
+        geser = (sum(nama.encode()) % 20) / 100.0  # anti bangun serempak
+        while True:
+            if stop is not None and stop.is_set():
+                raise Exception("stop saat pacing global")
+            with self._pace_lock:
+                now = time.time()
+                if now >= self._pace_next:
+                    self._pace_next = now + gap
+                    return True
+                tunggu = self._pace_next - now
+            if nama:
+                self._set_status(nama, "antre pr.social",
+                                 "antre pacing start tugas",
+                                 wake_at=time.time() + tunggu)
             if stop is not None:
-                if not self._sleep(tunggu, stop):
+                if not self._sleep(min(tunggu, 0.5) + geser, stop):
                     raise Exception("stop saat pacing global")
             else:
-                time.sleep(tunggu)
-        return True
+                time.sleep(min(tunggu, 0.5) + geser)
 
     def _catat_start_error(self, nama, sebab=""):
         """Circuit breaker: error start beruntun -> pause global."""
@@ -2219,9 +2259,9 @@ class Engine:
         if sisa <= 0:
             return True
         geser = (sum(nama.encode()) % 61)
-        self._set_status(nama, "backoff pr.social",
-                         f"jeda global, tunggu {int(sisa)} detik")
-        return self._sleep(sisa + geser, stop)
+        return self._sleep_countdown(
+            nama, "backoff pr.social", "jeda global pr.social",
+            sisa + geser, stop)
 
     def _catat_start_rate_limit(self, nama):
         now = time.time()
@@ -2272,6 +2312,7 @@ class Engine:
     def _satu_tugas_isi(self, a, stop):
         import steel_browser
         nama = a["nama"]
+        self._set_status(nama, "cek proxy", "cek proxy sebelum ambil tugas")
         # Proxy wajib + sehat sebelum claim: gagal = jeda akun,
         # tugas tidak di-claim, Steel session tidak dibuat.
         if not self._proxy_sehat(a):
@@ -2287,6 +2328,8 @@ class Engine:
         for ronde in range(3):
             if not self._start_backoff_wait(nama, stop):
                 return True
+            self._set_status(nama, "ambil tugas",
+                             "ambil daftar tugas pr.social")
             try:
                 if not a.get("account_id"):
                     self.pr.fetch_profile(a)
@@ -2374,9 +2417,10 @@ class Engine:
                             continue
                         if kode == "COOLDOWN":
                             tunggu = parse_cooldown_wait(r)
-                            self._set_status(nama, "cooldown pr.social",
-                                             f"tunggu {tunggu}s")
-                            self._sleep(tunggu, stop)
+                            self._sleep_countdown(
+                                nama, "cooldown pr.social",
+                                "cooldown dari pr.social", tunggu, stop,
+                                target)
                             return True
                         # Kode lain: blokir tugas ini saja, lanjut lain.
                         block_task(a, tid, BLOCK_PENUH_DETIK)
@@ -2406,10 +2450,10 @@ class Engine:
                     tahan = int(self.store.settings.get(
                         "tahan_tugas_detik") or 0)
                     if tahan:
-                        self._set_status(
-                            nama, "tahan tugas",
-                            f"tahan {tahan} detik sebelum aksi", target)
-                        if not self._sleep(tahan, stop):
+                        if not self._sleep_countdown(
+                                nama, "tahan tugas",
+                                "tahan sebelum aksi Steel", tahan, stop,
+                                target):
                             clear_pending_lama(a)
                             self.store.save()
                             return True
@@ -2612,6 +2656,9 @@ class Engine:
                 "info": rt.get("info") or a.get("feedback_info")
                         or a.get("suspend_info") or "",
                 "target": rt.get("target") or "-",
+                "wake_at": float(rt.get("wake_at") or 0),
+                "wake_sisa_detik": max(
+                    0, int(float(rt.get("wake_at") or 0) - now)),
                 "balance": a.get("balance"),
                 "approved": a.get("approved"),
                 "siap_wd": bool((a.get("balance") or 0) > 0.10),

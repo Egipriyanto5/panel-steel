@@ -112,6 +112,9 @@ async function aksi(a,nama){const j=await api("/api/aksi",{aksi:a,nama:nama||""}
 function stopSemua(){if(confirm("Stop semua akun yang jalan?"))aksi("stop_all");}
 function sisa(ts){if(!ts)return"";let d=Math.max(0,ts-Date.now()/1000);
  return " ("+Math.floor(d/3600)+"j "+Math.floor(d%3600/60)+"m lagi)";}
+function sisaDetik(ts){if(!ts)return"";let d=Math.ceil(ts-Date.now()/1000);
+ if(d<=0)return" (bangun, lanjut...)";
+ return " ("+(d>=60?Math.floor(d/60)+"m "+(d%60)+"d":d+"d")+" lagi)";}
 function kelasSt(a){const s=String(a.status).toLowerCase();
  if(a.tab!=="akun"||s==="macet"||s==="sesi mati")return"bad";
  if(s.includes("jeda")||s.includes("nunggu")||s.includes("cooldown"))return"warn";
@@ -132,7 +135,7 @@ function kartu(a){
  <div class="box"><div class="k">Kuota</div><b>${a.kuota===null||a.kuota===undefined?"mati":a.kuota}</b></div></div>
  ${a.rest_sisa_detik?`<div class="warn">Istirahat sisa ${Math.floor(a.rest_sisa_detik/3600)}j ${Math.floor(a.rest_sisa_detik%3600/60)}m</div>`:""}
  <div class="kecil" style="margin-top:8px">Profile Steel ${a.profile_set?"tersimpan":"belum"} · proxy ${a.proxy_gagal?'<b style="color:var(--red)">PROXY GAGAL</b>':a.proxy_cek_ok?("OK"+(a.proxy_ip?" exit "+esc(a.proxy_ip):"")):a.proxy_on?"nyala (sticky, belum dicek)":"MATI — wajib nyala"}${a.proxy_cek_time?" · cek "+new Date(a.proxy_cek_time*1000).toLocaleString("id-ID"):""}${a.proxy_cek_error?" · "+esc(a.proxy_cek_error):""} · sesi Steel ${a.steel_sessions} · credits ${a.steel_credits}${a.steel_last_session_id?` · <a href="https://app.steel.dev/sessions/${encodeURIComponent(a.steel_last_session_id)}" target="_blank" rel="noopener">🎬 Bukti session terakhir</a>`:""}</div>
- ${a.info?`<div class="warn">! ${esc(a.info)}${sisa(a.feedback_until||a.rest_until)}</div>`:""}
+ ${a.info?`<div class="warn">! ${esc(a.info)}${a.wake_at&&a.wake_at>Date.now()/1000?`<span data-wake="${a.wake_at}">${sisaDetik(a.wake_at)}</span>`:sisa(a.feedback_until||a.rest_until)}</div>`:""}
  ${a.pending_uncertain?`<div class="warn">! Klik-uncertain lama: tugas diblokir, akun lanjut tugas lain.</div>`:""}
  <div class="acts">${a.running
   ?`<button class="stop" onclick="aksi('stop','${esc(a.nama)}')">STOP</button>`
@@ -254,7 +257,7 @@ function tabSetting(){
  ${sel("s_jenis","Jenis tugas IG",s.jenis_tugas,[["semua","Semua (Follow + Like)"],["follow","Hanya Follow"],["like","Hanya Like"]])}
  ${num("s_paralel","Paralel akun (1-50, bawaan 50)",s.paralel,1,50)}
  ${num("s_stagger","Stagger antar akun saat Jalankan Semua (detik, bawaan 2)",s.stagger_detik,0,120)}
- ${num("s_pacing","Pacing global fetch+start pr.social (detik antar request, bawaan 1; 0=mati)",s.pacing_global_detik,0,30)}
+ ${num("s_pacing","Pacing global start pr.social (detik antar start, bawaan 1; 0=mati)",s.pacing_global_detik,0,30)}
  ${num("s_jam","Cap per jam (maks 10)",s.max_jam,1,10)}
  ${num("s_hari","Cap per 24 jam (maks 240)",s.max_hari,1,240)}
  ${num("s_jeda","Jeda antar aksi (menit)",s.jeda_menit,0,1440)}
@@ -457,6 +460,9 @@ function gambar(paksa){
  pulihkanDirty(fokus);
 }
 muat(true);setInterval(()=>{if(!document.hidden)muat();},5000);
+// Countdown live tiap 1 detik TANPA rerender (input tidak glitch):
+setInterval(()=>{document.querySelectorAll("[data-wake]").forEach(el=>{
+ el.textContent=sisaDetik(parseFloat(el.dataset.wake));});},1000);
 </script></body></html>"""
 
 LOGIN_HTML = """<!doctype html><html lang="id"><head><meta charset="utf-8">
