@@ -1,8 +1,20 @@
+# Panel Steel via Docker Compose.
+# Fail-closed: PANEL_STEEL_BASE_IMAGE wajib digest terverifikasi dan
+# PANEL_INSTANCE_ID wajib ada (installer mengisi keduanya; manual
+# compose tanpa itu gagal eksplisit, bukan jalan diam-diam).
+# Dependency tanpa hash-lock hanya dengan
+# PANEL_STEEL_ALLOW_UNHASHED_DEPS=1 (sadar risiko, lihat README).
 services:
   panel-steel:
-    build: .
+    build:
+      context: .
+      args:
+        BASE_IMAGE: "${PANEL_STEEL_BASE_IMAGE:?PANEL_STEEL_BASE_IMAGE wajib diisi digest terverifikasi, mis. python:3.12.7-slim-bookworm@sha256:<digest>}"
+        ALLOW_UNHASHED_DEPS: "${PANEL_STEEL_ALLOW_UNHASHED_DEPS:-0}"
+    image: "${PANEL_STEEL_IMAGE:-panel-steel:local}"
     container_name: panel-steel
     restart: unless-stopped
+    init: true
     user: "10001:10001"
     read_only: true
     tmpfs:
@@ -13,27 +25,42 @@ services:
       - no-new-privileges:true
     pids_limit: 256
     stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     env_file: .env
     environment:
       DASHBOARD_BIND: "0.0.0.0"  # di dalam container saja; publish host di bawah
       PANEL_DATA_DIR: "/app/data"
       # Lock akun di volume bersama, BUKAN tmpfs /tmp (terisolasi).
       # Panel lama hanya ikut kalau PANEL_LOCK_DIR host sama persis
-      # + folder bisa ditulis user panel lama dan uid 10001.
+      # dan uid prosesnya bisa menulis folder yang sama.
       PANEL_LOCK_DIR: "/app/account-locks"
+      PANEL_INSTANCE_ID: "${PANEL_INSTANCE_ID:?PANEL_INSTANCE_ID wajib ada di .env (jalankan installer atau buat nilai acak 16-64 karakter)}"
     volumes:
-      # Data dir host bisa dipindah: PANEL_DATA_DIR=/path/absolut di .env
-      # (installer membuat + mengamankannya; uid 10001 harus bisa menulis).
-      - "${PANEL_DATA_DIR:-./data}:/app/data"
-      - "${PANEL_LOCK_DIR:-./account-locks}:/app/account-locks"
+      # Installer menulis path absolut terverifikasi ke .env dan
+      # meng-chown ke uid 10001 (gagal chown = installer berhenti).
+      # Manual: PANEL_DATA_DIR/PANEL_LOCK_DIR absolut, milik 10001, 700.
+      - type: bind
+        source: "${PANEL_DATA_DIR:-./data}"
+        target: /app/data
+      - type: bind
+        source: "${PANEL_LOCK_DIR:-./account-locks}"
+        target: /app/account-locks
     ports:
-      # Host default localhost. DASHBOARD_BIND di .env TIDAK membuka host;
-      # membuka publik harus eksplisit: PANEL_HOST_BIND=0.0.0.0 (HTTP polos!).
-      - "${PANEL_HOST_BIND:-127.0.0.1}:${DASHBOARD_PORT:-18082}:${DASHBOARD_PORT:-18082}"
+      # Host default localhost. DASHBOARD_BIND di .env TIDAK membuka
+      # host; membuka publik harus eksplisit PANEL_HOST_BIND=0.0.0.0
+      # (HTTP polos!). Long syntax: host_ip IPv6 tanpa kurung siku.
+      - target: "${DASHBOARD_PORT:-18082}"
+        published: "${DASHBOARD_PORT:-18082}"
+        host_ip: "${PANEL_HOST_BIND:-127.0.0.1}"
+        protocol: tcp
     healthcheck:
-      # Identitas instance: /healthz harus mengaku panel-steel +
-      # instance hash dari PANEL_INSTANCE_ID .env ini.
-      test: ["CMD", "python3", "-c", "import hashlib,json,os,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('DASHBOARD_PORT','18082')+'/healthz',timeout=4)); assert d.get('app')=='panel-steel' and d.get('ok'); i=os.environ.get('PANEL_INSTANCE_ID',''); assert not i or d.get('instance')==hashlib.sha256(i.encode()).hexdigest()[:16]"]
+      # Identitas instance WAJIB: /healthz harus mengaku panel-steel
+      # + hash PANEL_INSTANCE_ID .env ini. Tanpa ID = tidak sehat.
+      test: ["CMD", "python3", "-c", "import hashlib,json,os,urllib.request; i=os.environ.get('PANEL_INSTANCE_ID',''); assert len(i)>=16; p=int(os.environ.get('DASHBOARD_PORT','18082')); assert 1<=p<=65535; d=json.load(urllib.request.urlopen('http://127.0.0.1:'+str(p)+'/healthz',timeout=4)); assert d.get('app')=='panel-steel' and d.get('ok') and d.get('instance')==hashlib.sha256(i.encode()).hexdigest()[:16]"]
       interval: 30s
       timeout: 5s
       start_period: 10s

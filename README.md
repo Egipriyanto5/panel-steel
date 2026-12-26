@@ -28,46 +28,77 @@ Aturan main sama seperti Panel Tugas:
 
 ## Cara pasang di VPS
 
+Prasyarat: Ubuntu/Debian, `python3` (validasi installer), dan Docker
++ Compose **atau** systemd. Installer memilih Docker otomatis bila
+daemon siap; paksa mode dengan `PANEL_STEEL_MODE=docker|systemd`.
+
 1. Upload `panel-steel.zip` ke VPS, extract, masuk foldernya:
    ```bash
    unzip panel-steel.zip && cd panel-steel
    ```
-2. Jalankan installer (1 blok, langsung tempel):
+2. Jalankan installer. **Dependency fail-closed:** selama
+   `requirements.lock` ber-hash belum disediakan dan (untuk Docker)
+   digest base image belum diverifikasi, installer berhenti kecuali
+   operator eksplisit sadar risiko. Perintah yang jalan hari ini:
    ```bash
-   bash install.sh
+   PANEL_STEEL_ALLOW_UNHASHED_DEPS=1 PANEL_STEEL_ALLOW_UNDIGESTED_BASE=1 bash install.sh
    ```
+   (`PANEL_STEEL_ALLOW_UNDIGESTED_BASE=1` hanya relevan mode Docker.)
+   Jalur aman penuh begitu artefaknya ada:
+   ```bash
+   PANEL_STEEL_BASE_IMAGE=python:3.12.7-slim-bookworm@sha256:<digest-terverifikasi> bash install.sh
+   ```
+   dengan `requirements.lock` terverifikasi di folder sumber.
+   Hash/digest tidak pernah dikarang installer. Format
+   `requirements.lock` yang diterima sengaja sempit: tiap baris
+   `nama==versi --hash=sha256:<64-hex>` (tanpa index/option/marker
+   lain), versi lock sama persis dengan `requirements.txt`.
 3. Installer minta kamu **buat password dashboard** (input
-   tersembunyi, minimal 12 karakter). Tidak ada password bawaan.
+   tersembunyi, 12-128 karakter huruf/angka/`-_ .`). Tidak ada
+   password bawaan. Password lama dipertahankan saat update.
 4. Dashboard default **hanya bind 127.0.0.1** (localhost VPS), contoh
    `http://127.0.0.1:18082`. Dari HP/laptop akses lewat SSH tunnel /
-   Tailscale / HTTPS reverse proxy. Installer mengecek dashboard
-   benar-benar menjawab (healthcheck) sebelum bilang berhasil.
-   Membuka port 18082 ke publik = HTTP tidak terenkripsi (password +
-   cookie bisa disadap); itu pilihan eksplisit, bukan default:
-   `DASHBOARD_BIND=0.0.0.0` (systemd) atau `PANEL_HOST_BIND=0.0.0.0`
-   (Docker publish host).
+   Tailscale / HTTPS reverse proxy. Membuka ke publik = HTTP tidak
+   terenkripsi dan harus eksplisit: `DASHBOARD_BIND=0.0.0.0`
+   (systemd) atau `PANEL_HOST_BIND=0.0.0.0` (Docker publish host).
+   `DASHBOARD_TRUST_PROXY=1` dengan bind publik ditolak installer
+   kecuali akses langsung terbukti tertutup firewall +
+   `PANEL_STEEL_ALLOW_TRUST_PROXY_PUBLIC=1`.
 
-Docker dipakai otomatis kalau ada; kalau tidak, venv + systemd.
-Jalankan `bash install.sh` lagi untuk update — `data/` dan `.env`
-tidak dihapus.
+Jalankan `bash install.sh` lagi untuk update. Update transaksional:
+validasi `.env`/data/source, build Docker atau download+uji pip venv
+dilakukan **sebelum** proses lama distop; stop wajib terbukti mati
+(unit/container dengan cwd/label kosong = berhenti, fail-closed);
+backup program/`.env`/unit/state wajib terverifikasi; file dipasang
+via rename dari staging; gagal build/pip/start/healthcheck =
+rollback program, `.env`, unit/container, dan venv, lalu instance
+lama distart + healthcheck identitasnya dibuktikan lagi. Backup
+hanya dipertahankan (dan path-nya dilaporkan) kalau rollback
+sendiri gagal — isinya rahasia, jangan kirim ke siapa pun.
 
-**Batasan installer (jujur):** download dari GitHub wajib pin
-commit yang sudah diaudit:
-`PANEL_STEEL_COMMIT=<sha-40-hex> bash install.sh` (HEAD
-diverifikasi; tarball tanpa git ditolak karena pin tidak bisa
-dibuktikan). Branch `main` terbaru hanya kalau eksplisit
-`PANEL_STEEL_ALLOW_UNPINNED=1`. Install dari zip/git lokal tidak
-download. Base image Docker dipin versi, belum digest (digest
-tidak dikarang; pin lewat `--build-arg BASE_IMAGE=...@sha256:...`
-sesudah verifikasi registry).
-Dependency: versi langsung dipin di `requirements.txt`, tapi belum
-ada hash-lock (`requirements.lock`) — kalau file itu ditambahkan,
-installer + Dockerfile otomatis pakai `pip --require-hashes`.
-Docker jalan sebagai user non-root (10001), compose publish host
-default 127.0.0.1 + read-only + cap_drop ALL + healthcheck.
-Systemd jalan sebagai user yang menjalankan installer (bukan root
-bila installer dijalankan user biasa; kalau installer dijalankan
-sebagai root murni, service ikut root dan installer memperingatkan).
+**`.env` dan path:** `.env` existing dinormalkan ke allowlist
+(password, port 1-65535, bind/host-bind IP literal, trust-proxy,
+cookie-secure, data/lock, instance ID, stagger); kunci lain
+dibuang, duplikat/quote/CRLF ditolak. Adopsi `.env` dari folder
+zip/home lama lebih ketat: hanya password/port/cookie-secure/
+stagger yang ikut — bind publik, trust-proxy, data/lock, dan
+instance ID lama **tidak** ikut. Data/lock menolak `/`, folder
+sistem, home bersama/root bersama, symlink final, dan folder
+existing yang bukan data/lock panel terverifikasi; chown rekursif
+hanya sesudah terbukti, dan gagal chown/chmod/tulis = update batal
++ rollback. Healthcheck wajib membuktikan `PANEL_INSTANCE_ID`
+instance ini (Docker/compose/systemd), termasuk URL IPv6 berkurung.
+
+**Download/git:** download GitHub wajib pin commit diaudit
+`PANEL_STEEL_COMMIT=<sha-40-hex>` (HEAD diverifikasi; branch main
+hanya `PANEL_STEEL_ALLOW_UNPINNED=1`). Sumber/target git dirty
+ditolak kecuali `PANEL_STEEL_ALLOW_DIRTY=1`. Target direktori
+berisi file bukan panel atau symlink ditolak, tidak ditimpa.
+Docker jalan uid 10001 + read-only + cap_drop ALL; systemd jalan
+sebagai user penginstall (root hanya bila installer root murni +
+peringatan), unit digenerate installer (file `panel-steel.service`
+di repo adalah template sengaja tidak valid, jangan disalin manual)
+dengan `BindPaths` data+lock dan escaping path systemd.
 
 ## ⭐ Langkah isi API key Steel (wajib, sekali saja)
 
@@ -432,3 +463,33 @@ X-Forwarded-For hanya dari proxy tepercaya (bind loopback /
 `DASHBOARD_TRUST_PROXY=1`), cap global 100 gagal/15 menit.
 Dependency jujur: versi langsung dipin, transitif belum ter-hash
 (`requirements.lock` belum ada), base image belum digest.
+
+## Patch installer sesudah 08:08 (menggantikan catatan dependency lama)
+Installer sekarang fail-closed: tanpa `requirements.lock` ber-hash
+wajib `PANEL_STEEL_ALLOW_UNHASHED_DEPS=1`, dan Docker tanpa digest
+base image terverifikasi wajib `PANEL_STEEL_ALLOW_UNDIGESTED_BASE=1`
+atau `PANEL_STEEL_BASE_IMAGE=...@sha256:<digest>`. Adopsi `.env`
+allowlist (bind publik/trust-proxy/data/lock tidak ikut), guard
+path data/lock/target, stop terverifikasi (cwd/label kosong =
+berhenti), backup wajib + rollback program/unit/container/venv
+bila build/pip/health gagal, instance ID wajib di healthcheck,
+chown/writability fatal, dan template systemd sengaja tidak valid
+untuk salinan manual. Catatan audit 07:35-08:08 di atas adalah
+riwayat; bagian "Cara pasang" adalah perilaku berlaku.
+
+## Audit Yus 08:27 + merge patch Yus (engine/dashboard/steel/installer)
+Engine/dashboard: start/quiesce atomik lintas proses (fleet hanya
+dibuka start yang benar-benar spawn), WD akun terhapus/credential
+berubah tidak POST, `claim_confirmed` hanya dipercaya dengan
+fingerprint credential cocok (import selalu strip), safe-resolve
+eksplisit + guard tepat sebelum request/session, canary owner
+token + rotasi key kedua, CAS/lease heartbeat, save rollback,
+debit per request engine, tombstone masa depan/backup corrupt
+fail-closed, Feedback probe sanitize, schema/timestamp ketat,
+lock takeover hanya pid mati, pending/orphan tombstone lintas
+proses. Dashboard: XFF hanya peer proxy tepercaya + hop terakhir,
+lockout atomik 429, export hash-snapshot 409 bila disk stale,
+resolve wajib confirm+expected, rollback setting/Wallet, import
+schema/`rem` ketat. Patch Yus steel_browser/installer/Docker/
+systemd digabung apa adanya dari zip patch 08:08. Test gabungan
+121 OK lokal; belum live proof, canary tetap sesudah audit ulang.

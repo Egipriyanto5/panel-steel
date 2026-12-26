@@ -44,10 +44,29 @@ pra-IG (proxy_failed, engine boleh rotasi IP + ulangi 1x).
 Snapshot proxy/settings dibekukan (deepcopy) di awal _jalankan:
 perubahan setting live di tengah tugas tidak mengubah session
 yang sedang dibuat. Evaluate klasifikasi yang gagal BUKAN "ok".
+
+Kontrak hasil eksplisit di semua jalur: status/clicked/uncertain/
+session_id/profile_id/returned_profile_id/profile_bind_allowed/
+profile_requires_engine_cas/release_unknown/orphan_possible/
+steel_create_failed/ua_effective/ua_match/login_verified/
+egress_ip/egress_country/egress_verified/device_pin/fingerprint/
+fingerprint_pin/cost_usd (finite). profile_id HANYA profile
+expected yang returned-nya terverifikasi sama; profile baru
+(first-bind, expected kosong) hanya keluar sebagai
+returned_profile_id dengan profile_bind_allowed=False +
+profile_requires_engine_cas=True, supaya engine lama tidak
+auto-bind tanpa CAS atomik (cek slot kosong + tidak diklaim akun
+lain + simpan fingerprint pin, di bawah lock yang sama).
+Create 2xx malformed/non-JSON/websocket/session-id tidak valid =
+orphan_possible=release_unknown=True, steel_create_failed=False
+(tidak boleh rotasi/retry), cost orphan maksimum finite.
+Health/action "ok" hanya bila login_verified=ua_match=
+egress_verified=True.
 """
 import copy
 import hashlib
 import ipaddress
+import math
 import random
 import re
 import time
@@ -71,53 +90,235 @@ _STEEL_TIMEOUT_MS_MAKS = 300_000
 # ke atas. Bukan tebakan murah durasi lokal.
 _ORPHAN_COST_USD = 0.01
 _VIEWPORT = {"width": 412, "height": 915}
-# Device pin per akun: viewport/DPR deterministik dari nama akun
-# (stabil antar session/profile/key, beda antar akun supaya tidak
-# semua akun fingerprint-nya identik). Catatan jujur: akun lama
-# yang sebelumnya selalu 412x915 bisa berubah SEKALI ke device
-# pin-nya pada session pertama sesudah fix ini, lalu stabil.
-# Model/platformVersion client-hints tetap dari Steel (tidak
-# bisa dipin dari sini) dan dicatat di hasil; kalau engine nanti
-# menyimpan fingerprint_profiles per profile, pin itu yang menang
-# dan mismatch = stop (lihat _device_pin).
-_DEVICES = (
-    {"width": 412, "height": 915, "dpr": 2.625},
-    {"width": 393, "height": 873, "dpr": 2.75},
-    {"width": 412, "height": 892, "dpr": 2.625},
-    {"width": 360, "height": 800, "dpr": 3.0},
-    {"width": 393, "height": 851, "dpr": 2.75},
+# Fingerprint pin deterministik dari account/profile/UA: katalog
+# device+model+platformVersion yang koheren, dipilih hash
+# sha256(nama|profile-atau-key|ua_pin). Pin tersimpan engine
+# (fingerprint_profiles[<profile_id>|<key_id>] / fingerprint_pin)
+# menang; pin tersimpan rusak/tidak lengkap = None (fail-closed,
+# jangan diam-diam ganti). UA non-reduced (Android 13; SM-...)
+# memin model/platformVersion dari UA itu sendiri. Readback
+# client-hints wajib sama persis pin ini; Steel tidak bisa
+# dipaksa modelnya dari payload engine sekarang, jadi mismatch
+# = stop pra-IG sampai engine menyimpan pin hasil enrollment
+# terkontrol per profile (CAS bareng first-bind) atau Steel
+# mendukung pemilihan device. Itu disengaja fail-closed.
+_FINGERPRINT_CATALOG = (
+    {"model": "Pixel 8", "platform_version": "14.0.0",
+     "width": 412, "height": 915, "dpr": 2.625},
+    {"model": "Pixel 7", "platform_version": "13.0.0",
+     "width": 412, "height": 892, "dpr": 2.625},
+    {"model": "SM-S918B", "platform_version": "13.0.0",
+     "width": 393, "height": 873, "dpr": 2.75},
+    {"model": "SM-A546B", "platform_version": "13.0.0",
+     "width": 360, "height": 800, "dpr": 3.0},
+    {"model": "Pixel 6", "platform_version": "12.0.0",
+     "width": 393, "height": 851, "dpr": 2.75},
 )
+_DEVICES = tuple({k: e[k] for k in ("width", "height", "dpr")}
+                 for e in _FINGERPRINT_CATALOG)
+_ID_RE = re.compile(r"[A-Za-z0-9_-]{4,80}")
 
 
-def _device_pin(account):
-    """Device (viewport/DPR) yang dipin buat akun ini.
-    fingerprint_profiles[<key_id>] / device_pin akun (kalau engine
-    menyimpannya) menang; selain itu deterministik dari nama."""
+def _valid_steel_id(v):
+    return isinstance(v, str) and bool(_ID_RE.fullmatch(v))
+
+
+def _expected_profile(account):
+    """Profile yang benar-benar diminta steel_payload untuk key
+    aktif (replikasi ikatan key-nya): profile returned Steel wajib
+    sama dengan ini kalau tidak kosong."""
     a = account or {}
+    kid = a.get("_steel_key_id") or ""
+    profiles = a.get("steel_profiles") or {}
+    pid = profiles.get(kid) if kid and isinstance(profiles, dict) else ""
+    if not pid and kid and a.get("steel_profile_key_id") == kid:
+        pid = a.get("steel_profile_id")
+    return str(pid or "")
+
+
+def _profile_decision(expected, returned_raw):
+    """Keputusan bind profile, murni/testable. profile_id hanya
+    expected yang returned-nya sama persis (terverifikasi).
+    First-bind (expected kosong, returned valid): profile_id
+    kosong, bind tidak diizinkan dari sini, engine wajib CAS.
+    Mismatch/missing/invalid: fail-closed, tidak bind apa pun."""
+    expected_raw = str(expected or "")
+    returned = str(returned_raw or "") if _valid_steel_id(
+        str(returned_raw or "")) else ""
+    expected_valid = expected_raw if _valid_steel_id(expected_raw) else ""
+    verified = bool(expected_valid and returned == expected_valid)
+    first_bind = bool(not expected_raw and returned)
+    return {
+        "expected_profile_id": expected_valid,
+        "returned_profile_id": returned,
+        "profile_id": expected_valid if verified else "",
+        "profile_bind_allowed": verified,
+        "profile_requires_engine_cas": first_bind,
+        "profile_first_bind": first_bind,
+        "profile_mismatch": bool(expected_raw and returned and
+                                 not verified),
+        "profile_missing": not returned,
+    }
+
+
+def _stop_ok(source):
+    """Stop-check fail-closed: callable, dict akun berisi
+    _stop_check, atau None (tidak ada stop-check = boleh).
+    Exception dari stop-check = berhenti."""
+    fn = source.get("_stop_check") if isinstance(source, dict) else source
+    if fn is None:
+        return True
+    if not callable(fn):
+        return False
+    try:
+        return bool(fn())
+    except Exception:
+        return False
+
+
+def _sisa_ms(deadline, cap_ms=None):
+    """Sisa deadline total (ms), dibatasi cap bila diberikan.
+    deadline None = cap saja (default 10000) untuk pemanggil
+    unit/mock; jalur _jalankan selalu meneruskan deadline asli."""
+    if deadline is None:
+        return int(cap_ms) if cap_ms is not None else 10000
+    sisa = int((float(deadline) - time.time()) * 1000)
+    if cap_ms is not None:
+        sisa = min(sisa, int(cap_ms))
+    return max(0, sisa)
+
+
+def _deadline_ok(deadline, min_ms=1):
+    return deadline is None or _sisa_ms(deadline) >= int(min_ms)
+
+
+def _set_page_timeout(page, deadline, cap_ms=10000):
+    """Default timeout Playwright mengikuti sisa deadline total
+    sebelum evaluate/locator. False = deadline habis, operasi
+    tidak boleh dimulai. Catatan: page.evaluate sync tidak punya
+    parameter timeout sendiri; cek-sebelum + default timeout ini
+    yang membatasi, evaluate yang sudah hang tidak bisa diputus
+    dari thread yang sama (risiko sisa, lihat laporan)."""
+    if not _deadline_ok(deadline):
+        return False
+    try:
+        page.set_default_timeout(max(1, _sisa_ms(deadline, cap_ms)))
+    except Exception:
+        pass
+    return True
+
+
+def _finite_cost(v, default=0.0):
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return float(default)
+    if not math.isfinite(x):
+        return float(default)
+    return max(0.0, min(10000.0, x))
+
+
+def _device_valid(w, h, dpr):
+    return (320 <= w <= 480 and 640 <= h <= 1000 and h > w and
+            1.75 <= dpr <= 4.0)
+
+
+def _fingerprint_pin(account, settings=None, profile_id=""):
+    """Pin fingerprint lengkap deterministik account/profile/UA,
+    atau None bila pin tersimpan rusak/tidak lengkap."""
+    a = account or {}
+    try:
+        ua_pin = account_user_agent(a, settings or {})
+    except Exception:
+        ua_pin = ""
+    nama = str(a.get("nama") or "").strip().lower()
+    profile = str(profile_id or _expected_profile(a) or
+                  a.get("_steel_key_id") or "")
+    seed = f"{nama}|{profile}|{ua_pin}"
+    seed_hash = hashlib.sha256(seed.encode()).hexdigest()
+    base = _FINGERPRINT_CATALOG[int(seed_hash, 16) %
+                                len(_FINGERPRINT_CATALOG)]
+    model = base["model"]
+    platform_version = base["platform_version"]
+    width, height, dpr = base["width"], base["height"], base["dpr"]
+    architecture, bitness, sumber = "arm", "64", "katalog"
+    # UA non-reduced memin model + versi Android-nya sendiri.
+    m_android = re.search(r"Android\s+(\d+)(?:\.\d+)?\s*;\s*([^;)]+)",
+                          ua_pin)
+    if m_android:
+        android_pin = int(m_android.group(1))
+        model_pin = m_android.group(2).strip()
+        if model_pin and model_pin.upper() != "K":
+            model = model_pin
+            sumber = "ua"
+        if android_pin > 10:
+            platform_version = f"{android_pin}.0.0"
+            sumber = "ua"
+    # Pin tersimpan engine menang, wajib lengkap.
     kandidat = None
     fp = a.get("fingerprint_profiles")
     if isinstance(fp, dict):
-        kandidat = fp.get(a.get("_steel_key_id") or "")
-    if not isinstance(kandidat, dict):
-        kandidat = a.get("device_pin") if isinstance(
-            a.get("device_pin"), dict) else None
+        for kunci in (profile, a.get("_steel_key_id") or "",
+                      _expected_profile(a)):
+            if kunci and isinstance(fp.get(kunci), dict):
+                kandidat = fp[kunci]
+                break
+    if kandidat is None and isinstance(a.get("fingerprint_pin"), dict):
+        kandidat = a["fingerprint_pin"]
     if isinstance(kandidat, dict):
+        dev = kandidat.get("device") if isinstance(
+            kandidat.get("device"), dict) else kandidat
         try:
-            w = int(kandidat.get("width")); h = int(kandidat.get("height"))
-            dpr = float(kandidat.get("dpr"))
+            width = int(dev.get("width")); height = int(dev.get("height"))
+            dpr = float(dev.get("dpr"))
         except (TypeError, ValueError):
-            w = h = 0; dpr = 0.0
-        if 320 <= w <= 480 and 640 <= h <= 1000 and h > w and \
-                1.75 <= dpr <= 4.0:
-            return {"width": w, "height": h, "dpr": dpr, "sumber": "pin"}
-        # Pin tersimpan rusak: jangan diam-diam ganti device.
+            return None
+        model = str(kandidat.get("model") or "").strip()
+        platform_version = str(kandidat.get("platform_version") or
+                               kandidat.get("platformVersion") or "").strip()
+        architecture = str(kandidat.get("architecture") or "arm").strip().lower()
+        bitness = str(kandidat.get("bitness") or "64").strip()
+        sumber = "pin"
+        if not model or not platform_version:
+            return None
+    elif isinstance(a.get("device_pin"), dict):
+        # Legacy device_pin saja: device menang, model/pv katalog/UA.
+        dev = a["device_pin"]
+        try:
+            width = int(dev.get("width")); height = int(dev.get("height"))
+            dpr = float(dev.get("dpr"))
+        except (TypeError, ValueError):
+            return None
+        sumber = "pin"
+    if len(model) < 2 or model.upper() == "K":
         return None
-    nama = str(a.get("nama") or "").strip().lower()
-    if not nama:
-        return dict(_DEVICES[0], sumber="default")
-    idx = int(hashlib.sha256(("device:" + nama).encode()).hexdigest(), 16) \
-        % len(_DEVICES)
-    return dict(_DEVICES[idx], sumber="nama")
+    m_pv = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", platform_version)
+    if not m_pv or not (10 <= int(m_pv.group(1)) <= 20):
+        return None
+    if not _device_valid(width, height, dpr):
+        return None
+    if architecture not in ("arm", "arm64", "aarch64") or bitness != "64":
+        return None
+    m_chrome = re.search(r"Chrome/(\d+)", ua_pin)
+    return {
+        "model": model, "platform_version": platform_version,
+        "platform": "Android", "mobile": True,
+        "architecture": architecture, "bitness": bitness,
+        "width": width, "height": height, "dpr": dpr,
+        "device": {"width": width, "height": height, "dpr": dpr},
+        "ua_pin": ua_pin,
+        "chrome_major": m_chrome.group(1) if m_chrome else "",
+        "sumber": sumber, "seed_sha256": seed_hash,
+    }
+
+
+def _device_pin(account, settings=None, profile_id=""):
+    """Device (viewport/DPR) dari fingerprint pin akun ini."""
+    pin = _fingerprint_pin(account, settings, profile_id)
+    if pin is None:
+        return None
+    return {"width": pin["width"], "height": pin["height"],
+            "dpr": pin["dpr"], "sumber": pin["sumber"]}
 
 # Visible yang benar: rect > 0 + checkVisibility + rantai ancestor
 # display/visibility/opacity. offsetParent TIDAK dipakai: elemen
@@ -266,10 +467,28 @@ const txt = e => {
 
 
 class SteelError(Exception):
-    def __init__(self, pesan, status_code=0):
+    """Error create Steel dengan kontrak orphan eksplisit.
+    orphan_possible=True berarti session bisa sudah terbuat di
+    server tanpa bukti lengkap: release_unknown=True,
+    steel_create_failed=False (engine tidak boleh rotasi/retry).
+    session_id/returned_profile_id yang sempat terbaca valid
+    dibawa supaya _jalankan tetap mencoba release."""
+
+    def __init__(self, pesan, status_code=0, orphan_possible=False,
+                 release_unknown=False, steel_create_failed=True,
+                 session_id="", returned_profile_id="", stopped=False):
         super().__init__(pesan)
-        self.status_code = status_code
+        self.status_code = int(status_code or 0)
         self.key_error = classify_key_error(f"{status_code} {pesan}")
+        self.orphan_possible = bool(orphan_possible)
+        self.release_unknown = bool(release_unknown or orphan_possible)
+        self.steel_create_failed = bool(steel_create_failed) and \
+            not self.orphan_possible
+        self.session_id = session_id if _valid_steel_id(
+            str(session_id or "")) else ""
+        self.returned_profile_id = returned_profile_id if \
+            _valid_steel_id(str(returned_profile_id or "")) else ""
+        self.stopped = bool(stopped)
 
 
 def _credits(data):
@@ -280,13 +499,13 @@ def _credits(data):
         return None
     # Hanya field biaya eksplisit level atas / billing; jangan rekursi
     # ke angka acak. NaN/Infinity/negatif ditolak.
-    import math
-    for src in (data, data.get("billing") if isinstance(data.get("billing"),dict) else {}):
+    for src in (data, data.get("billing") if isinstance(data.get("billing"), dict) else {}):
         for k in ("creditsUsed", "credits_used", "costUsd", "cost_usd"):
             try:
                 if src.get(k) is not None:
-                    v=float(src[k])
-                    if math.isfinite(v) and 0<=v<10000: return v
+                    v = float(src[k])
+                    if math.isfinite(v) and 0 <= v < 10000:
+                        return v
             except (TypeError, ValueError):
                 pass
     return None
@@ -301,10 +520,55 @@ def _timeout_total(budget_s, maks_s):
     return (connect, max(0.5, total - connect))
 
 
-def create_session(api_key, account, settings, timeout=60):
-    if not api_key:
-        raise SteelError("API key Steel belum diisi di Setting")
-    payload = steel_payload(account, settings)
+def _websocket_valid(ws):
+    """(ok, session_id_dari_path): ws/wss + host, tanpa spasi/
+    kontrol. Path /sessions/<id> kalau ada wajib id valid."""
+    ws = str(ws or "")
+    if not ws or any(ord(c) <= 32 or ord(c) == 127 for c in ws):
+        return False, ""
+    try:
+        p = urlparse(ws)
+    except Exception:
+        return False, ""
+    if p.scheme not in ("ws", "wss") or not p.netloc or not p.hostname:
+        return False, ""
+    m = re.search(r"/sessions/([A-Za-z0-9_-]{4,80})(?:[/?#]|$)", ws)
+    return True, (m.group(1) if m else "")
+
+
+def create_session(api_key, account, settings, timeout=60,
+                   stop_check=None):
+    """POST create Steel. Kegagalan pra-POST (API key kosong,
+    stop, payload/snapshot tidak valid) BUKAN orphan. Sesudah
+    POST terkirim, respons ambigu apa pun (network, 408/5xx/3xx,
+    2xx malformed/non-JSON/websocket tidak valid/session id
+    tidak valid/beda websocket) = orphan_possible +
+    release_unknown, steel_create_failed=False, tanpa retry."""
+    if not str(api_key or "").strip():
+        raise SteelError("API key Steel belum diisi di Setting",
+                         steel_create_failed=False)
+    if not _stop_ok(stop_check):
+        raise SteelError("dihentikan tepat sebelum create session Steel",
+                         steel_create_failed=False, stopped=True)
+    try:
+        payload = steel_payload(account, settings)
+    except ProxyError:
+        raise
+    except Exception as e:
+        raise SteelError(
+            f"payload Steel tidak valid sebelum POST: {type(e).__name__}",
+            steel_create_failed=False) from None
+    # Payload wajib terikat snapshot akun ini: profile/UA/proxy
+    # tidak boleh menyimpang dari yang diminta akun beku.
+    expected = _expected_profile(account)
+    if str(payload.get("profileId") or "") != expected:
+        raise SteelError("payload Steel profileId beda profile snapshot, "
+                         "session tidak dibuat", steel_create_failed=False)
+    if payload.get("persistProfile") is not True or \
+            not str(payload.get("userAgent") or "") or \
+            not str(payload.get("proxyUrl") or ""):
+        raise SteelError("payload Steel tidak lengkap sebelum POST, "
+                         "session tidak dibuat", steel_create_failed=False)
     # Cap timeout session di sisi browser (orphan maksimum 5 mnt),
     # apa pun yang payload engine minta.
     try:
@@ -313,25 +577,76 @@ def create_session(api_key, account, settings, timeout=60):
                                  _STEEL_TIMEOUT_MS_MAKS)
     except (TypeError, ValueError):
         payload["timeout"] = _STEEL_TIMEOUT_MS_MAKS
-    r = requests.post(
-        STEEL_BASE + "/v1/sessions",
-        headers={"Steel-Api-Key": api_key,
-                 "Content-Type": "application/json"},
-        json=payload,
-        timeout=_timeout_total(timeout, 60))
+    if not _stop_ok(stop_check):
+        raise SteelError("dihentikan tepat sebelum create session Steel",
+                         steel_create_failed=False, stopped=True)
+    try:
+        r = requests.post(
+            STEEL_BASE + "/v1/sessions",
+            headers={"Steel-Api-Key": api_key,
+                     "Content-Type": "application/json"},
+            json=payload,
+            timeout=_timeout_total(timeout, 60))
+    except Exception as e:
+        # POST bisa sudah sampai server: orphan, jangan retry/rotasi.
+        raise SteelError(
+            f"create session Steel tidak terkonfirmasi: {type(e).__name__}",
+            0, orphan_possible=True, release_unknown=True,
+            steel_create_failed=False) from None
+    try:
+        status = int(r.status_code)
+    except Exception:
+        status = 0
+    data = None
+    json_ok = True
     try:
         data = r.json()
     except Exception:
-        raise SteelError(f"Steel HTTP {r.status_code} bukan JSON", r.status_code)
+        json_ok = False
     if not isinstance(data, dict):
-        raise SteelError(f"Steel HTTP {r.status_code} JSON bukan objek",
-                         r.status_code)
+        json_ok = False
+        data = {}
+    session_id = str(data.get("id") or "") if _valid_steel_id(
+        str(data.get("id") or "")) else ""
+    returned = str(data.get("profileId") or "") if _valid_steel_id(
+        str(data.get("profileId") or "")) else ""
     ws = str(data.get("websocketUrl") or "")
-    if r.status_code >= 400 or not ws.startswith(("ws://", "wss://")):
-        # Pesan error Steel tidak memuat API key; potong pendek saja.
+    ws_ok, ws_session_id = _websocket_valid(ws)
+    if status >= 400:
+        # 408/5xx ambigu (session bisa terbuat); 4xx lain termasuk
+        # 401/402/403/429 adalah penolakan definitif create.
+        orphan = status >= 500 or status == 408
         pesan = str(data.get("message") or data.get("error")
-                    or data.get("code") or r.status_code)[:160]
-        raise SteelError(f"Steel buat session gagal: {pesan}", r.status_code)
+                    or data.get("code") or status)[:160] if json_ok \
+            else f"HTTP {status} bukan JSON"
+        raise SteelError(f"Steel buat session gagal: {pesan}", status,
+                         orphan_possible=orphan,
+                         release_unknown=orphan,
+                         steel_create_failed=not orphan,
+                         session_id=session_id or ws_session_id,
+                         returned_profile_id=returned)
+    if not (200 <= status < 300):
+        raise SteelError(f"Steel HTTP {status} ambigu sesudah POST",
+                         status, orphan_possible=True,
+                         release_unknown=True, steel_create_failed=False,
+                         session_id=session_id or ws_session_id,
+                         returned_profile_id=returned)
+    masalah = []
+    if not json_ok:
+        masalah.append("respons 2xx bukan JSON objek")
+    if not ws_ok:
+        masalah.append("websocketUrl tidak valid")
+    if not session_id:
+        masalah.append("session id tidak valid")
+    if ws_session_id and session_id and ws_session_id != session_id:
+        masalah.append("session id beda websocketUrl")
+    if masalah:
+        raise SteelError(
+            "create session Steel malformed: " + "; ".join(masalah),
+            status, orphan_possible=True, release_unknown=True,
+            steel_create_failed=False,
+            session_id=session_id or ws_session_id,
+            returned_profile_id=returned)
     return data
 
 
@@ -340,9 +655,10 @@ def _release_session_status(api_key, session_id, timeout=20):
     credits tetap ok (bukan release_unknown palsu yang menahan
     penyimpanan profile). Retry 1x hanya untuk network/5xx/429;
     401/403/404 tidak di-retry dan ok=False (profile persistence
-    tidak terbukti). timeout = budget total cleanup."""
+    tidak terbukti). timeout = budget total cleanup, dicek
+    sebelum tiap percobaan, timeout requests eksplisit."""
     sid = str(session_id or "")
-    if not re.fullmatch(r"[A-Za-z0-9_-]{4,80}", sid):
+    if not _valid_steel_id(sid) or not str(api_key or "").strip():
         return False, None, 0
     batas = time.time() + max(1.0, min(20.0, float(timeout or 20)))
     status = 0
@@ -365,8 +681,10 @@ def _release_session_status(api_key, session_id, timeout=20):
                               timeout=_timeout_total(sisa, 15))
             status = int(r.status_code)
             if status < 400:
-                try: return True, _credits(r.json()), status
-                except Exception: return True, None, status
+                try:
+                    return True, _credits(r.json()), status
+                except Exception:
+                    return True, None, status
             if status not in (408, 429) and status < 500:
                 break
         except Exception:
@@ -379,19 +697,11 @@ def release_session(api_key, session_id, timeout=20):
     return _release_session_status(api_key, session_id, timeout)[1]
 
 
-def _expected_profile(account):
-    """Profile yang benar-benar diminta steel_payload untuk key
-    aktif (replikasi ikatan key-nya): profile returned Steel wajib
-    sama dengan ini kalau tidak kosong."""
-    kid = account.get("_steel_key_id") or ""
-    profiles = account.get("steel_profiles") or {}
-    pid = profiles.get(kid) if kid else ""
-    if not pid and kid and account.get("steel_profile_key_id") == kid:
-        pid = account.get("steel_profile_id")
-    return str(pid or "")
-
-
-def _inject_cookies(context, account):
+def _inject_cookies(context, account, deadline=None, stop_check=None):
+    # Context cookies/add_cookies tidak punya timeout: cek
+    # stop+deadline tepat sebelum tiap operasi.
+    if not _stop_ok(stop_check) or not _deadline_ok(deadline, 500):
+        return False
     ds = ds_user_id_from_sessionid(account["sessionid"])
     # Profile restore milik akun lain tidak boleh dicampur cookie
     # akun ini: ds_user_id lama yang beda (atau ada tapi sessionid
@@ -418,8 +728,12 @@ def _inject_cookies(context, account):
         cookies.append({"name": "ds_user_id", "value": ds,
                         "domain": ".instagram.com", "path": "/",
                         "secure": True})
+    if not _stop_ok(stop_check) or not _deadline_ok(deadline, 500):
+        return False
     context.add_cookies(cookies)
     # Verifikasi inject benar-benar masuk (nilai tidak dilog/dilaporkan).
+    if not _deadline_ok(deadline):
+        return False
     try:
         masuk = {c.get("name"): c.get("value")
                  for c in context.cookies("https://www.instagram.com")}
@@ -432,9 +746,11 @@ def _inject_cookies(context, account):
     return True
 
 
-def _page_text(page):
-    """Teks body, atau None kalau evaluate gagal (BUKAN string
-    kosong yang bisa dibaca sebagai halaman bersih)."""
+def _page_text(page, deadline=None):
+    """Teks body, atau None kalau evaluate gagal/deadline habis
+    (BUKAN string kosong yang bisa dibaca sebagai halaman bersih)."""
+    if not _set_page_timeout(page, deadline):
+        return None
     try:
         teks = page.evaluate(
             "() => document.body ? document.body.innerText : ''")
@@ -513,7 +829,7 @@ def _is_proxy_teks(teks):
     return bool(_PROXY_EKSPLISIT.search(_sanitize_teks(teks)))
 
 
-def _scoped_text(page):
+def _scoped_text(page, deadline=None):
     """Teks yang boleh memicu klasifikasi suspend/feedback/429:
     dialog/alertdialog/aria-modal, alert/status/banner di luar
     article/header, overlay fixed besar TANPA role, dan heading
@@ -522,6 +838,8 @@ def _scoped_text(page):
     saran di aside, dan teks post modal di dalam article tidak
     ikut. Dialog yang ter-occlusion overlay lain tidak dihitung
     (overlay di atasnya yang dihitung)."""
+    if not _set_page_timeout(page, deadline):
+        return None
     try:
         teks = page.evaluate("""() => {
           %s
@@ -564,23 +882,36 @@ def _scoped_text(page):
     return teks if isinstance(teks, str) else None
 
 
-def _classify_scoped(page):
+def _classify_scoped(page, deadline=None):
     """Klasifikasi halaman sekarang. Return status classify_page,
     atau "evaluate_error" kalau teks scope tidak terbaca —
     tidak pernah "ok" dari kegagalan evaluate."""
-    teks = _scoped_text(page)
+    teks = _scoped_text(page, deadline=deadline)
     if teks is None:
         return "evaluate_error"
     return _classify(teks, page.url)
 
 
-def _ua_readback(page, account, settings, device=None):
+def _ua_readback(page, account, settings, device=None,
+                 fingerprint_pin=None, deadline=None):
     """Fingerprint efektif, fail-closed. Semua sinyal wajib cocok
-    dengan pin Android Chrome mobile: UA persis, userAgentData
-    platform/mobile, client-hints high-entropy (platform/mobile/
-    arsitektur/model/versi Chrome), navigator.platform/vendor,
-    viewport persis yang diset, screen portrait mobile, touch +
-    pointer coarse. Sinyal hilang = mismatch, bukan lolos."""
+    dengan fingerprint pin deterministik account/profile/UA
+    (model/platformVersion/device persis) + pin Android Chrome
+    mobile: UA persis, userAgentData platform/mobile, client-hints
+    high-entropy lengkap, navigator.platform/vendor, viewport
+    persis yang diset, screen portrait mobile, touch + pointer
+    coarse. Sinyal hilang/beda = mismatch, bukan lolos."""
+    pin = fingerprint_pin if fingerprint_pin is not None else \
+        _fingerprint_pin(account, settings)
+    if not _set_page_timeout(page, deadline):
+        d = {"_deadline_habis": True}
+        try:
+            return _ua_readback_selesai(d, account, settings, device, pin)
+        except Exception:
+            return {"ua": "", "ua_match": False,
+                    "ua_mismatch": ["deadline total sebelum readback fingerprint"],
+                    "device_pin": None, "fingerprint": {},
+                    "fingerprint_pin": pin}
     try:
         d = page.evaluate("""async () => {
           const uad = navigator.userAgentData || null;
@@ -618,11 +949,19 @@ def _ua_readback(page, account, settings, device=None):
         }""") or {}
     except Exception:
         d = {}
+    return _ua_readback_selesai(d, account, settings, device, pin)
+
+
+def _ua_readback_selesai(d, account, settings, device, pin):
     if not isinstance(d, dict):
         d = {}
     mau = account_user_agent(account, settings)
     d["ua_pin"] = mau
     alasan = []
+    if d.pop("_deadline_habis", False):
+        alasan.append("deadline total sebelum readback fingerprint")
+    if pin is None:
+        alasan.append("fingerprint pin tersimpan rusak/tidak lengkap")
     if not d.get("ua") or d.get("ua") != mau:
         alasan.append("userAgent tidak sama pin")
     if d.get("platform") != "Android":
@@ -668,23 +1007,33 @@ def _ua_readback(page, account, settings, device=None):
         arch = str(hi.get("architecture") or "").lower()
         if arch not in ("arm", "arm64", "aarch64"):
             alasan.append("client hints architecture bukan arm/arm64")
+        elif pin is not None and arch != pin["architecture"]:
+            alasan.append("client hints architecture beda fingerprint pin")
         # Chrome Android modern (pin Chrome sekarang) 64-bit;
         # bitness 32/hilang tidak konsisten dengan pin ini.
         if str(hi.get("bitness") or "") != "64":
             alasan.append("client hints bitness bukan 64")
+        elif pin is not None and str(hi.get("bitness")) != pin["bitness"]:
+            alasan.append("client hints bitness beda fingerprint pin")
         model = str(hi.get("model") or "").strip()
+        norm = lambda s: re.sub(r"[^a-z0-9]", "", s.lower())
         if len(model) < 2 or model.upper() == "K":
             alasan.append("client hints model kosong/placeholder K")
-        elif model_pin and model_pin.upper() != "K":
-            norm = lambda s: re.sub(r"[^a-z0-9]", "", s.lower())
-            if norm(model) != norm(model_pin):
-                alasan.append("client hints model beda model pin UA")
+        elif model_pin and model_pin.upper() != "K" and \
+                norm(model) != norm(model_pin):
+            alasan.append("client hints model beda model pin UA")
+        elif pin is not None and norm(model) != norm(pin["model"]):
+            alasan.append("client hints model beda fingerprint pin "
+                          "account/profile/UA")
         pv = str(hi.get("platformVersion") or "").strip()
         m_pv = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", pv)
         if not m_pv or not (10 <= int(m_pv.group(1)) <= 20):
             alasan.append("client hints platformVersion tidak valid")
         elif android_pin > 10 and int(m_pv.group(1)) != android_pin:
             alasan.append("client hints platformVersion beda Android pin")
+        elif pin is not None and pv != pin["platform_version"]:
+            alasan.append("client hints platformVersion beda fingerprint "
+                          "pin account/profile/UA")
         full = str(hi.get("uaFullVersion") or "")
         if not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", full) or \
                 full.split(".")[0] != major:
@@ -719,7 +1068,12 @@ def _ua_readback(page, account, settings, device=None):
     except (TypeError, ValueError):
         w = h = sw = sh = aw = ah = touch = 0
         dpr = 0.0
-    mau_device = device or _device_pin(account) or _DEVICES[0]
+    mau_device = device or (pin["device"] if pin else None) or \
+        _device_pin(account, settings) or _DEVICES[0]
+    if pin is not None and (int(mau_device["width"]),
+                            int(mau_device["height"])) != \
+            (pin["width"], pin["height"]):
+        alasan.append("device emulasi beda fingerprint pin")
     if (w, h) != (mau_device["width"], mau_device["height"]):
         alasan.append(f"viewport {w}x{h} bukan pin device akun "
                       f"{mau_device['width']}x{mau_device['height']}")
@@ -743,29 +1097,53 @@ def _ua_readback(page, account, settings, device=None):
     if abs(dpr - float(mau_device["dpr"])) > 0.01:
         alasan.append(f"devicePixelRatio {dpr} bukan pin device "
                       f"{mau_device['dpr']}")
-    # Fingerprint efektif dicatat apa adanya buat usage/pin
-    # berikutnya (model/platformVersion dari client-hints Steel,
-    # bukan yang kita karang).
+    # Fingerprint efektif dicatat lengkap apa adanya buat usage/
+    # CAS pin berikutnya (model/platformVersion dari client-hints
+    # Steel, bukan yang kita karang), berdampingan pin yang
+    # diharapkan supaya mismatch bisa diaudit tanpa menebak.
     hi = d.get("hi") if isinstance(d.get("hi"), dict) else {}
     d["device_pin"] = {k: mau_device[k] for k in ("width", "height", "dpr")}
+    d["fingerprint_pin"] = pin
     d["fingerprint"] = {
         "model": str(hi.get("model") or "")[:60],
         "platform_version": str(hi.get("platformVersion") or "")[:20],
+        "platform": str(hi.get("platform") or d.get("platform") or "")[:20],
+        "mobile": hi.get("mobile") if "mobile" in hi else d.get("mobile"),
         "architecture": str(hi.get("architecture") or "")[:20],
-        "viewport": f"{w}x{h}", "dpr": dpr, "touch": touch,
+        "bitness": str(hi.get("bitness") or "")[:8],
+        "ua_full_version": str(hi.get("uaFullVersion") or "")[:32],
+        "full_version_list": hi.get("fullVersionList") or [],
+        "brands": d.get("brands") or [],
+        "ua_pin": mau, "ua_effective": str(d.get("ua") or "")[:512],
+        "nav_platform": navp[:60], "vendor": str(d.get("vendor") or "")[:40],
+        "viewport": f"{w}x{h}", "screen": f"{sw}x{sh}",
+        "avail": f"{aw}x{ah}",
+        "orientation": str(d.get("orientation") or "")[:32],
+        "dpr": dpr, "touch": touch,
+        "coarse": d.get("coarse") is True,
+        "hover_none": d.get("hover_none") is True,
+        "device_pin": dict(d["device_pin"]),
+        "pin": ({k: pin[k] for k in ("model", "platform_version",
+                                     "platform", "mobile",
+                                     "architecture", "bitness",
+                                     "width", "height", "dpr", "sumber")}
+                if pin else None),
     }
     d["ua_match"] = not alasan
     d["ua_mismatch"] = list(dict.fromkeys(alasan))
     return d
 
 
-def _viewport_bukti_independen(page, cdp, device):
+def _viewport_bukti_independen(page, cdp, device, deadline=None):
     """Bukti viewport di luar JS halaman (innerWidth yang baru
     saja kita set lewat emulasi = tautologis kalau sendirian):
     CDP Page.getLayoutMetrics (layout viewport renderer) +
     ukuran PNG screenshot about:blank (hasil render nyata,
     viewport x DPR). Keduanya wajib cocok pin device.
-    Return (ok, info)."""
+    Deadline dicek sebelum CDP send + screenshot; screenshot
+    timeout eksplisit sisa deadline. Return (ok, info)."""
+    if not _deadline_ok(deadline, 500):
+        return False, "deadline total sebelum bukti viewport independen"
     try:
         metrik = cdp.send("Page.getLayoutMetrics") or {}
     except Exception:
@@ -786,8 +1164,11 @@ def _viewport_bukti_independen(page, cdp, device):
     if vw and (abs(vw - device["width"]) > 1 or
                abs(vh - device["height"]) > 1):
         return False, f"CDP visual viewport {vw}x{vh} bukan pin device"
+    if not _deadline_ok(deadline, 500):
+        return False, "deadline total sebelum screenshot bukti viewport"
     try:
-        png = page.screenshot(type="png")
+        png = page.screenshot(type="png",
+                              timeout=max(1, _sisa_ms(deadline, 10000)))
     except Exception:
         return False, "screenshot bukti viewport gagal"
     # IHDR PNG: width/height big-endian di byte 16..24.
@@ -804,23 +1185,50 @@ def _viewport_bukti_independen(page, cdp, device):
     return True, f"CDP layout + screenshot {sw}x{sh} cocok pin device"
 
 
-def _loc_seen(loc, full=True, scroll=False):
+def _loc_seen(loc, full=True, scroll=False, deadline=None):
     """Satu locator benar-benar terlihat: Playwright visible +
     rect (penuh untuk kontrol kecil) di viewport + elementFromPoint
     tidak ter-occlusion overlay lain. scroll=True hanya untuk
     kandidat yang akan diklik (scroll dulu, baru nilai occlusion
-    di posisi klik); cek state tidak menggeser halaman."""
+    di posisi klik); cek state tidak menggeser halaman.
+    Deadline dicek sebelum tiap operasi locator; timeout
+    is_visible/scroll/bounding_box eksplisit sisa deadline."""
+    if not _deadline_ok(deadline):
+        return False
     try:
-        if not loc.is_visible():
+        try:
+            terlihat = loc.is_visible(
+                timeout=max(1, _sisa_ms(deadline, 2000)))
+        except TypeError:
+            if not _deadline_ok(deadline):
+                return False
+            terlihat = loc.is_visible()
+        if not terlihat:
             return False
         if scroll:
+            if not _deadline_ok(deadline):
+                return False
             try:
-                loc.scroll_into_view_if_needed(timeout=1500)
+                loc.scroll_into_view_if_needed(
+                    timeout=max(1, _sisa_ms(deadline, 1500)))
             except Exception:
                 return False
-        box = loc.bounding_box()
+        if not _deadline_ok(deadline):
+            return False
+        try:
+            box = loc.bounding_box(
+                timeout=max(1, _sisa_ms(deadline, 2000)))
+        except TypeError:
+            if not _deadline_ok(deadline):
+                return False
+            box = loc.bounding_box()
         if not box or box.get("width", 0) <= 0 or box.get("height", 0) <= 0:
             return False
+        if not _deadline_ok(deadline):
+            return False
+        page = getattr(loc, "page", None)
+        if page is not None:
+            _set_page_timeout(page, deadline, 5000)
         fn = "seenFull" if full else "seen"
         return bool(loc.evaluate(
             "e => { %s return %s(e); }" % (_JS_VIS, fn)))
@@ -828,51 +1236,81 @@ def _loc_seen(loc, full=True, scroll=False):
         return False
 
 
-def _first_visible(loc, cap=20, scroll=False):
-    """Kandidat pertama yang seenFull (di viewport penuh, tidak
-    ter-occlusion) — bukan .first buta, bukan elemen di bawah
-    fold/di balik dialog yang is_visible-nya tetap true."""
+def _visible_candidates(loc, cap=20, scroll=False, deadline=None,
+                        stop_check=None):
+    """Semua kandidat seenFull (di viewport penuh, tidak
+    ter-occlusion), stop+deadline dicek tiap kandidat."""
+    if not _stop_ok(stop_check) or not _deadline_ok(deadline):
+        return []
     try:
         n = min(int(loc.count()), cap)
     except Exception:
-        return None
+        return []
+    out = []
     for i in range(n):
+        if not _stop_ok(stop_check) or not _deadline_ok(deadline):
+            break
         cand = loc.nth(i)
-        if _loc_seen(cand, full=True, scroll=scroll):
-            return cand
-    return None
+        if _loc_seen(cand, full=True, scroll=scroll, deadline=deadline):
+            out.append(cand)
+    return out
 
 
-def _visible(loc):
-    return _first_visible(loc) is not None
+def _first_visible(loc, cap=20, scroll=False, deadline=None):
+    """Kandidat pertama yang seenFull — bukan .first buta, bukan
+    elemen di bawah fold/di balik dialog yang is_visible-nya
+    tetap true. Hanya untuk cek state, bukan klik ambigu."""
+    kandidat = _visible_candidates(loc, cap=cap, scroll=scroll,
+                                   deadline=deadline)
+    return kandidat[0] if kandidat else None
+
+
+def _unique_visible(loc, cap=20, scroll=False, deadline=None,
+                    stop_check=None):
+    """Kandidat klik wajib tepat satu yang seenFull; 0 atau >1
+    (ambigu, mis. Like komentar vs Like post) = None."""
+    kandidat = _visible_candidates(loc, cap=cap, scroll=scroll,
+                                   deadline=deadline,
+                                   stop_check=stop_check)
+    return kandidat[0] if len(kandidat) == 1 else None
+
+
+def _visible(loc, deadline=None):
+    return _first_visible(loc, deadline=deadline) is not None
 
 
 def _dismiss_dialogs(page, account=None, deadline=None):
-    """Tutup dialog jinak saja (Not Now / cookie). Tombol wajib
-    seenFull (di viewport, tidak ter-occlusion) di dalam dialog/
-    banner/overlay fixed — bukan tombol sejenis di konten utama.
-    Dialog yang teksnya terklasifikasi feedback/suspend/429/login
-    TIDAK pernah di-dismiss (tidak menyembunyikan sinyal sebelum
-    klasifikasi ulang pemanggil)."""
-    if account is not None and account.get("_stop_check") and not account["_stop_check"]():
-        return False
+    """Tutup dialog jinak saja (Not Now / cookie). Yang diklik
+    wajib elemen BUTTON eksplisit berlabel persis, seenFull, di
+    dalam dialog/banner/overlay fixed — bukan container/div
+    role=button, bukan tombol sejenis di konten utama.
+    Stop+deadline dicek tiap dialog/tombol dan tepat sebelum
+    klik; sinyal global dicek sebelum dismiss (dialog
+    feedback/suspend/429/login tidak pernah disembunyikan) dan
+    di-recheck sesudah tiap dismiss."""
     ada = False
     for teks in ("Not Now", "Nanti Saja", "Allow all cookies",
                  "Allow essential and optional cookies",
                  "Decline optional cookies"):
+        if not _stop_ok(account) or not _deadline_ok(deadline):
+            return ada
         try:
             btns = page.get_by_role("button", name=teks, exact=True)
+            if not _deadline_ok(deadline):
+                return ada
             n = min(int(btns.count()), 10)
         except Exception:
             continue
         for i in range(n):
-            if deadline and time.time() >= deadline:
+            if not _stop_ok(account) or not _deadline_ok(deadline):
                 return ada
             try:
                 btn = btns.nth(i)
-                if not _loc_seen(btn, full=True):
+                if not _loc_seen(btn, full=True, deadline=deadline):
                     continue
-                wadah = btn.evaluate("""e => {
+                if not _set_page_timeout(page, deadline, 5000):
+                    return ada
+                info = btn.evaluate("""e => {
                   %s
                   let n = e;
                   while (n && n.nodeType === 1) {
@@ -884,43 +1322,60 @@ def _dismiss_dialogs(page, account=None, deadline=None):
                         (getComputedStyle(n).position === 'fixed' &&
                          !['NAV', 'HEADER', 'FOOTER'].includes(n.tagName) &&
                          !n.querySelector('main,article,nav'))) {
-                      return txt(n).slice(0, 2000);
+                      return {tag: e.tagName,
+                              label: ((e.innerText || e.getAttribute('aria-label') || '')
+                                      .replace(/\\s+/g, ' ').trim()),
+                              wadah: txt(n).slice(0, 2000)};
                     }
                     n = n.parentElement;
                   }
                   return null;
                 }""" % _JS_VIS)
-                if wadah is None:
+                if not isinstance(info, dict):
                     continue
-                if _classify(wadah, "") != "ok":
+                # Tombol eksplisit saja: BUTTON berlabel persis,
+                # bukan container yang memuat teks itu.
+                if info.get("tag") != "BUTTON" or \
+                        str(info.get("label") or "") != teks:
                     continue
-                sisa_ms = 2000
-                if deadline:
-                    sisa_ms = max(1, min(2000,
-                                         int((deadline - time.time()) * 1000)))
-                btn.click(timeout=sisa_ms)
+                if _classify(info.get("wadah") or "", "") != "ok":
+                    continue
+                if _classify_scoped(page, deadline=deadline) != "ok":
+                    return ada
+                if not _stop_ok(account) or not _deadline_ok(deadline):
+                    return ada
+                if not _loc_seen(btn, full=True, deadline=deadline):
+                    continue
+                btn.click(timeout=max(1, _sisa_ms(deadline, 2000)))
                 ada = True
-                tunggu = 800
-                if deadline:
-                    tunggu = max(0, min(800, int(
-                        (deadline - time.time()) * 1000) - 500))
+                tunggu = max(0, min(800, _sisa_ms(deadline) - 500))
                 if tunggu > 0:
+                    if not _stop_ok(account):
+                        return ada
                     page.wait_for_timeout(tunggu)
+                # Recheck sinyal sesudah dismiss: dialog yang baru
+                # muncul/terungkap tidak boleh ikut ditutup.
+                if _classify_scoped(page, deadline=deadline) != "ok":
+                    return ada
                 break
             except Exception:
                 continue
     return ada
 
 
-def _scope(page, kind, target):
-    """Header/article yang TERIKAT target, bukan elemen pertama.
-    header: link /<username>/ visible atau teks persis username
-    visible di dalam header itu. article: link /p|reel|tv/<code>/
-    visible (shortcode case-sensitive) di dalam article itu.
-    Kandidat di dialog menang atas main (post modal), lalu main.
-    Tidak ketemu/ambigu tanpa ikatan = None (fail-closed)."""
+def _scope(page, kind, target, deadline=None):
+    """Header/article yang TERIKAT target secara unik.
+    header: link /<username>/ seenFull atau heading persis
+    username seenFull di dalam header itu (leaf span/div lemah
+    tidak cukup). article: link /p|reel|tv/<code>/ visible
+    (shortcode case-sensitive) di dalam article itu.
+    matched != 1 (tidak ketemu ATAU ambigu, termasuk dialog +
+    main sama-sama cocok) = None fail-closed, tidak ada ranking
+    pemenang."""
     target = str(target or "").strip()
     if kind not in ("header", "article") or not target:
+        return None
+    if not _set_page_timeout(page, deadline):
         return None
     try:
         n = page.evaluate("""([kind, target]) => {
@@ -943,10 +1398,7 @@ def _scope(page, kind, target):
                 const heading = [...el.querySelectorAll('h1,h2')].some(e =>
                   seenFull(e) &&
                   (e.textContent || '').trim().toLowerCase() === t);
-                const leaf = [...el.querySelectorAll('span,div,a')].some(e =>
-                  seenFull(e) && e.children.length === 0 &&
-                  (e.textContent || '').trim().toLowerCase() === t);
-                return link || heading || leaf;
+                return link || heading;
               }
               return [...el.querySelectorAll('a[href]')].some(a => {
                 const s = seg(a.getAttribute('href'));
@@ -966,79 +1418,112 @@ def _scope(page, kind, target):
                          .some(x => vis(x) && inv(x));
               });
             });
-          if (!matched.length) return 0;
-          const rank = el =>
-            inOverlay(el) ? 0 : el.closest('main') ? 1 : 2;
-          matched.sort((a, b) => rank(a) - rank(b) ||
-                       a.getBoundingClientRect().top -
-                       b.getBoundingClientRect().top);
+          if (matched.length !== 1) return matched.length;
           matched[0].setAttribute('data-panel-scope', '1');
-          return matched.length;
+          return 1;
         }""" % _JS_VIS, [kind, target])
     except Exception:
         return None
-    if not n:
+    if n != 1:
+        return None
+    if not _deadline_ok(deadline):
         return None
     loc = page.locator(f'{kind}[data-panel-scope="1"]')
+    try:
+        if int(loc.count()) != 1:
+            return None
+    except Exception:
+        return None
     # Scope besar tidak wajib penuh di viewport, tapi wajib seen.
-    return loc if _loc_seen(loc, full=False) else None
+    return loc if _loc_seen(loc, full=False, deadline=deadline) else None
 
 
-def _klik_follow(page, account=None, target="", timeout_ms=5000):
-    scope = _scope(page, "header", target)
+def _klik_follow(page, account=None, target="", timeout_ms=5000,
+                 deadline=None):
+    if not _stop_ok(account) or not _deadline_ok(deadline):
+        return None
+    scope = _scope(page, "header", target, deadline=deadline)
     if scope is None:
         return None
     for teks in ("Following", "Requested", "Mengikuti", "Diminta",
                  f"Following {target}", f"Requested {target}"):
-        if _visible(scope.get_by_role("button", name=teks, exact=True)):
+        if not _stop_ok(account) or not _deadline_ok(deadline):
+            return None
+        if _visible(scope.get_by_role("button", name=teks, exact=True),
+                    deadline=deadline):
             return "sudah follow"
     for teks in ("Follow", "Follow Back", "Ikuti", "Ikuti Balik",
                  f"Follow {target}", f"Follow Back {target}"):
-        btn = _first_visible(
+        if not _stop_ok(account) or not _deadline_ok(deadline):
+            return None
+        btn = _unique_visible(
             scope.get_by_role("button", name=teks, exact=True),
-            scroll=True)
+            scroll=True, deadline=deadline, stop_check=account)
         if btn is not None:
             # Scroll bisa memicu dialog feedback: klasifikasi ulang
-            # + occlusion ulang tepat sebelum klik.
-            if _classify_scoped(page) != "ok":
+            # + stop/deadline/occlusion ulang tepat sebelum klik.
+            if _classify_scoped(page, deadline=deadline) != "ok":
                 return None
-            if not _loc_seen(btn, full=True):
+            if not _stop_ok(account) or not _deadline_ok(deadline):
+                return None
+            if not _loc_seen(btn, full=True, scroll=True,
+                             deadline=deadline):
+                return None
+            if not _stop_ok(account) or not _deadline_ok(deadline):
                 return None
             if account is not None:
                 account["_click_attempted"] = True
-            btn.click(timeout=max(1, int(timeout_ms)))  # exception = uncertain, JANGAN klik tombol lain
+            btn.click(timeout=max(1, min(int(timeout_ms),
+                                         _sisa_ms(deadline))))
             return "klik follow"
     return None
 
 
-def _klik_like(page, account=None, target="", timeout_ms=5000):
-    scope = _scope(page, "article", target)
+def _klik_like(page, account=None, target="", timeout_ms=5000,
+               deadline=None):
+    if not _stop_ok(account) or not _deadline_ok(deadline):
+        return None
+    scope = _scope(page, "article", target, deadline=deadline)
     if scope is None:
         return None
     for label in ("Unlike", "Batal Suka"):
-        if _visible(scope.locator(f'svg[aria-label="{label}"]')):
+        if not _stop_ok(account) or not _deadline_ok(deadline):
+            return None
+        if _visible(scope.locator(f'svg[aria-label="{label}"]'),
+                    deadline=deadline):
             return "sudah like"
     for label in ("Like", "Suka"):
-        ikon = _first_visible(scope.locator(f'svg[aria-label="{label}"]'),
-                              scroll=True)
+        if not _stop_ok(account) or not _deadline_ok(deadline):
+            return None
+        ikon = _unique_visible(
+            scope.locator(f'svg[aria-label="{label}"]'),
+            scroll=True, deadline=deadline, stop_check=account)
         if ikon is not None:
-            if _classify_scoped(page) != "ok":
+            if _classify_scoped(page, deadline=deadline) != "ok":
                 return None
-            if not _loc_seen(ikon, full=True):
+            if not _stop_ok(account) or not _deadline_ok(deadline):
+                return None
+            if not _loc_seen(ikon, full=True, scroll=True,
+                             deadline=deadline):
+                return None
+            if not _stop_ok(account) or not _deadline_ok(deadline):
                 return None
             if account is not None:
                 account["_click_attempted"] = True
-            ikon.click(timeout=max(1, int(timeout_ms)))
+            ikon.click(timeout=max(1, min(int(timeout_ms),
+                                          _sisa_ms(deadline))))
             return "klik like"
     return None
 
 
-def _login_indicators(page, nama):
+def _login_indicators(page, nama, deadline=None):
     """Indikator login kuat dari chrome aplikasi, bukan konten
     halaman target: link profil sendiri di nav (di luar
     main/article — link di header profil target/komentar tidak
     dihitung), ikon nav terautentikasi, CTA Log in/Sign up,
     tombol Edit profile (bukti kepemilikan halaman sendiri)."""
+    if not _set_page_timeout(page, deadline):
+        return None
     try:
         d = page.evaluate("""(nama) => {
           %s
@@ -1147,7 +1632,7 @@ def _target_from_url(url, aksi):
     return seg[0] if seg else ""
 
 
-def _verify_login_target(page, account, url, aksi):
+def _verify_login_target(page, account, url, aksi, deadline=None):
     """(ok,info): login wajib indikator kuat (nav profil sendiri +
     ikon Home + ikon nav lain; health: Edit profile + nav),
     target cocok path URL (query diabaikan), dan scope
@@ -1156,7 +1641,7 @@ def _verify_login_target(page, account, url, aksi):
     nama = str(account.get("nama") or "").strip()
     if not nama:
         return False, "login IG tidak terverifikasi (nama akun kosong)"
-    ind = _login_indicators(page, nama)
+    ind = _login_indicators(page, nama, deadline=deadline)
     if ind is None:
         return False, "login IG tidak terverifikasi (indikator tidak terbaca)"
     if ind.get("login_cta"):
@@ -1195,7 +1680,7 @@ def _verify_login_target(page, account, url, aksi):
                     for i in range(len(seg_raw) - 1))
         if not cocok:
             return False, "target like tidak cocok URL"
-        if _scope(page, "article", target) is None:
+        if _scope(page, "article", target, deadline=deadline) is None:
             return False, "article terikat shortcode target tidak ketemu"
     else:
         # Follow boleh mendarat di tab profil target; health wajib
@@ -1206,14 +1691,16 @@ def _verify_login_target(page, account, url, aksi):
                 (len(seg) > 1 and (aksi is None or seg[1] not in tab
                                    or len(seg) > 2)):
             return False, "target follow/health tidak cocok URL"
-        if _scope(page, "header", target) is None:
+        if _scope(page, "header", target, deadline=deadline) is None:
             return False, "header terikat username target tidak ketemu"
     return True, ""
 
 
-def _main_state(page):
+def _main_state(page, deadline=None):
     """Keadaan konten utama: teks/media/tombol visible di main.
     None = tidak terbaca (fail-closed sebagai blank)."""
+    if not _set_page_timeout(page, deadline):
+        return None
     try:
         d = page.evaluate("""() => {
           %s
@@ -1238,10 +1725,10 @@ def _main_state(page):
     return d if isinstance(d, dict) else None
 
 
-def _is_blank(page):
+def _is_blank(page, deadline=None):
     """Blank = konten utama kosong, bukan sekadar teks body pendek:
     nav/footer saja tidak menyelamatkan main yang kosong/spinner."""
-    st = _main_state(page)
+    st = _main_state(page, deadline=deadline)
     if st is None or not st.get("main_vis"):
         # Tanpa main yang seen (halaman login/suspend sudah
         # terklasifikasi sebelum cek ini) = blank, teks nav/footer
@@ -1253,47 +1740,228 @@ def _is_blank(page):
     return int(st.get("teks") or 0) < 20 and not konten
 
 
-def _state_sesudah(page, aksi, target=""):
+def _state_sesudah(page, aksi, target="", deadline=None):
     labels = ("Following", "Requested", "Mengikuti", "Diminta") \
         if aksi == "follow" else ("Unlike", "Batal Suka")
     # Scope diikat ulang ke target: node bisa diganti IG sesudah klik,
     # dan state di header/article lain tidak membuktikan apa-apa.
     scope = _scope(page, "header" if aksi == "follow" else "article",
-                   target)
+                   target, deadline=deadline)
     if scope is None:
         return False
     for teks in labels:
         loc = (scope.get_by_role("button", name=teks, exact=True)
                if aksi == "follow"
                else scope.locator(f'svg[aria-label="{teks}"]'))
-        if _visible(loc):
+        if _visible(loc, deadline=deadline):
             return True
     return False
 
 
-def _egress_dalam_session(page, account, deadline):
+def _clean_local(v):
+    return re.sub(r"\s+", "", str(v or ""))
+
+
+def _proxy_host_port_local(settings):
+    """Mirror engine._proxy_host_port (kontrak snapshot/proof):
+    host boleh URL/host:port, DataImpulse dinormalkan gw:823."""
+    s = settings or {}
+    host = _clean_local(s.get("proxy_host")).lower()
+    host = re.sub(r"^[a-z][a-z0-9+.-]*://", "", host).split("/")[0]
+    host = host.rsplit("@", 1)[-1]
+    try:
+        port = int(s.get("proxy_port") or 0)
+    except (TypeError, ValueError):
+        port = 0
+    m = re.match(r"^(.+):(\d{1,5})$", host)
+    if m and not host.startswith("["):
+        host = m.group(1)
+        if not port:
+            port = int(m.group(2))
+    if "dataimpulse" in host:
+        return "gw.dataimpulse.com", 823
+    return host, port
+
+
+def _proxy_password_sha256(settings):
+    """Hash password proxy efektif (strip, seperti proxy_url
+    engine). Nilai password sendiri tidak pernah keluar."""
+    pw = str((settings or {}).get("proxy_pass") or "").strip()
+    return hashlib.sha256(pw.encode()).hexdigest() if pw else ""
+
+
+def _snapshot_error(account_beku, settings_beku, live_account=None,
+                    live_settings=None):
+    """Snapshot immutable wajib konsisten + tidak berubah.
+    Return "" bila aman, selain itu alasan stop pra-create/pra-IG.
+    Snapshot proxy ada = payload/UA/profile dari snapshot beku,
+    bukan settings live; settings/akun live yang berubah dari
+    beku di tengah tugas = fail-closed (password lama tidak
+    dikirim ke tujuan baru, profile/UA tidak berganti diam-diam)."""
+    a = account_beku or {}
+    s = settings_beku or {}
+    snap = a.get("_proxy_snapshot")
+    if snap is not None:
+        if not isinstance(snap, dict) or not all(
+                k in snap for k in ("proxy_on", "proxy_host", "proxy_port",
+                                    "proxy_user", "proxy_pass")):
+            return "snapshot proxy tidak lengkap, session tidak dibuat"
+        if not snap.get("proxy_on") or \
+                not _proxy_host_port_local(snap)[0] or \
+                not (0 < _proxy_host_port_local(snap)[1] < 65536) or \
+                not _clean_local(snap.get("proxy_user")) or \
+                not str(snap.get("proxy_pass") or "").strip():
+            return "snapshot proxy mati/belum lengkap, session tidak dibuat"
+        if "_proxy_salt_snapshot" not in a:
+            return "snapshot salt proxy hilang, session tidak dibuat"
+        try:
+            int(a.get("_proxy_salt_snapshot"))
+        except (TypeError, ValueError):
+            return "snapshot salt proxy tidak valid, session tidak dibuat"
+        # Settings beku yang membawa field proxy wajib sama persis
+        # snapshot (host/port ternormalkan, user bersih, password
+        # efektif, on/off): beda = snapshot berubah/tidak terikat.
+        if any(k in s for k in ("proxy_on", "proxy_host", "proxy_port",
+                                "proxy_user", "proxy_pass")):
+            if bool(s.get("proxy_on")) != bool(snap.get("proxy_on")) or \
+                    _proxy_host_port_local(s) != _proxy_host_port_local(snap) or \
+                    _clean_local(s.get("proxy_user")) != \
+                    _clean_local(snap.get("proxy_user")) or \
+                    str(s.get("proxy_pass") or "").strip() != \
+                    str(snap.get("proxy_pass") or "").strip():
+                return ("snapshot proxy beda settings tugas (berubah/"
+                        "password tidak terikat), session dibatalkan")
+    if a.get("_ua_snapshot"):
+        try:
+            ua_pin = account_user_agent(a, s)
+        except Exception:
+            ua_pin = ""
+        if ua_pin != a.get("_ua_snapshot"):
+            return ("snapshot UA tidak terikat pin akun/profile/key, "
+                    "session dibatalkan")
+    if live_account is not None:
+        for kunci in ("_proxy_snapshot", "_proxy_salt_snapshot",
+                      "_ua_snapshot", "_egress_proof", "steel_profiles",
+                      "steel_profile_id", "steel_profile_key_id",
+                      "ua_profiles", "user_agent", "_steel_key_id",
+                      "fingerprint_profiles", "fingerprint_pin",
+                      "device_pin"):
+            if copy.deepcopy(live_account.get(kunci)) != \
+                    copy.deepcopy(a.get(kunci)):
+                return (f"snapshot akun berubah di tengah tugas "
+                        f"({kunci}), stop fail-closed")
+    if live_settings is not None:
+        for kunci in ("proxy_on", "proxy_host", "proxy_port",
+                      "proxy_user", "proxy_pass", "user_agent"):
+            if kunci in live_settings or kunci in s:
+                if copy.deepcopy(live_settings.get(kunci)) != \
+                        copy.deepcopy(s.get(kunci)):
+                    return ("settings live berubah dari snapshot tugas "
+                            f"({kunci}), stop fail-closed")
+    return ""
+
+
+def _egress_expected(account, settings=None):
+    """Expected egress wajib lengkap + terikat snapshot.
+    Return (ok, ip, negara, info). Expected kosong, salt beda,
+    proof basi, host/port/user beda, atau password tidak terikat
+    (proof tanpa password_sha256 yang sama snapshot) = gagal
+    SEBELUM endpoint egress dibuka. Engine wajib mengisi
+    _egress_proof.password_sha256 = sha256(proxy_pass.strip())
+    snapshot yang dites; proof lama tanpa field itu ditolak."""
+    a = account or {}
+    snap = a.get("_proxy_snapshot")
+    if not isinstance(snap, dict):
+        return False, "", "", ("egress tidak terikat snapshot proxy, "
+                               "stop sebelum IG")
+    err = _snapshot_error(a, settings or {})
+    if err:
+        return False, "", "", err
+    proof = a.get("_egress_proof")
+    if not isinstance(proof, dict) or not proof:
+        return False, "", "", ("bukti egress proxy engine kosong, "
+                               "stop sebelum IG")
+    try:
+        ip = str(ipaddress.ip_address(str(proof.get("ip") or "").strip()))
+    except ValueError:
+        return False, "", "", ("expected egress IP kosong/tidak valid, "
+                               "stop sebelum IG")
+    negara = str(proof.get("country") or "").strip().upper()
+    if not re.fullmatch(r"[A-Z]{2}", negara):
+        return False, "", "", ("expected egress negara kosong/tidak "
+                               "valid, stop sebelum IG")
+    try:
+        salt_proof = int(proof.get("salt"))
+        salt_snap = int(a.get("_proxy_salt_snapshot"))
+    except (TypeError, ValueError):
+        return False, "", "", ("salt bukti egress hilang, stop sebelum IG")
+    if salt_proof != salt_snap:
+        return False, "", "", ("salt bukti egress beda snapshot tugas, "
+                               "stop sebelum IG")
+    # Catatan proxy_ip akun wajib sama proof + salt sama.
+    try:
+        ip_akun = str(ipaddress.ip_address(
+            str(a.get("proxy_ip") or "").strip()))
+        salt_akun = int(a.get("proxy_ip_salt"))
+    except (TypeError, ValueError):
+        return False, "", "", ("expected egress akun kosong/salt hilang, "
+                               "stop sebelum IG")
+    if ip_akun != ip or salt_akun != salt_snap or \
+            str(a.get("proxy_country") or "").strip().upper() != negara:
+        return False, "", "", ("expected egress akun beda bukti/salt "
+                               "snapshot, stop sebelum IG")
+    host, port = _proxy_host_port_local(snap)
+    try:
+        port_proof = int(proof.get("port"))
+    except (TypeError, ValueError):
+        port_proof = 0
+    if str(proof.get("host") or "") != host or port_proof != port or \
+            _clean_local(proof.get("user")) != \
+            _clean_local(snap.get("proxy_user")):
+        return False, "", "", ("bukti egress host/port/user beda "
+                               "snapshot proxy, stop sebelum IG")
+    hash_proof = str(proof.get("password_sha256") or
+                     proof.get("proxy_pass_sha256") or
+                     proof.get("pass_sha256") or "").strip().lower()
+    if not hash_proof or hash_proof != _proxy_password_sha256(snap):
+        return False, "", "", ("password proxy tidak terikat bukti "
+                               "egress snapshot, stop sebelum IG")
+    try:
+        umur = time.time() - float(proof.get("time"))
+    except (TypeError, ValueError):
+        return False, "", "", ("waktu bukti egress hilang, stop sebelum IG")
+    if not math.isfinite(umur) or umur < -300 or umur > 1080:
+        return False, "", "", ("bukti egress basi/dari masa depan, "
+                               "stop sebelum IG")
+    return True, ip, negara, ""
+
+
+def _egress_dalam_session(page, account, deadline, settings=None,
+                          stop_check=None):
     """Buktikan egress DARI DALAM session Steel sebelum cookie
-    di-inject/IG disentuh. Browser (lewat proxyUrl session) membuka
-    endpoint IP/negara; hasil wajib IP valid + negara 2 huruf, dan
-    cocok dengan tes proxy engine buat akun+salt yang sama
-    (account proxy_ip/proxy_country) kalau engine sudah mencatatnya.
-    Return (ok, ip, negara, info). Gagal/beda = pra-IG, aman
-    rotasi IP oleh engine. Catatan jujur: kunjungan ini masuk
-    history profile Steel (tanpa cookie IG, belum di-inject)."""
-    def sisa_ms(cap):
-        return max(0, min(int(cap), int((deadline - time.time()) * 1000)))
+    di-inject/IG disentuh. Expected wajib dari _egress_expected
+    (proof terikat snapshot+salt+password); hasil dalam session
+    wajib sama persis IP+negara expected. Stop+deadline dicek
+    tepat sebelum tiap goto, timeout goto eksplisit sisa
+    deadline. Return (ok, ip, negara, info). Gagal/beda = pra-IG.
+    Catatan jujur: kunjungan ini masuk history profile Steel
+    (tanpa cookie IG, belum di-inject)."""
+    ok_exp, mau_ip, mau_negara, info_exp = _egress_expected(
+        account, settings)
+    if not ok_exp:
+        return False, "", "", info_exp
     ip = negara = ""
-    # Satu endpoint JSON dulu; fallback ipify + country terpisah.
-    percobaan = ("https://ipapi.co/json/",)
-    for endpoint in percobaan:
-        if sisa_ms(20000) < 3000:
+    for endpoint in ("https://ipapi.co/json/",):
+        if not _stop_ok(stop_check):
+            return False, "", "", "dihentikan tepat sebelum goto bukti egress"
+        if _sisa_ms(deadline, 20000) < 3000:
             return False, "", "", "deadline sebelum bukti egress Steel"
         try:
             resp = page.goto(endpoint, wait_until="domcontentloaded",
-                             timeout=max(1000, sisa_ms(20000) - 2000))
+                             timeout=max(1000, _sisa_ms(deadline, 20000) - 2000))
             if resp is not None and int(resp.status) >= 400:
                 continue
-            teks = _page_text(page)
+            teks = _page_text(page, deadline=deadline)
             if not teks:
                 continue
             import json as _json
@@ -1309,16 +1977,25 @@ def _egress_dalam_session(page, account, deadline):
     if not ip or len(negara) != 2:
         # Fallback: IP dari ipify, negara dari ipapi per-IP.
         try:
-            if sisa_ms(20000) >= 3000:
+            if _sisa_ms(deadline, 20000) >= 3000:
+                if not _stop_ok(stop_check):
+                    return False, "", "", \
+                        "dihentikan tepat sebelum goto bukti egress"
                 page.goto("https://api.ipify.org",
                           wait_until="domcontentloaded",
-                          timeout=max(1000, sisa_ms(15000) - 2000))
-                ip = (_page_text(page) or "").strip()
-            if ip and sisa_ms(15000) >= 3000:
-                page.goto(f"https://ipapi.co/{ip}/country/",
+                          timeout=max(1000, _sisa_ms(deadline, 15000) - 2000))
+                ip = (_page_text(page, deadline=deadline) or "").strip()
+            if ip and _sisa_ms(deadline, 15000) >= 3000:
+                if not _stop_ok(stop_check):
+                    return False, "", "", \
+                        "dihentikan tepat sebelum goto bukti egress"
+                # IP hasil endpoint wajib valid sebelum masuk URL.
+                ip_valid = str(ipaddress.ip_address(ip))
+                page.goto(f"https://ipapi.co/{ip_valid}/country/",
                           wait_until="domcontentloaded",
-                          timeout=max(1000, sisa_ms(10000) - 1000))
-                negara = (_page_text(page) or "").strip().upper()
+                          timeout=max(1000, _sisa_ms(deadline, 10000) - 1000))
+                negara = (_page_text(page, deadline=deadline) or
+                          "").strip().upper()
         except Exception:
             pass
     try:
@@ -1328,107 +2005,165 @@ def _egress_dalam_session(page, account, deadline):
     if not ip or not re.fullmatch(r"[A-Z]{2}", negara or ""):
         return False, ip, negara, ("egress Steel tidak terbukti "
                                    "(IP/negara dari dalam session kosong)")
-    mau_ip = str(account.get("proxy_ip") or "").strip()
-    # proxy_ip engine hanya berlaku buat salt yang sama; snapshot
-    # salt tugas harus sama dengan salt tes (proxy_ip_salt).
-    salt_tugas = account.get("_proxy_salt_snapshot",
-                             account.get("proxy_salt") or 0)
-    try:
-        salt_sama = int(account.get("proxy_ip_salt") or 0) == int(salt_tugas or 0)
-    except (TypeError, ValueError):
-        salt_sama = False
-    if mau_ip and salt_sama and ip != mau_ip:
-        return False, ip, negara, (f"egress Steel {ip} beda IP tes proxy "
-                                   f"{mau_ip} (salt sama), stop sebelum IG")
-    mau_negara = str(account.get("proxy_country") or "").strip().upper()
-    if mau_negara and salt_sama and negara != mau_negara:
+    if ip != mau_ip:
+        return False, ip, negara, (f"egress Steel {ip} beda IP expected "
+                                   f"{mau_ip} snapshot, stop sebelum IG")
+    if negara != mau_negara:
         return False, ip, negara, (f"egress Steel negara {negara} beda "
-                                   f"tes proxy {mau_negara}, stop sebelum IG")
+                                   f"expected {mau_negara}, stop sebelum IG")
     return True, ip, negara, "egress Steel terbukti dari dalam session"
+
+
+def _finalize_contract(d, holder, aksi=None):
+    """Kontrak hasil eksplisit + gate ok, murni/testable.
+    Holder otoritatif untuk profile/session/UA/egress supaya
+    cabang mana pun tidak membocorkan returned profile sebagai
+    profile_id bindable. Ok hanya login+UA+egress terverifikasi."""
+    d = dict(d or {})
+    h = holder or {}
+    if d.get("status") == "evaluate_error":
+        d["status"] = "macet"
+        d["evaluate_error"] = True
+        d["info"] = (str(d.get("info") or "") +
+                     " (evaluate klasifikasi gagal, bukan ok)")[:240]
+    d["status"] = str(d.get("status") or "macet")
+    d["clicked"] = bool(d.get("clicked"))
+    d["uncertain"] = bool(d.get("uncertain") or
+                          d["status"] == "uncertain")
+    if d["status"] == "uncertain":
+        d["uncertain"] = True
+    d["profile_id"] = h.get("profile_id") or ""
+    d["returned_profile_id"] = h.get("returned_profile_id") or \
+        d.get("returned_profile_id") or ""
+    d["expected_profile_id"] = h.get("expected_profile_id") or ""
+    d["profile_bind_allowed"] = bool(h.get("profile_bind_allowed"))
+    d["profile_requires_engine_cas"] = bool(
+        h.get("profile_requires_engine_cas"))
+    d["profile_first_bind"] = bool(h.get("profile_first_bind"))
+    if h.get("profile_mismatch"):
+        d["profile_mismatch"] = True
+    if h.get("profile_missing"):
+        d["profile_missing"] = True
+    sid = h.get("session_id") or d.get("session_id") or ""
+    d["session_id"] = sid if _valid_steel_id(str(sid)) else ""
+    d["orphan_possible"] = bool(h.get("orphan_possible") or
+                                d.get("orphan_possible"))
+    d["release_unknown"] = bool(h.get("release_unknown") or
+                                d.get("release_unknown") or
+                                d["orphan_possible"])
+    d["steel_create_failed"] = bool(
+        d.get("steel_create_failed") or h.get("steel_create_failed")) \
+        and not d["orphan_possible"]
+    d["ua_pin"] = h.get("ua_pin") or d.get("ua_pin") or ""
+    d["user_agent"] = d["ua_pin"]
+    d["ua_effective"] = h.get("ua_effective") or \
+        d.get("ua_effective") or ""
+    d["ua_match"] = (h.get("ua_match") is True) or \
+        (d.get("ua_match") is True and h.get("ua_match") is not False
+         and bool(d["ua_effective"]))
+    if h.get("ua_platform"):
+        d.setdefault("ua_platform", h["ua_platform"])
+    if h.get("ua_mobile") is not None:
+        d.setdefault("ua_mobile", h["ua_mobile"])
+    d["login_verified"] = bool(h.get("login_verified") is True or
+                               d.get("login_verified") is True)
+    d["egress_ip"] = h.get("egress_ip") or d.get("egress_ip") or ""
+    d["egress_country"] = h.get("egress_country") or \
+        d.get("egress_country") or ""
+    d["egress_verified"] = bool(
+        (h.get("egress_verified") is True or
+         d.get("egress_verified") is True) and
+        d["egress_ip"] and d["egress_country"])
+    d["device_pin"] = h.get("device_pin") or d.get("device_pin")
+    d["fingerprint"] = h.get("fingerprint") or d.get("fingerprint") or {}
+    d["fingerprint_pin"] = h.get("fingerprint_pin") or \
+        d.get("fingerprint_pin")
+    if "cost_usd" not in d or d.get("cost_usd") is None:
+        d["cost_usd"] = _ORPHAN_COST_USD if (
+            d["orphan_possible"] or d["release_unknown"]) else 0.0
+    d["cost_usd"] = round(_finite_cost(
+        d.get("cost_usd"),
+        _ORPHAN_COST_USD if d["orphan_possible"] else 0.0), 4)
+    if d["orphan_possible"] or d["release_unknown"]:
+        d["cost_usd"] = round(max(d["cost_usd"], _ORPHAN_COST_USD), 4)
+    d.setdefault("credits_used", None)
+    d["cost_estimasi"] = bool(d.get("cost_estimasi", True))
+    if d["status"] == "ok" and not (
+            d["login_verified"] and d["ua_match"] and
+            d["egress_verified"]):
+        # Health/action ok tidak pernah keluar tanpa tiga bukti.
+        d["status"] = "uncertain" if d["clicked"] else "macet"
+        d["uncertain"] = bool(d["clicked"])
+        d["info"] = (str(d.get("info") or "") +
+                     " (gate ok gagal: login/UA/egress belum "
+                     "semuanya terverifikasi)")[:240]
+    return d
 
 
 def _jalankan(api_key, account, settings, url, aksi=None):
     """Buka url di Steel; aksi None = health check saja.
-    Return {status, info, profile_id, ua_effective, ua_match, ...}."""
+    Return kontrak eksplisit (lihat _finalize_contract):
+    profile_id hanya expected terverifikasi, returned profile
+    first-bind hanya returned_profile_id + CAS flag."""
     session = None
     mulai = time.time()
     deadline = mulai + _DEADLINE_TOTAL_S
     kotak = []
     fase = ["create"]
-    # Holder supaya SEMUA jalur hasil (termasuk exception/proxy/
-    # blank/uncertain) mencatat UA pin + UA efektif + profile ke
-    # usage. ua_match mulai False (belum terbukti): profile baru
-    # tidak disimpan pemanggil sebelum readback benar-benar lolos.
-    # Snapshot immutable: settings + field akun (termasuk
-    # _proxy_snapshot/_proxy_salt_snapshot/_ua_snapshot) dibekukan
-    # sekarang. Setting live yang berubah di tengah tugas TIDAK
-    # mengubah proxy/UA/profile session yang sedang dibuat, dan
-    # yang dites engine = yang dipakai di sini.
+    # Snapshot immutable: settings + field akun dibekukan sekarang
+    # (deepcopy, callable stop-check tetap live dari account asli).
+    # Payload/UA/profile/egress memakai beku ini, bukan live;
+    # live yang berubah dari beku = stop fail-closed.
     settings_beku = copy.deepcopy(settings or {})
     account_beku = {k: copy.deepcopy(v) for k, v in (account or {}).items()
                     if not callable(v)}
-    device = _device_pin(account_beku)
+    expected_awal = _expected_profile(account_beku)
+    pin = _fingerprint_pin(account_beku, settings_beku, expected_awal)
+    device = ({"width": pin["width"], "height": pin["height"],
+               "dpr": pin["dpr"], "sumber": pin["sumber"]}
+              if pin else None)
     try:
         ua_pin = account_user_agent(account_beku, settings_beku)
     except Exception:
         ua_pin = ""
     holder = {"ua_pin": ua_pin, "ua_effective": "", "ua_match": False,
-              "ua_platform": "", "ua_mobile": None, "profile_id": "",
+              "ua_platform": "", "ua_mobile": None,
+              "profile_id": "", "returned_profile_id": "",
+              "expected_profile_id": expected_awal
+              if _valid_steel_id(expected_awal) else "",
+              "profile_bind_allowed": False,
+              "profile_requires_engine_cas": False,
+              "profile_first_bind": False,
+              "profile_mismatch": False, "profile_missing": False,
+              "session_id": "", "release_unknown": False,
+              "orphan_possible": False, "steel_create_failed": False,
+              "login_verified": False,
               "egress_ip": "", "egress_country": "",
-              "device_pin": ({k: device[k] for k in ("width", "height", "dpr")}
+              "egress_verified": False,
+              "device_pin": ({k: device[k]
+                              for k in ("width", "height", "dpr")}
                              if device else None),
-              "fingerprint": {}}
+              "fingerprint": {}, "fingerprint_pin": pin}
     account["_click_attempted"] = False
     account.pop("_inject_info", None)
 
     def sisa_ms(cap_ms):
-        return max(0, min(int(cap_ms), int((deadline - time.time()) * 1000)))
+        return _sisa_ms(deadline, cap_ms)
 
     def sisa_total_ms():
-        return max(0, int((deadline - time.time()) * 1000))
+        return _sisa_ms(deadline)
 
     def set_timeout(page, cap_ms=10000):
-        # Default timeout evaluate/locator mengikuti sisa deadline,
-        # bukan nilai lama yang bisa menembus deadline total.
-        try:
-            page.set_default_timeout(max(1, sisa_ms(cap_ms)))
-        except Exception:
-            pass
+        return _set_page_timeout(page, deadline, cap_ms)
+
+    def snapshot_berubah():
+        return _snapshot_error(account_beku, settings_beku,
+                               account, settings)
 
     def selesai(d):
-        # Evaluate klasifikasi gagal tidak pernah keluar sebagai
-        # status asing/ok: macet + flag, clicked/uncertain dari
-        # cabang pemanggil dipertahankan (sesudah klik = uncertain).
-        if d.get("status") == "evaluate_error":
-            d["status"] = "macet"
-            d["evaluate_error"] = True
-            d["info"] = (str(d.get("info") or "") +
-                         " (evaluate klasifikasi gagal, bukan ok)")[:240]
+        d = dict(d or {})
         d.setdefault("clicked", bool(account.get("_click_attempted")))
-        # Usage: pin selalu tercatat terpisah dari efektif; efektif
-        # kosong berarti belum terbaca, bukan disamakan dengan pin.
-        d.setdefault("ua_pin", holder["ua_pin"])
-        d.setdefault("user_agent", holder["ua_pin"])
-        if holder["ua_effective"] and not d.get("ua_effective"):
-            d["ua_effective"] = holder["ua_effective"]
-        d.setdefault("ua_effective", holder["ua_effective"])
-        if d.get("ua_match") is None:
-            d["ua_match"] = holder["ua_match"]
-        d.setdefault("ua_match", holder["ua_match"])
-        if holder["ua_platform"]:
-            d.setdefault("ua_platform", holder["ua_platform"])
-        if holder["ua_mobile"] is not None:
-            d.setdefault("ua_mobile", holder["ua_mobile"])
-        if holder["profile_id"] and not d.get("profile_id"):
-            d["profile_id"] = holder["profile_id"]
-        if holder["egress_ip"]:
-            d.setdefault("egress_ip", holder["egress_ip"])
-            d.setdefault("egress_country", holder["egress_country"])
-            d.setdefault("egress_verified", True)
-        if holder["device_pin"]:
-            d.setdefault("device_pin", holder["device_pin"])
-        if holder["fingerprint"]:
-            d.setdefault("fingerprint", holder["fingerprint"])
+        d = _finalize_contract(d, holder, aksi=aksi)
         kotak.append(d)
         return d
 
@@ -1436,49 +2171,104 @@ def _jalankan(api_key, account, settings, url, aksi=None):
         if sisa_ms(60000) < 5000:
             return selesai({"status": "macet",
                             "info": "deadline total sebelum buat session Steel",
-                            "profile_id": "", "clicked": False})
-        if device is None:
+                            "clicked": False})
+        if device is None or pin is None:
             return selesai({"status": "macet",
-                            "info": "pin device tersimpan rusak, stop sebelum buat session Steel/IG",
-                            "profile_id": "", "clicked": False})
-        session = create_session(api_key, account_beku, settings_beku,
-                                 timeout=sisa_ms(60000) / 1000.0)
+                            "info": "fingerprint pin tersimpan rusak/tidak lengkap, stop sebelum buat session Steel/IG",
+                            "clicked": False})
+        err_snap = snapshot_berubah()
+        if err_snap:
+            return selesai({"status": "macet", "snapshot_error": True,
+                            "proxy_config_error": True,
+                            "info": err_snap[:240], "clicked": False})
+        if not _stop_ok(account):
+            return selesai({"status": "macet", "stopped": True,
+                            "info": "dihentikan tepat sebelum create session Steel",
+                            "clicked": False})
+        session = create_session(
+            api_key, account_beku, settings_beku,
+            timeout=sisa_ms(60000) / 1000.0,
+            stop_check=lambda: _stop_ok(account))
         fase[0] = "session"
-        # Profile returned wajib ada, format valid, dan sama dengan
-        # profile yang diminta untuk key aktif. Beda/hilang =
-        # stop sebelum CDP/IG; profile_id hasil dikosongkan supaya
-        # pemanggil tidak menyimpan profile fork/milik lain.
-        profile_id = str(session.get("profileId") or "")
-        expected = _expected_profile(account_beku)
-        if not re.fullmatch(r"[A-Za-z0-9_-]{4,80}", profile_id):
-            return selesai({"status": "macet", "profile_missing": True,
+        if not isinstance(session, dict):
+            holder["orphan_possible"] = True
+            holder["release_unknown"] = True
+            session = None
+            return selesai({"status": "macet",
+                            "info": "respons create session bukan objek, orphan mungkin, tidak retry",
+                            "clicked": False})
+        # Profile returned: mismatch/missing fail-closed sebelum
+        # CDP/IG. First-bind boleh lanjut memakai session ini,
+        # tapi profile_id tetap kosong + CAS flag: engine lama
+        # tidak auto-bind, engine baru wajib CAS atomik.
+        decision = _profile_decision(expected_awal,
+                                     session.get("profileId"))
+        holder.update({k: decision[k] for k in (
+            "profile_id", "returned_profile_id", "expected_profile_id",
+            "profile_bind_allowed", "profile_requires_engine_cas",
+            "profile_first_bind", "profile_mismatch",
+            "profile_missing")})
+        profile_id = holder["profile_id"]  # hanya expected terverifikasi
+        sid_raw = str(session.get("id") or "")
+        if _valid_steel_id(sid_raw):
+            holder["session_id"] = sid_raw
+        if decision["profile_missing"]:
+            return selesai({"status": "macet",
                             "info": "profileId Steel tidak dikembalikan/tidak valid, stop sebelum IG",
-                            "profile_id": "", "clicked": False})
-        if expected and profile_id != expected:
-            return selesai({"status": "macet", "profile_mismatch": True,
+                            "clicked": False})
+        if decision["profile_mismatch"]:
+            return selesai({"status": "macet",
                             "info": "profileId Steel beda profile yang diminta, stop sebelum IG",
-                            "profile_id": "", "clicked": False})
-        if not re.fullmatch(r"[A-Za-z0-9_-]{4,80}",
-                            str(session.get("id") or "")):
-            # Orphan maksimum: kalau websocketUrl memuat id session,
-            # pakai itu supaya finally tetap bisa release; kalau
-            # tidak, release_unknown + timeout Steel <=5 menit.
-            m_ws = re.search(r"/sessions/([A-Za-z0-9_-]{4,80})(?:[/?#]|$)",
-                             str(session.get("websocketUrl") or ""))
-            if m_ws:
-                session = dict(session, id=m_ws.group(1))
-            else:
-                return selesai({"status": "macet", "release_unknown": True,
-                                "orphan_possible": True,
-                                "info": "session id Steel tidak valid, stop sebelum IG",
-                                "profile_id": "", "clicked": False})
-        holder["profile_id"] = profile_id
+                            "clicked": False})
+        if not _valid_steel_id(sid_raw):
+            # Session id tidak valid = orphan: pakai id websocket
+            # hanya untuk release di finally, tetap stop + flag.
+            _ws_ok, ws_sid = _websocket_valid(
+                session.get("websocketUrl"))
+            holder["orphan_possible"] = True
+            holder["release_unknown"] = True
+            if ws_sid:
+                session = dict(session, id=ws_sid)
+                holder["session_id"] = ws_sid
+            return selesai({"status": "macet",
+                            "info": "session id Steel tidak valid, orphan mungkin, stop sebelum IG, tidak retry",
+                            "clicked": False})
+        ws_ok, ws_sid = _websocket_valid(session.get("websocketUrl"))
+        if not ws_ok or (ws_sid and ws_sid != sid_raw):
+            holder["orphan_possible"] = True
+            holder["release_unknown"] = True
+            return selesai({"status": "macet",
+                            "info": "websocketUrl Steel tidak valid/beda session id, orphan mungkin, stop sebelum IG, tidak retry",
+                            "clicked": False})
+        if decision["profile_first_bind"]:
+            # Pin dihitung ulang deterministik dengan profile
+            # returned: session berikutnya (sesudah CAS engine)
+            # mengharapkan fingerprint yang sama persis.
+            pin = _fingerprint_pin(account_beku, settings_beku,
+                                   holder["returned_profile_id"])
+            if pin is None:
+                return selesai({"status": "macet",
+                                "info": "fingerprint pin first-bind rusak, stop sebelum IG",
+                                "clicked": False})
+            device = {"width": pin["width"], "height": pin["height"],
+                      "dpr": pin["dpr"], "sumber": pin["sumber"]}
+            holder["fingerprint_pin"] = pin
+            holder["device_pin"] = {k: device[k] for k in
+                                    ("width", "height", "dpr")}
+        err_snap = snapshot_berubah()
+        if err_snap:
+            return selesai({"status": "macet", "snapshot_error": True,
+                            "info": err_snap[:240], "clicked": False})
+        if not _stop_ok(account):
+            return selesai({"status": "macet", "stopped": True,
+                            "info": "dihentikan sebelum connect CDP/IG",
+                            "clicked": False})
         from playwright.sync_api import sync_playwright
         with sync_playwright() as pw:
-            if sisa_ms(30000) < 1000:
+            if sisa_ms(30000) < 1000 or not _stop_ok(account):
                 return selesai({"status": "macet",
-                                "info": "deadline total sebelum connect CDP",
-                                "profile_id": profile_id, "clicked": False})
+                                "info": "deadline/stop sebelum connect CDP",
+                                "clicked": False})
             browser = pw.chromium.connect_over_cdp(
                 session["websocketUrl"], timeout=sisa_ms(30000))
             try:
@@ -1486,11 +2276,13 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                 # profile (cookie/storage) dan menyembunyikan restore
                 # gagal. Page restore non-blank berarti profile sudah
                 # menyentuh situs (mungkin IG) sebelum readback:
-                # tutup semua, stop fail-closed, jangan inject/klik.
+                # stop fail-closed, jangan inject/klik. Close hanya
+                # bila deadline masih longgar; release server-side
+                # di finally luar adalah pengaman utama.
                 if not browser.contexts:
                     return selesai({"status": "macet",
                                     "info": "context profile Steel hilang, stop sebelum inject cookie/IG",
-                                    "profile_id": profile_id, "clicked": False})
+                                    "clicked": False})
                 context = browser.contexts[0]
                 restore_urls = []
                 for ctx in list(browser.contexts):
@@ -1498,26 +2290,44 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                         u = str(pg.url or "")
                         if u and not u.startswith(("about:blank", "data:")):
                             restore_urls.append(_url_path(u)[:80])
-                for ctx in list(browser.contexts[1:]):
-                    try: ctx.close()
-                    except Exception: pass
-                for pg in list(context.pages):
-                    try: pg.close()
-                    except Exception: pass
+                if sisa_total_ms() > 5000:
+                    for ctx in list(browser.contexts[1:]):
+                        if sisa_total_ms() <= 5000:
+                            break
+                        try:
+                            ctx.close()
+                        except Exception:
+                            pass
+                    for pg in list(context.pages):
+                        if sisa_total_ms() <= 5000:
+                            break
+                        try:
+                            pg.close()
+                        except Exception:
+                            pass
                 if restore_urls:
                     return selesai({"status": "macet",
                                     "profile_restore_touched": True,
                                     "info": "profile restore membuka page non-blank sebelum readback, stop sebelum inject/klik: "
                                             + restore_urls[0],
-                                    "profile_id": profile_id, "clicked": False})
+                                    "clicked": False})
+                if not _stop_ok(account) or not _deadline_ok(deadline, 5000):
+                    return selesai({"status": "macet",
+                                    "info": "deadline/stop sebelum buat page Steel",
+                                    "clicked": False})
                 page = context.new_page()
                 set_timeout(page, 15000)
                 # Emulasi mobile/touch di context profile yang sama:
                 # device metrics (viewport/screen/DPR/orientation)
                 # + touch. Client-hints TIDAK difabrikasi di sini;
                 # readback sesudah ini yang memutuskan fail-closed.
+                # CDP send tidak punya timeout: cek sebelum tiap send.
                 try:
+                    if not _deadline_ok(deadline, 3000):
+                        raise TimeoutError("deadline sebelum CDP emulasi")
                     cdp = context.new_cdp_session(page)
+                    if not _deadline_ok(deadline, 3000):
+                        raise TimeoutError("deadline sebelum CDP emulasi")
                     cdp.send("Emulation.setDeviceMetricsOverride", {
                         "width": device["width"],
                         "height": device["height"],
@@ -1528,27 +2338,34 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                         "screenOrientation": {"type": "portraitPrimary",
                                               "angle": 0},
                     })
+                    if not _deadline_ok(deadline, 3000):
+                        raise TimeoutError("deadline sebelum CDP touch")
                     cdp.send("Emulation.setTouchEmulationEnabled", {
                         "enabled": True, "maxTouchPoints": 5})
                 except Exception:
                     return selesai({"status": "macet",
                                     "info": "emulasi mobile/touch CDP gagal, stop sebelum inject cookie/IG",
-                                    "profile_id": profile_id, "clicked": False})
+                                    "clicked": False})
+                if not _stop_ok(account):
+                    return selesai({"status": "macet", "stopped": True,
+                                    "info": "dihentikan tepat sebelum goto about:blank",
+                                    "clicked": False})
                 try:
                     page.goto("about:blank",
                               timeout=max(1, sisa_ms(15000)))
                 except Exception:
                     return selesai({"status": "macet",
                                     "info": "about:blank gagal, fingerprint tidak terbaca, stop sebelum inject cookie/IG",
-                                    "profile_id": profile_id, "clicked": False})
+                                    "clicked": False})
                 if not str(page.url or "").startswith("about:blank"):
                     return selesai({"status": "macet",
                                     "info": "page tidak di about:blank, stop sebelum inject cookie/IG",
-                                    "profile_id": profile_id, "clicked": False})
-                # UA readback SEBELUM inject cookie + sebelum IG:
-                # mismatch apa pun = stop fail-closed.
+                                    "clicked": False})
+                # UA/fingerprint readback SEBELUM inject + IG.
                 ua_info = _ua_readback(page, account_beku, settings_beku,
-                                       device=device)
+                                       device=device,
+                                       fingerprint_pin=pin,
+                                       deadline=deadline)
                 holder["ua_effective"] = str(ua_info.get("ua") or "")[:512]
                 holder["ua_match"] = ua_info.get("ua_match") is True
                 holder["ua_platform"] = str(ua_info.get("platform") or "")
@@ -1559,57 +2376,90 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                                        ["fingerprint tidak cocok"])
                     return selesai({"status": "macet",
                                     "info": f"fingerprint UA/viewport/touch tidak cocok, stop sebelum inject cookie/IG: {alasan}"[:240],
-                                    "profile_id": profile_id, "clicked": False})
+                                    "clicked": False})
                 # Viewport tidak tautologis: bukti CDP layout +
                 # screenshot render, di luar innerWidth JS.
-                vp_ok, vp_info = _viewport_bukti_independen(page, cdp, device)
+                vp_ok, vp_info = _viewport_bukti_independen(
+                    page, cdp, device, deadline=deadline)
                 if not vp_ok:
                     holder["ua_match"] = False
                     return selesai({"status": "macet",
                                     "info": f"bukti viewport independen gagal, stop sebelum inject cookie/IG: {vp_info}"[:240],
-                                    "profile_id": profile_id, "clicked": False})
-                if account.get("_stop_check") and not account["_stop_check"]():
+                                    "clicked": False})
+                err_snap = snapshot_berubah()
+                if err_snap:
                     return selesai({"status": "macet",
+                                    "snapshot_error": True,
+                                    "info": err_snap[:240],
+                                    "clicked": False})
+                if not _stop_ok(account):
+                    return selesai({"status": "macet", "stopped": True,
                                     "info": "dihentikan sebelum bukti egress/IG",
-                                    "profile_id": profile_id, "clicked": False})
+                                    "clicked": False})
                 # Egress dari dalam session, sebelum cookie/IG.
                 eg_ok, eg_ip, eg_negara, eg_info = _egress_dalam_session(
-                    page, account_beku, deadline)
+                    page, account_beku, deadline,
+                    settings=settings_beku,
+                    stop_check=lambda: _stop_ok(account))
                 holder["egress_ip"] = eg_ip
                 holder["egress_country"] = eg_negara
+                holder["egress_verified"] = bool(eg_ok)
                 if not eg_ok:
                     return selesai({"status": "macet", "proxy_failed": True,
                                     "egress_verified": False,
                                     "info": eg_info[:240],
-                                    "profile_id": profile_id, "clicked": False})
+                                    "clicked": False})
+                err_snap = snapshot_berubah()
+                if err_snap:
+                    holder["egress_verified"] = False
+                    return selesai({"status": "macet",
+                                    "snapshot_error": True,
+                                    "info": err_snap[:240],
+                                    "clicked": False})
+                if not _stop_ok(account):
+                    return selesai({"status": "macet", "stopped": True,
+                                    "info": "dihentikan tepat sebelum goto about:blank sesudah egress",
+                                    "clicked": False})
                 try:
                     page.goto("about:blank", timeout=max(1, sisa_ms(10000)))
                 except Exception:
                     return selesai({"status": "macet",
                                     "info": "about:blank sesudah bukti egress gagal, stop sebelum inject cookie/IG",
-                                    "profile_id": profile_id, "clicked": False})
+                                    "clicked": False})
                 if not str(page.url or "").startswith("about:blank"):
                     return selesai({"status": "macet",
                                     "info": "page tidak kembali ke about:blank sesudah bukti egress, stop sebelum IG",
-                                    "profile_id": profile_id, "clicked": False})
-                if account.get("_stop_check") and not account["_stop_check"]():
-                    return selesai({"status": "macet",
+                                    "clicked": False})
+                if not _stop_ok(account):
+                    return selesai({"status": "macet", "stopped": True,
                                     "info": "dihentikan sebelum inject cookie/IG",
-                                    "profile_id": profile_id, "clicked": False})
-                # Cookie inject HANYA sesudah readback lolos.
+                                    "clicked": False})
+                # Cookie inject HANYA sesudah readback+egress lolos.
                 try:
-                    inject_ok = _inject_cookies(context, account_beku)
+                    inject_ok = _inject_cookies(
+                        context, account_beku, deadline=deadline,
+                        stop_check=lambda: _stop_ok(account))
                 except Exception:
                     inject_ok = False
                 if not inject_ok:
                     return selesai({"status": "macet",
                                     "info": account_beku.get("_inject_info") or
                                             "inject cookie gagal/tidak terverifikasi, stop sebelum IG",
-                                    "profile_id": profile_id, "clicked": False})
+                                    "clicked": False})
                 if sisa_ms(60000) < 20000:
                     return selesai({"status": "macet",
                                     "info": "deadline total sebelum buka IG",
-                                    "profile_id": profile_id, "clicked": False})
+                                    "clicked": False})
+                err_snap = snapshot_berubah()
+                if err_snap:
+                    return selesai({"status": "macet",
+                                    "snapshot_error": True,
+                                    "info": err_snap[:240],
+                                    "clicked": False})
+                if not _stop_ok(account):
+                    return selesai({"status": "macet", "stopped": True,
+                                    "info": "dihentikan tepat sebelum goto IG",
+                                    "clicked": False})
                 set_timeout(page, 15000)
                 try:
                     # Sisakan cadangan sesudah load untuk klasifikasi/
@@ -1625,22 +2475,16 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                     if _is_rate_teks(teks):
                         return selesai({"status": "rate_limit",
                                         "info": "HTTP 429 saat buka IG (bukan proxy/blank)",
-                                        "profile_id": profile_id,
                                         "clicked": False})
                     if _is_proxy_teks(teks):
-                        # Aksi IG belum terjadi: aman ganti IP + ulangi.
                         return selesai({"status": "macet",
                                         "proxy_failed": True,
                                         "info": f"proxy failed saat buka IG: {teks[:140]}",
-                                        "profile_id": profile_id,
                                         "clicked": False})
                     return selesai({"status": "macet",
                                     "network_error": True,
                                     "info": f"gagal buka IG sebelum klik (bukan proxy/feedback): {teks[:140]}",
-                                    "profile_id": profile_id,
                                     "clicked": False})
-                # Status HTTP respons utama menang atas teks halaman:
-                # 429 bukan blank_render (retry ganti IP) bukan proxy.
                 try:
                     http_status = int(resp.status) if resp is not None else 0
                 except Exception:
@@ -1648,174 +2492,175 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                 if http_status == 429:
                     return selesai({"status": "rate_limit",
                                     "info": "HTTP 429 dari IG (bukan proxy/blank)",
-                                    "profile_id": profile_id,
                                     "clicked": False})
                 tunggu = min(random.randint(2500, 4500),
                              max(0, sisa_total_ms() - 12000))
                 if tunggu > 0:
+                    if not _stop_ok(account):
+                        return selesai({"status": "macet", "stopped": True,
+                                        "info": "dihentikan sesudah goto IG sebelum klasifikasi/klik",
+                                        "clicked": False})
                     page.wait_for_timeout(tunggu)
                 set_timeout(page)
-                # Popup page lain ditutup: tidak ada page kedua yang
-                # menyentuh IG di luar emulasi/klasifikasi page ini.
-                for pg in list(context.pages):
-                    if pg is not page:
-                        try: pg.close()
-                        except Exception: pass
-                # Halaman error browser: proxy_failed HANYA kalau
-                # kode error proxy eksplisit di teks errornya.
+                # Popup page lain ditutup bila deadline longgar:
+                # tidak ada page kedua yang menyentuh IG di luar
+                # emulasi/klasifikasi page ini.
+                if sisa_total_ms() > 5000:
+                    for pg in list(context.pages):
+                        if pg is not page and sisa_total_ms() > 5000:
+                            try:
+                                pg.close()
+                            except Exception:
+                                pass
                 if str(page.url or "").startswith(
                         ("chrome-error:", "about:", "data:")):
-                    teks_page = (_page_text(page) or "")[:500]
+                    teks_page = (_page_text(page, deadline=deadline)
+                                 or "")[:500]
                     if _is_proxy_teks(teks_page):
                         return selesai({"status": "macet",
                                         "proxy_failed": True,
                                         "info": "proxy failed di session Steel (halaman error browser)",
-                                        "profile_id": profile_id,
                                         "clicked": False})
                     return selesai({"status": "macet",
                                     "network_error": True,
                                     "info": "halaman error browser sebelum klik (bukan proxy/feedback/blank)",
-                                    "profile_id": profile_id,
                                     "clicked": False})
                 # Klasifikasi scope dialog/overlay/alert/heading,
-                # BUKAN teks penuh (caption/bio/komentar tidak
-                # memicu), URL sistem saja tanpa query/target.
-                status = _classify_scoped(page)
+                # BUKAN teks penuh, URL sistem saja tanpa query.
+                status = _classify_scoped(page, deadline=deadline)
                 if status != "ok":
                     return selesai({"status": status,
                                     "info": f"halaman IG: {status} di {_url_path(page.url)[:80]}",
-                                    "profile_id": profile_id,
                                     "clicked": False})
                 if http_status >= 400:
-                    # 403/404/5xx bukan feedback, bukan blank_render
-                    # (tidak retry ganti IP), bukan proxy.
                     return selesai({"status": "macet",
                                     "http_status": http_status,
                                     "info": f"HTTP {http_status} dari IG sebelum klik (bukan proxy/blank/feedback)",
-                                    "profile_id": profile_id,
                                     "clicked": False})
-                teks_page = _page_text(page)
+                teks_page = _page_text(page, deadline=deadline)
                 if teks_page is None:
-                    return selesai({"status": "macet", "evaluate_error": True,
+                    return selesai({"status": "macet",
+                                    "evaluate_error": True,
                                     "info": "evaluate teks halaman gagal sebelum klik (bukan ok/blank/proxy)",
-                                    "profile_id": profile_id,
                                     "clicked": False})
                 if (len(teks_page.strip()) < 500 and
-                        _is_proxy_teks(teks_page) and _is_blank(page)):
+                        _is_proxy_teks(teks_page) and
+                        _is_blank(page, deadline=deadline)):
                     return selesai({"status": "macet",
                                     "proxy_failed": True,
                                     "info": "proxy failed di session Steel (teks error proxy eksplisit)",
-                                    "profile_id": profile_id,
                                     "clicked": False})
-                # Dialog jinak ditutup, lalu klasifikasi ULANG:
-                # dialog yang baru muncul/terungkap sesudah dismiss
-                # tetap tertangkap sebelum verifikasi/klik.
+                # Dialog jinak ditutup (stop/deadline/sinyal dicek
+                # di dalam, recheck sesudah tiap dismiss), lalu
+                # klasifikasi ULANG di sini juga.
                 _dismiss_dialogs(page, account, deadline=deadline)
-                status = _classify_scoped(page)
+                status = _classify_scoped(page, deadline=deadline)
                 if status != "ok":
                     return selesai({"status": status,
                                     "info": f"sesudah dismiss dialog: {status} di {_url_path(page.url)[:80]}",
-                                    "profile_id": profile_id,
                                     "clicked": False})
-                if _is_blank(page):
-                    # Beri satu kesempatan render, lalu klasifikasi
-                    # ulang + cek blank ulang sebelum vonis blank.
+                if _is_blank(page, deadline=deadline):
                     tunggu = min(1500, max(0, sisa_total_ms() - 8000))
                     if tunggu > 0:
+                        if not _stop_ok(account):
+                            return selesai({"status": "macet",
+                                            "stopped": True,
+                                            "info": "dihentikan sebelum tunggu render IG",
+                                            "clicked": False})
                         page.wait_for_timeout(tunggu)
-                    status = _classify_scoped(page)
+                    status = _classify_scoped(page, deadline=deadline)
                     if status != "ok":
                         return selesai({"status": status,
                                         "info": f"sesudah tunggu render: {status}",
-                                        "profile_id": profile_id,
                                         "clicked": False})
-                    if _is_blank(page):
+                    if _is_blank(page, deadline=deadline):
                         return selesai({"status": "blank_render",
                                         "info": "konten utama IG blank/kosong sebelum klik",
-                                        "profile_id": profile_id,
                                         "clicked": False})
                 set_timeout(page)
-                okv, infov = _verify_login_target(page, account, url, aksi)
+                if not _stop_ok(account):
+                    return selesai({"status": "macet", "stopped": True,
+                                    "info": "dihentikan sebelum verifikasi login/target",
+                                    "clicked": False})
+                okv, infov = _verify_login_target(
+                    page, account, url, aksi, deadline=deadline)
                 if not okv:
                     return selesai({"status": "login" if "login" in infov else "macet",
-                                    "info": infov,
-                                    "profile_id": profile_id,
-                                    "clicked": False})
+                                    "info": infov, "clicked": False})
+                holder["login_verified"] = True
                 if aksi is None:
-                    return selesai({"status": "ok", "login_verified": True,
+                    # Gate ok di _finalize_contract: login+UA+egress.
+                    return selesai({"status": "ok",
+                                    "login_verified": True,
                                     "info": "halaman IG bersih, login terverifikasi indikator kuat",
-                                    "profile_id": profile_id,
                                     "clicked": False})
-                if account.get("_stop_check") and not account["_stop_check"]():
+                if not _stop_ok(account):
+                    return selesai({"status": "macet", "stopped": True,
+                                    "info": "dihentikan tepat sebelum klik",
+                                    "clicked": False})
+                err_snap = snapshot_berubah()
+                if err_snap:
                     return selesai({"status": "macet",
-                                    "info": "dihentikan sebelum klik",
-                                    "profile_id": profile_id,
+                                    "snapshot_error": True,
+                                    "info": err_snap[:240],
                                     "clicked": False})
                 if sisa_total_ms() < 8000:
                     return selesai({"status": "macet",
                                     "info": "deadline total session sebelum klik",
-                                    "profile_id": profile_id,
                                     "clicked": False})
                 account["_click_attempted"] = False
                 target = _target_from_url(url, aksi)
                 set_timeout(page, 5000)
                 try:
-                    hasil = (_klik_follow(page, account, target,
-                                          timeout_ms=sisa_ms(5000))
+                    hasil = (_klik_follow(
+                                 page, account, target,
+                                 timeout_ms=sisa_ms(5000),
+                                 deadline=deadline)
                              if aksi == "follow" else
                              _klik_like(page, account, target,
-                                        timeout_ms=sisa_ms(5000)))
+                                        timeout_ms=sisa_ms(5000),
+                                        deadline=deadline))
                 except Exception as e:
                     if not account.get("_click_attempted"):
-                        # Exception scope/scroll/klasifikasi SEBELUM
-                        # klik: belum ada aksi IG, bukan uncertain.
                         return selesai({"status": "macet",
                                         "clicked": False,
-                                        "info": f"exception sebelum klik: {type(e).__name__}",
-                                        "profile_id": profile_id})
-                    return selesai({"status": "uncertain", "uncertain": True,
-                                    "clicked": True,
-                                    "info": f"exception saat/sesudah klik, tidak retry: {type(e).__name__}",
-                                    "profile_id": profile_id})
+                                        "info": f"exception sebelum klik: {type(e).__name__}"})
+                    return selesai({"status": "uncertain",
+                                    "uncertain": True, "clicked": True,
+                                    "info": f"exception saat/sesudah klik, tidak retry: {type(e).__name__}"})
                 if not hasil:
-                    status = _classify_scoped(page)
+                    status = _classify_scoped(page, deadline=deadline)
                     if status != "ok":
                         return selesai({"status": status,
                                         "info": f"sesudah buka target: {status}",
-                                        "profile_id": profile_id,
                                         "clicked": False})
                     return selesai({"status": "macet",
-                                    "info": f"tombol {aksi} tidak ketemu di scope target "
-                                            "(target hilang/private?)",
-                                    "profile_id": profile_id,
+                                    "info": f"tombol {aksi} tidak ketemu/ambigu di scope target "
+                                            "(target hilang/private/scope tidak unik?)",
                                     "clicked": False})
                 tunggu = min(random.randint(2500, 4000),
                              max(0, sisa_total_ms() - 5000))
-                if tunggu > 0:
+                if tunggu > 0 and _stop_ok(account):
                     page.wait_for_timeout(tunggu)
                 set_timeout(page, 5000)
                 # Klasifikasi DULU sesudah klik, baru dismiss dialog
-                # jinak, lalu klasifikasi ulang: dialog feedback/
-                # suspend tidak pernah ditutup sebelum terbaca.
-                status = _classify_scoped(page)
+                # jinak, lalu klasifikasi ulang.
+                status = _classify_scoped(page, deadline=deadline)
                 if status == "ok":
                     _dismiss_dialogs(page, account, deadline=deadline)
-                    status = _classify_scoped(page)
+                    status = _classify_scoped(page, deadline=deadline)
                 if status != "ok":
                     return selesai({"status": status,
                                     "info": f"sesudah {hasil}: {status}",
                                     "clicked": hasil.startswith("klik"),
-                                    "uncertain": hasil.startswith("klik"),
-                                    "profile_id": profile_id})
+                                    "uncertain": hasil.startswith("klik")})
                 if hasil.startswith("klik") and not _state_sesudah(
-                        page, aksi, target):
-                    return selesai({"status": "uncertain", "uncertain": True,
-                                    "clicked": True,
-                                    "info": "state sesudah klik tidak terverifikasi di scope target, tidak klik ulang",
-                                    "profile_id": profile_id})
+                        page, aksi, target, deadline=deadline):
+                    return selesai({"status": "uncertain",
+                                    "uncertain": True, "clicked": True,
+                                    "info": "state sesudah klik tidak terverifikasi di scope target unik, tidak klik ulang"})
                 return selesai({"status": "ok", "info": hasil,
-                                "clicked": hasil.startswith("klik"),
-                                "profile_id": profile_id})
+                                "clicked": hasil.startswith("klik")})
             finally:
                 # Lewat deadline: jangan tambah hang di close lokal,
                 # release Steel di finally luar yang mematikan
@@ -1826,106 +2671,112 @@ def _jalankan(api_key, account, settings, url, aksi=None):
                     except Exception:
                         pass
     except ProxyError as e:
-        # Proxy wajib mati/belum lengkap = config, session tidak
-        # dibuat; rotasi IP tidak memperbaiki config.
-        return selesai({"status": "macet", "info": str(e), "profile_id": "",
+        # Proxy wajib mati/belum lengkap = config pra-POST, session
+        # tidak dibuat, bukan orphan; rotasi IP tidak memperbaiki.
+        return selesai({"status": "macet", "info": str(e),
                         "proxy_failed": False, "proxy_config_error": True,
-                        "clicked": False})
+                        "steel_create_failed": False, "clicked": False})
     except SteelError as e:
-        # 401/403/429 dari Steel = urusan key Steel (cooldown/
-        # invalid), BUKAN rate_limit IG, bukan proxy, bukan blank.
-        # Proxy_failed hanya error proxy eksplisit di luar status
-        # key itu. 5xx/non-JSON: session bisa saja terbuat di
-        # server tanpa ID terbaca -> release_unknown.
-        d = {"status": "macet", "info": str(e), "profile_id": "",
-             "steel_create_failed": True,
+        # Kontrak orphan dari create_session diteruskan apa adanya:
+        # orphan/malformed = steel_create_failed False, tidak
+        # rotasi/retry; session id yang terbaca tetap di-release
+        # di finally. 401/403/429 definitif = urusan key Steel.
+        if e.session_id and not session:
+            session = {"id": e.session_id}
+            holder["session_id"] = e.session_id
+        if e.returned_profile_id:
+            holder["returned_profile_id"] = e.returned_profile_id
+            if not expected_awal:
+                holder["profile_first_bind"] = True
+                holder["profile_requires_engine_cas"] = True
+            elif e.returned_profile_id != expected_awal:
+                holder["profile_mismatch"] = True
+        holder["orphan_possible"] = bool(e.orphan_possible)
+        holder["release_unknown"] = bool(e.release_unknown)
+        holder["steel_create_failed"] = bool(e.steel_create_failed)
+        d = {"status": "macet", "info": str(e),
+             "steel_create_failed": bool(e.steel_create_failed),
              "steel_http_status": e.status_code,
+             "orphan_possible": bool(e.orphan_possible),
+             "release_unknown": bool(e.release_unknown),
+             "stopped": bool(e.stopped),
              "proxy_failed": bool(_is_proxy_teks(str(e)) and
-                                  e.status_code not in (401, 402, 403, 429)),
+                                  e.status_code not in (401, 402, 403, 429)
+                                  and not e.orphan_possible),
              "key_error": e.key_error, "clicked": False}
-        if e.status_code >= 500 or e.status_code == 0:
-            d["release_unknown"] = True
-            d["orphan_possible"] = True
         return selesai(d)
     except Exception as e:
         teks = _sanitize_teks(f"{type(e).__name__}: {e}")
         if account.get("_click_attempted"):
-            # Exception SESUDAH klik = uncertain, bukan retry IP.
             return selesai({"status": "uncertain", "uncertain": True,
                             "clicked": True,
-                            "info": f"exception sesudah klik, tidak retry: {teks[:140]}",
-                            "profile_id": holder["profile_id"]})
+                            "info": f"exception sesudah klik, tidak retry: {teks[:140]}"})
         if _is_rate_teks(teks):
             return selesai({"status": "rate_limit", "clicked": False,
-                            "info": "HTTP 429 saat buka IG (bukan proxy/blank)",
-                            "profile_id": holder["profile_id"]})
-        if _is_proxy_teks(teks):
+                            "info": "HTTP 429 saat buka IG (bukan proxy/blank)"})
+        if _is_proxy_teks(teks) and session:
             return selesai({"status": "macet", "proxy_failed": True,
-                            "info": teks[:200],
-                            "profile_id": holder["profile_id"],
-                            "clicked": False})
-        # Exception pra-klik generik = macet. Teks exception tidak
-        # pernah diklasifikasi feedback/suspend/login (URL target/
-        # caption di dalamnya bisa memicu regex palsu).
+                            "info": teks[:200], "clicked": False})
         d = {"status": "macet", "clicked": False,
              "info": (f"deadline total session/CDP {_DEADLINE_TOTAL_S} detik: "
                       if time.time() >= deadline else
-                      "exception sebelum klik: ") + teks[:140],
-             "profile_id": holder["profile_id"]}
+                      "exception sebelum klik: ") + teks[:140]}
         if fase[0] == "create" and not session:
-            # POST create gagal di network/timeout: session bisa
-            # terbuat di server tanpa ID terbaca.
-            d["release_unknown"] = True
+            # Exception tak terduga di fase create: POST bisa saja
+            # terkirim, perlakukan orphan (tidak retry/rotasi).
+            holder["orphan_possible"] = True
+            holder["release_unknown"] = True
             d["orphan_possible"] = True
+            d["release_unknown"] = True
+            d["steel_create_failed"] = False
         return selesai(d)
     finally:
         # Release budget cleanup sendiri maks 20 detik total.
-        # Sukses tanpa credits tetap sukses; gagal (termasuk
-        # 401/403/404) = release_unknown, profile tidak disimpan
-        # pemanggil, timeout session Steel <=5 menit pengaman terakhir.
+        # Release gagal = release_unknown + orphan_possible.
+        # Flag orphan preset (create malformed) TIDAK dibersihkan
+        # oleh release sukses: engine tetap tidak boleh retry.
         rel_ok, credits, rel_status = (False, None, 0)
         if session:
             rel_ok, credits, rel_status = _release_session_status(
                 api_key, session.get("id"), timeout=20)
             if credits is None:
                 credits = _credits(session)
+            if not rel_ok:
+                holder["release_unknown"] = True
+                holder["orphan_possible"] = True
         if kotak:
             d = kotak[0]
-            if session and not rel_ok:
-                d["release_unknown"] = True
-                if rel_status:
-                    d["release_http_status"] = rel_status
-            sid = str((session or {}).get("id") or "")
-            d["session_id"] = sid if re.fullmatch(
-                r"[A-Za-z0-9_-]{4,80}", sid) else ""
-            d["credits_used"] = credits
+            if session and not rel_ok and rel_status:
+                d["release_http_status"] = rel_status
+            sid = str((session or {}).get("id") or
+                      holder.get("session_id") or "")
+            holder["session_id"] = sid if _valid_steel_id(sid) else ""
             durasi = max(0.0, time.time() - mulai)
+            orphan = bool(holder.get("orphan_possible") or
+                          d.get("orphan_possible") or
+                          holder.get("release_unknown") or
+                          d.get("release_unknown"))
             if credits is not None:
-                d["cost_usd"] = round(credits, 4)
-            elif session or d.get("orphan_possible") or \
-                    d.get("release_unknown"):
-                # Budget maksimum sisi browser: orphan/release tidak
-                # terkonfirmasi ditagih session penuh (<=5 menit),
-                # bukan durasi lokal yang meremehkan biaya server.
-                d["cost_usd"] = max(round(durasi / 3600 * 0.10, 4),
-                                    _ORPHAN_COST_USD
-                                    if d.get("release_unknown") else 0.0)
+                cost = _finite_cost(credits)
+                if orphan:
+                    cost = max(cost, _ORPHAN_COST_USD)
+            elif session or orphan:
+                # Orphan/release tidak terkonfirmasi ditagih
+                # session penuh maksimum (<=5 menit), finite.
+                cost = max(round(durasi / 3600 * 0.10, 4),
+                           _ORPHAN_COST_USD if orphan else 0.0)
             else:
-                d["cost_usd"] = 0.0
+                cost = 0.0
+            d["credits_used"] = credits
+            d["cost_usd"] = round(_finite_cost(cost), 4)
             d["cost_estimasi"] = credits is None
-            if holder["egress_ip"]:
-                d.setdefault("egress_ip", holder["egress_ip"])
-                d.setdefault("egress_country", holder["egress_country"])
-            if holder["device_pin"]:
-                d.setdefault("device_pin", holder["device_pin"])
-            if holder["fingerprint"]:
-                d.setdefault("fingerprint", holder["fingerprint"])
-            # Usage mencatat UA pin + efektif di semua jalur hasil.
-            d.setdefault("ua_pin", holder["ua_pin"])
-            d.setdefault("user_agent", holder["ua_pin"])
-            d.setdefault("ua_effective", holder["ua_effective"])
-            if d.get("ua_match") is None:
-                d["ua_match"] = holder["ua_match"]
+            # Finalisasi ulang sesudah release: kontrak eksplisit
+            # + gate ok + cost orphan maksimum finite.
+            kotak[0] = _finalize_contract(d, holder, aksi=aksi)
+            kotak[0]["credits_used"] = credits
+            kotak[0]["cost_estimasi"] = credits is None
+            if session and not rel_ok and rel_status:
+                kotak[0]["release_http_status"] = rel_status
 
 
 def do_action(api_key, account, settings, action, target):

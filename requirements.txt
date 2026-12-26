@@ -1,7 +1,12 @@
 # Versi langsung dipin. Dependency transitif BELUM ter-hash:
-# requirements.lock (pip --require-hashes) belum ada dan hash
-# tidak dikarang tanpa unduhan/verifikasi. Installer + Dockerfile
-# otomatis memakai requirements.lock dengan --require-hashes
-# kalau file itu ditambahkan.
+# requirements.lock (pip --require-hashes) belum ada dan hash TIDAK
+# dikarang tanpa unduhan/verifikasi.
+# Installer + Dockerfile FAIL-CLOSED tanpa requirements.lock:
+# jalan hanya dengan pengakuan risiko eksplisit
+# PANEL_STEEL_ALLOW_UNHASHED_DEPS=1 (installer) /
+# --build-arg ALLOW_UNHASHED_DEPS=1 (Docker manual).
+# Begitu requirements.lock terverifikasi ditambahkan, installer dan
+# Dockerfile otomatis wajib memakainya dengan --require-hashes dan
+# versi di lock harus sama persis dengan pin di bawah.
 requests==2.32.3
 playwright==1.49.1

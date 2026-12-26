@@ -907,13 +907,13 @@ class TestAudit0439(unittest.TestCase):
         import steel_browser as sb
         # Audit 08:08: viewport/DPR wajib persis pin device akun
         # (akun1 = 360x800 DPR 3.0), bukan sekadar rentang mobile.
-        pin=sb._device_pin({"nama":"akun1"})
+        pin=sb._fingerprint_pin({"nama":"akun1"},dict(eng.DEFAULT_SETTINGS))
         class Page:
             url="https://www.instagram.com/target/"
             def __init__(s,dpr=None): s.dpr=pin["dpr"] if dpr is None else dpr
             def evaluate(s,x): return {"ua":eng.DEFAULT_USER_AGENT,"platform":"Android","mobile":True,"w":pin["width"],"h":pin["height"],"touch":5,
               "brands":[{"brand":"Chromium","version":"137"},{"brand":"Google Chrome","version":"137"}],
-              "hi":{"platform":"Android","mobile":True,"architecture":"arm","bitness":"64","model":"Pixel","platformVersion":"13.0.0","uaFullVersion":"137.0.0.0","fullVersionList":[{"brand":"Chromium","version":"137.0.0.0"},{"brand":"Google Chrome","version":"137.0.0.0"}]},
+              "hi":{"platform":"Android","mobile":True,"architecture":"arm","bitness":"64","model":pin["model"],"platformVersion":pin["platform_version"],"uaFullVersion":"137.0.0.0","fullVersionList":[{"brand":"Chromium","version":"137.0.0.0"},{"brand":"Google Chrome","version":"137.0.0.0"}]},
               "hi_err":"","nav_platform":"Linux armv8l","vendor":"Google Inc.","screen_w":pin["width"],"screen_h":pin["height"],"avail_w":pin["width"],"avail_h":pin["height"],"orientation":"portrait-primary","dpr":s.dpr,"coarse":True,"hover_none":True}
         info=sb._ua_readback(Page(),{"nama":"akun1"},dict(eng.DEFAULT_SETTINGS))
         self.assertTrue(info["ua_match"], info["ua_mismatch"])
@@ -1064,6 +1064,8 @@ class TestAudit0725(unittest.TestCase):
             self.assertFalse(e._gate("akun1"))
             self.assertFalse(e._gate("akun1",safe_resolve=True))  # tanpa claim_confirmed
             a["pending_task"]["claim_confirmed"]=True
+            self.assertFalse(e._gate("akun1",safe_resolve=True))  # confirmed tanpa fp tidak dipercaya
+            a["pending_task"]["fp"]=eng.credential_fp(a)
             self.assertFalse(e._gate("akun1"))  # gate klik/claim tetap tutup
             self.assertTrue(e._gate("akun1",safe_resolve=True))
     def test_budget_belum_sync_fail_closed_dan_debit_fleet(self):
@@ -1377,6 +1379,31 @@ class TestAudit0808(unittest.TestCase):
             self.assertIn("ENGINE.resolve_orphan(body.get(\"session_id\")",dash)
             self.assertIn('data-act="resolveOrphan"',dash)  # tombol UI
             self.assertIn('cmd:"resolve_orphan"',dash)
+class TestAudit0827(unittest.TestCase):
+    def test_start_all_gagal_fleet_tetap_stop(self):
+        with tempfile.TemporaryDirectory() as d:
+            st=eng.Store(d); e=eng.Engine.__new__(eng.Engine); e.store=st; e._ensure_runtime(); e.pr=eng.PrClient(st); e.wd_lock=threading.Lock()
+            a=eng.new_account("akun1"); a.update(sessionid="111111%3Aabc",stopped=True); st.accounts=[a]
+            st.settings["fleet_stopped"]=True; st.save()
+            # Proxy belum lengkap = start gagal; fleet tidak boleh terbuka.
+            self.assertNotIn("JALAN",e.start_all(reauth=True))
+            self.assertTrue(st.settings["fleet_stopped"]); self.assertTrue(a["stopped"])
+    def test_xff_peer_publik_diabaikan_hop_terakhir(self):
+        import dashboard as dash
+        h=dash.Handler.__new__(dash.Handler)
+        class H(dict):
+            def get(self,k,d=None): return super().get(k,d)
+        h.headers=H({"X-Forwarded-For":"198.51.100.7, 203.0.113.8"})
+        h.client_address=("8.8.8.8",1234)
+        self.assertEqual(h._client_ip(),"8.8.8.8")  # peer publik: XFF spoof diabaikan
+        h.client_address=("127.0.0.1",1234)
+        self.assertEqual(h._client_ip(),"203.0.113.8")  # hop terakhir, bukan korban pertama
+    def test_tombstone_masa_depan_invalid(self):
+        with tempfile.TemporaryDirectory() as d:
+            st=eng.Store(d); st.accounts=[]; st.deleted={"akun1":{"deleted_at":time.time()+86400}}; st.save()
+            st2=eng.Store(d)
+            self.assertTrue(getattr(st2,"corrupt",False) or st2.deleted=={} or "akun1" not in st2.deleted)
+
 import pathlib
 
 if __name__=="__main__": unittest.main(verbosity=1)

@@ -5,7 +5,7 @@ Setting, stok+rotasi API key (masked), creditsUsed.
 Circuit/canary/stagger/hard-cap 3 aktif (P0 Yus).
 Secret tidak dikirim ke browser kecuali file export (reauth, tanpa
 API key/password proxy). Key Egi isi sendiri, hidden."""
-import hashlib, hmac, json, math, os, re, secrets, threading, time
+import copy, hashlib, hmac, ipaddress, json, math, os, re, secrets, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 import engine as eng
@@ -39,24 +39,45 @@ LOGIN_GAGAL = {}; REAUTH_GAGAL={}
 # salah ketik pemilik). Selama terkunci, percobaan berikutnya
 # TIDAK dicatat, jadi lockout tidak bisa diperpanjang tanpa batas
 # (berakhir maks 15 menit sesudah gagal pemicu).
-def _gagal_terkunci(tabel, ip):
+def _prune_gagal(tabel, now):
+    # Hanya entri kedaluwarsa dibuang. TIDAK ada eviction entri aktif:
+    # banjir IP unik tidak boleh menggeser catatan gagal IP lain
+    # (itu membuka reset lockout). Ukuran tabel terikat cap global:
+    # reservasi di bawah berhenti mencatat sesudah 100/15 menit.
+    for k in list(tabel):
+        v = [t for t in tabel[k] if now - t < 900]
+        if v: tabel[k] = v
+        else: tabel.pop(k, None)
+def _reserve_gagal(tabel, ip):
+    """Atomik cek+catat percobaan SEBELUM password diperiksa.
+    Return timestamp reservasi, atau None kalau terkunci (per-IP
+    >=10 atau global >=100 dalam 15 menit). Reservasi ikut terhitung
+    selagi percobaan berjalan, jadi N request paralel tidak bisa
+    semua lolos cek sebelum ada yang tercatat. Percobaan saat
+    terkunci TIDAK dicatat: lockout tidak memanjang. Sukses ->
+    _sukses_gagal menghapus catatan IP itu; gagal -> reservasi
+    tetap jadi catatan gagal."""
     now = time.time()
     with LOCK:
-        for k in [k for k, v in tabel.items() if not any(now-t < 900 for t in v)]:
-            tabel.pop(k, None)  # jangan tumbuh tanpa batas
-        if len(tabel) > 10000:  # cap memori tabel lockout
-            for k in list(tabel)[:len(tabel) - 10000]:
-                tabel.pop(k, None)
-        gagal = [t for t in tabel.get(ip, []) if now-t < 900]
-        if gagal: tabel[ip] = gagal
-        else: tabel.pop(ip, None)
-        total = sum(1 for v in tabel.values() for t in v if now-t < 900)
-        return len(gagal) >= 10 or total >= 100
-def _catat_gagal(tabel, ip):
-    if _gagal_terkunci(tabel, ip): return  # terkunci: jangan perpanjang
-    with LOCK: tabel.setdefault(ip, []).append(time.time())
-def _bersihkan_gagal(tabel, ip):
+        _prune_gagal(tabel, now)
+        total = sum(len(v) for v in tabel.values())
+        if len(tabel.get(ip, [])) >= 10 or total >= 100:
+            return None
+        tabel.setdefault(ip, []).append(now)
+        return now
+def _sukses_gagal(tabel, ip):
     with LOCK: tabel.pop(ip, None)
+def _retry_after_gagal(tabel, ip):
+    """Detik sampai slot lockout bebas lagi (jujur buat 429)."""
+    now = time.time()
+    with LOCK:
+        _prune_gagal(tabel, now)
+        kandidat = []
+        v = sorted(tabel.get(ip, []))
+        if len(v) >= 10: kandidat.append(v[-10] + 900 - now)
+        semua = sorted(t for lst in tabel.values() for t in lst)
+        if len(semua) >= 100: kandidat.append(semua[-100] + 900 - now)
+        return max(1, int(max(kandidat))) if kandidat else 1
 # Etag form setting: hash field yang tampil di form Setting/Biaya.
 # Form basi (tab lama) ditolak 409, bukan menimpa setting yang lebih baru.
 _ETAG_FIELDS = ("max_jam","max_hari","jeda_menit","paralel","fleet_attempt_jam",
@@ -78,13 +99,15 @@ _SETTING_KEYS = {"settings_etag", "reauth_password", "paralel", "max_jam",
     "wd_auto", "user_agent", "proxy_on", "proxy_host", "proxy_port",
     "proxy_user", "proxy_pass", "steel_api_key"}
 _IMPORT_TOP_KEYS = {"app", "version", "settings", "accounts", "wd_log",
-                    "deleted", "rem"}
-_IMPORT_SENSITIF = {"steel_api_key", "steel_api_keys", "proxy_pass",
-                    "wallet_balance_usd", "wallet_sync_at",
-                    "steel_budget_reserved", "circuit_until",
-                    "canary_nama", "canary_until", "canary_attempts",
-                    "canary_failed", "canary_reserved",
-                    "fleet_stopped", "fleet_external_history"}
+                    "deleted", "rem", "exported_at", "export_instance"}
+# Setting dari file: HANYA ritme tugas non-sensitif yang boleh ikut,
+# bertipe+rentang ketat. Sisanya (key/proxy/wallet/budget/canary/
+# circuit/fleet/wd_auto/UA/stagger) tidak pernah dipercaya dari file
+# dan dibuang di sini, bukan cuma di engine.
+_IMPORT_SETTING_AMAN = {"max_jam": (1, 10), "max_hari": (1, 240),
+    "jeda_menit": (2, 120), "paralel": (1, 3),
+    "fleet_attempt_jam": (1, 9),
+    "fleet_attempt_hari": (1, eng.FLEET_ATTEMPT_HARI_HARD)}
 def _str_ketat(v, maks, nama):
     if not isinstance(v, str) or len(v) > maks:
         raise ValueError(f"{nama} harus teks maks {maks} karakter")
@@ -102,11 +125,16 @@ def _angka_ketat(v, nama, lo=None, hi=None):
         raise ValueError(f"{nama} di luar rentang")
     return x
 def validasi_import(text):
-    """Schema import ketat di dashboard SEBELUM engine: JSON valid
-    tanpa NaN/Infinity, top-level dikenal, accounts list dict
-    bertipe benar, credential teks terbatas, setting sensitif
-    DIBUANG (bukan dipercaya dari file). Return teks JSON bersih
-    yang diteruskan ke engine (semantik merge engine tetap)."""
+    """Schema import ketat di dashboard SEBELUM engine. Return
+    (teks_json_bersih, info). JSON tanpa NaN/Infinity, top-level
+    dikenal, akun unik (nama+sessionid), tipe/timestamp ketat
+    (kejadian lampau tidak boleh masa depan, cooldown maks 7 hari),
+    pending/wd_intent harus valid persis, setting hanya ritme aman,
+    rem (circuit/canary/fleet_stopped) ikut dengan cap 48 jam —
+    rem tidak boleh hilang diam-diam saat pindah panel. File lama
+    tanpa exported_at diterima tapi diinfo; exported_at masa depan
+    ditolak, file tua diperingatkan di info (credential/tombstone
+    basi bisa menghidupkan state lama, merge engine tetap ketat)."""
     if not isinstance(text, str) or not text.strip():
         raise ValueError("file kosong / tidak terbaca")
     if len(text) > 32 * 1024 * 1024:
@@ -123,13 +151,28 @@ def validasi_import(text):
     if asing:
         raise ValueError("field import tidak dikenal: " +
                          ", ".join(sorted(str(x)[:30] for x in asing)))
+    now = time.time(); info = []
     if "app" in data:
         _str_ketat(data["app"], 40, "app")
+        if data["app"] != "panel-steel":
+            info.append(f"app file '{data['app'][:40]}' bukan panel-steel")
     if "version" in data:
-        _angka_ketat(data["version"], "version", 0, 100)
+        v = _angka_ketat(data["version"], "version", 0, 100)
+        if data.get("app") == "panel-steel" and v > 3:
+            raise ValueError("version export panel-steel lebih baru dari panel ini")
+    if "exported_at" in data and data["exported_at"] is not None:
+        ea = _angka_ketat(data["exported_at"], "exported_at", 0, now + 300)
+        if ea and now - ea > 7 * 86400:
+            info.append(f"file export sudah {int((now-ea)//86400)} hari, "
+                        "credential/parkir di dalamnya bisa basi")
+    else:
+        info.append("file tanpa exported_at (export lama), umur file tidak terbukti")
+    if "export_instance" in data and data["export_instance"] is not None:
+        _str_ketat(data["export_instance"], 40, "export_instance")
     akun = data.get("accounts")
     if not isinstance(akun, list) or len(akun) > 5000:
         raise ValueError("accounts harus list maks 5000 akun")
+    seen_nama, seen_sess = set(), set()
     for row in akun:
         if not isinstance(row, dict) or len(row) > 100:
             raise ValueError("baris akun import harus objek maks 100 field")
@@ -138,47 +181,155 @@ def validasi_import(text):
         nama = row.get("nama") or row.get("username") or ""
         if not isinstance(nama, str) or not _NAMA_RE.fullmatch(nama.strip()):
             raise ValueError("nama akun import tidak valid")
+        canon = nama.strip().lower()
+        if canon in seen_nama:
+            raise ValueError(f"akun import dobel: {canon}")
+        seen_nama.add(canon); row["nama"] = canon
         for k in ("sessionid", "cookie_token", "cookie_kd", "cookie_door",
-                  "cookie", "user_agent"):
+                  "cookie", "user_agent", "steel_profile_id",
+                  "steel_profile_key_id", "feedback_info", "suspend_info",
+                  "rest_info", "proxy_ip", "proxy_country",
+                  "last_steel_session_id", "last_error_steel_session_id",
+                  "last_steel_status", "last_steel_action", "last_error_info"):
             if k in row and row[k] is not None:
-                _str_ketat(row[k], 4000, k)
-        for k in ("balance", "feedback_until", "suspend_recheck_at",
-                  "rest_until", "proxy_salt", "feedback_count"):
+                _str_ketat(row[k], 2000 if k in ("sessionid", "cookie_token",
+                           "cookie_kd", "cookie_door", "cookie") else 512, k)
+        sess = str(row.get("sessionid") or "").strip()
+        if sess:
+            if sess in seen_sess:
+                raise ValueError("sessionid import dobel antar akun")
+            seen_sess.add(sess)
+        for k in ("balance", "feedback_count", "proxy_salt",
+                  "please_wait_count", "account_id"):
             if k in row and row[k] is not None:
-                _angka_ketat(row[k], k)
-        for k in ("enabled", "stopped", "sesi_mati", "feedback_probe"):
+                _angka_ketat(row[k], k, -1 if k == "balance" else 0, 1e9)
+        # Timestamp kejadian lampau: masa depan = file rusak/dipalsu.
+        for k in ("last_action", "last_submit", "balance_time",
+                  "proxy_ip_time", "wd_error_time", "stopped_at",
+                  "enabled_at", "wd_intent_at", "wd_intent_cleared_at",
+                  "restored_at", "last_steel_session_at",
+                  "last_error_steel_session_at"):
+            if k in row and row[k] is not None:
+                _angka_ketat(row[k], k, 0, now + 300)
+        # Cooldown masa depan sah tapi terbatas (load engine cap 7 hari).
+        for k in ("feedback_until", "suspend_recheck_at", "rest_until"):
+            if k in row and row[k] is not None:
+                _angka_ketat(row[k], k, 0, now + 7 * 86400 + 300)
+        for k in ("enabled", "stopped", "sesi_mati", "feedback_probe",
+                  "wd_armed"):
             if k in row and not isinstance(row[k], bool):
                 raise ValueError(f"{k} harus boolean")
         for k in ("history", "attempt_history", "proxy_rotations",
-                  "queue", "claimed"):
-            if k in row and (not isinstance(row[k], list) or
-                             len(row[k]) > 5000):
-                raise ValueError(f"{k} harus list terbatas")
-        for k in ("steel_profiles", "ua_profiles", "blocked_tasks",
-                  "claimed_at", "queue_at", "pending_task", "wd_intent"):
-            if k in row and row[k] is not None and not isinstance(row[k], dict):
-                raise ValueError(f"{k} harus objek")
+                  "attempt_released"):
+            if k in row:
+                if not isinstance(row[k], list) or len(row[k]) > 2000:
+                    raise ValueError(f"{k} harus list timestamp terbatas")
+                for t in row[k]:
+                    _angka_ketat(t, k, 0, now + 300)
+        for k in ("queue", "claimed"):
+            if k in row:
+                if not isinstance(row[k], list) or len(row[k]) > 500:
+                    raise ValueError(f"{k} harus list terbatas")
+                for t in row[k]:
+                    if isinstance(t, bool) or not isinstance(t, (int, str)) \
+                            or len(str(t)) > 40:
+                        raise ValueError(f"isi {k} tidak valid")
+        for k in ("steel_profiles", "ua_profiles"):
+            if k in row and row[k] is not None:
+                if not isinstance(row[k], dict) or len(row[k]) > 50:
+                    raise ValueError(f"{k} harus objek terbatas")
+                for kk, vv in row[k].items():
+                    if len(str(kk)) > 40 or not isinstance(vv, str) or len(vv) > 512:
+                        raise ValueError(f"isi {k} tidak valid")
+        for k in ("blocked_tasks", "claimed_at", "queue_at"):
+            if k in row and row[k] is not None:
+                if not isinstance(row[k], dict) or len(row[k]) > 2000:
+                    raise ValueError(f"{k} harus objek terbatas")
+                hi = now + 7 * 86400 + 300 if k == "blocked_tasks" else now + 300
+                for kk, vv in row[k].items():
+                    if len(str(kk)) > 40:
+                        raise ValueError(f"kunci {k} tidak valid")
+                    _angka_ketat(vv, k, 0, hi)
+        if row.get("pending_task") is not None:
+            p = eng.valid_pending(row["pending_task"])
+            if not p:
+                raise ValueError(f"pending_task {canon} tidak valid, import ditolak "
+                                 "(tidak dikarantina diam-diam)")
+            row["pending_task"] = p
+        if row.get("wd_intent") is not None:
+            w = row["wd_intent"]
+            if not isinstance(w, dict) or len(w) > 20:
+                raise ValueError(f"wd_intent {canon} tidak valid")
+            _angka_ketat(w.get("amount"), "wd_intent.amount", 0.0001, 1e6)
+            _angka_ketat(w.get("created_at"), "wd_intent.created_at", 1, now + 300)
+            row["wd_intent"] = {"amount": float(w["amount"]),
+                                "created_at": float(w["created_at"])}
     bersih = {"accounts": akun}
     if isinstance(data.get("settings"), dict):
-        bersih["settings"] = {k: v for k, v in data["settings"].items()
-                              if k not in _IMPORT_SENSITIF and
-                              isinstance(k, str) and len(k) <= 60}
+        s_bersih = {}
+        for k, (lo, hi) in _IMPORT_SETTING_AMAN.items():
+            if k in data["settings"] and data["settings"][k] is not None:
+                x = _angka_ketat(data["settings"][k], f"settings.{k}", lo, hi)
+                if x != int(x):
+                    raise ValueError(f"settings.{k} harus bilangan bulat")
+                s_bersih[k] = int(x)
+        bersih["settings"] = s_bersih
     elif "settings" in data:
         raise ValueError("settings import harus objek")
-    for k in ("wd_log",):
-        if k in data:
-            if not isinstance(data[k], list) or len(data[k]) > 5000 or \
-                    any(not isinstance(x, dict) for x in data[k]):
-                raise ValueError("wd_log import harus list objek terbatas")
-            bersih[k] = data[k]
-    for k in ("deleted", "rem"):
-        if k in data:
-            if not isinstance(data[k], dict):
-                raise ValueError(f"{k} import harus objek")
-            bersih[k] = data[k]
+    if "wd_log" in data:
+        if not isinstance(data["wd_log"], list) or len(data["wd_log"]) > 5000:
+            raise ValueError("wd_log import harus list terbatas")
+        for w in data["wd_log"]:
+            if not isinstance(w, dict) or len(w) > 30:
+                raise ValueError("baris wd_log import tidak valid")
+            _angka_ketat(w.get("time"), "wd_log.time", 0, now + 300)
+            _angka_ketat(w.get("amount"), "wd_log.amount", 0, 1e9)
+            if str(w.get("status") or "") not in ("submitted", "repeated",
+                                                  "unknown", "error", "skip"):
+                raise ValueError("status wd_log import tidak dikenal")
+            for k in ("account", "wallet_masked", "message", "code",
+                      "withdrawal_id"):
+                if k in w and w[k] is not None:
+                    _str_ketat(w[k], 300, f"wd_log.{k}")
+        bersih["wd_log"] = data["wd_log"]
+    if "deleted" in data:
+        if not isinstance(data["deleted"], dict) or len(data["deleted"]) > 10000:
+            raise ValueError("deleted import harus objek terbatas")
+        for k, v in data["deleted"].items():
+            if len(str(k)) > 80 or not isinstance(v, dict) or len(v) > 100:
+                raise ValueError("tombstone import tidak valid")
+            if len(json.dumps(v, default=str)) > 64 * 1024:
+                raise ValueError("tombstone import terlalu besar")
+            if "deleted_at" in v:
+                _angka_ketat(v["deleted_at"], "deleted_at", 0, now + 300)
+        bersih["deleted"] = data["deleted"]
+    if "rem" in data and data["rem"] is not None:
+        r = data["rem"]
+        if not isinstance(r, dict) or len(r) > 20:
+            raise ValueError("rem import harus objek terbatas")
+        rem = {}
+        for k in ("circuit_until", "canary_until"):
+            if k in r and r[k] is not None:
+                rem[k] = _angka_ketat(r[k], f"rem.{k}", 0, now + 48 * 3600 + 300)
+        if r.get("canary_nama"):
+            if not isinstance(r["canary_nama"], str) or \
+                    not _NAMA_RE.fullmatch(r["canary_nama"].strip()):
+                raise ValueError("rem.canary_nama tidak valid")
+            rem["canary_nama"] = r["canary_nama"].strip().lower()
+        if "canary_attempts" in r and r["canary_attempts"] is not None:
+            rem["canary_attempts"] = int(_angka_ketat(
+                r["canary_attempts"], "rem.canary_attempts", 0, 100))
+        for k in ("canary_failed", "fleet_stopped"):
+            if k in r:
+                if not isinstance(r[k], bool):
+                    raise ValueError(f"rem.{k} harus boolean")
+                rem[k] = r[k]
+        bersih["rem"] = rem
     if "app" in data: bersih["app"] = data["app"]
     if "version" in data: bersih["version"] = data["version"]
-    return json.dumps(bersih)
+    if data.get("exported_at"): bersih["exported_at"] = float(data["exported_at"])
+    return json.dumps(bersih), "; ".join(info)
+
 
 HTML = r"""<!doctype html><html lang="id"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -301,9 +452,9 @@ document.addEventListener("click",e=>{const el=e.target.closest("[data-act]");if
  else if(a==="set"){const v=el.dataset.val;if(el.dataset.var==="tab")tab=v;else if(el.dataset.var==="filter")filter=v;else if(el.dataset.var==="histCat")histCat=v;else if(el.dataset.var==="wdFilter")wdFilter=v;gambar();}
  else if(a==="hapusAkun")hapusAkun(el.dataset.nama);
  else if(a==="resetParkir")resetParkir(el.dataset.nama);
- else if(a==="resolvePending")resolvePending(el.dataset.nama);
- else if(a==="resolveWd")resolveWd(el.dataset.nama);
- else if(a==="resolveOrphan")resolveOrphan(el.dataset.session);
+ else if(a==="resolvePending")resolvePending(el.dataset);
+ else if(a==="resolveWd")resolveWd(el.dataset);
+ else if(a==="resolveOrphan")resolveOrphan(el.dataset);
  else if(a==="keyHapus"){if(confirm("Hapus key ini dari stok?"))keyAksi("hapus",el.dataset.id);}
  else if(a==="keyReset")keyAksi("reset",el.dataset.id);
  else if(window[a])window[a]();});
@@ -352,15 +503,15 @@ function kartu(a){const[cc,bc]=kelas(a),max=data.settings.max_hari||240;
  ${a.last_steel_session_url?bukti(a.last_steel_session_url,a.last_steel_session_id,"Session terakhir"):""}
  ${a.last_error_steel_session_url&&a.last_error_steel_session_id!==a.last_steel_session_id?bukti(a.last_error_steel_session_url,a.last_error_steel_session_id,"Bukti error terakhir"):""}</div>
  ${a.info?`<p class="warn">! ${esc(a.info)}${sisa(a.feedback_until||a.suspend_recheck_at||a.rest_until)}</p>`:""}
- ${a.pending_task?`<p class="warn">⏳ Pending tugas #${esc(a.pending_task.id)} (${esc(a.pending_task.action)} → ${esc(a.pending_task.target)}), state <b>${esc(a.pending_task.state)}</b>${a.pending_manual?" — <b>perlu resolve manual</b>":""}. Cek pr.social sendiri dulu; resolve tidak klik ulang, tugas diblokir 7 hari.</p>`:""}
- ${a.wd_unknown?`<p class="warn">⇩ WD belum jelas (wd_intent tersimpan): withdraw mungkin sudah terkirim, panel tidak submit ulang. Cek saldo/wallet pr.social dulu, baru resolve manual.</p>`:""}
+ ${a.pending_task?`<p class="warn">⏳ Pending tugas #${esc(a.pending_task.id)} (${esc(a.pending_task.action)} → ${esc(a.pending_task.target)}), state <b>${esc(a.pending_task.state)}</b>, umur ${Math.floor((a.pending_age_sec||0)/60)} menit${a.pending_manual?" — <b>perlu resolve manual</b>":" — belum lewat TTL, worker/panel lain mungkin masih memproses"}. Cek pr.social sendiri dulu; resolve tidak klik ulang, tugas diblokir 7 hari.</p>`:""}
+ ${a.wd_unknown?`<p class="warn">⇩ WD belum jelas $${esc(Number(a.wd_intent_amount||0).toFixed(2))} (wd_intent tersimpan): withdraw mungkin sudah terkirim, panel tidak submit ulang. Cek saldo/wallet pr.social dulu, baru resolve manual.</p>`:""}
  <div class="actions">${a.running?`<button class="btn danger small" data-act="aksi" data-cmd="stop" data-nama="${esc(a.nama)}">■ Stop akun</button>`
   :`<button class="btn primary small" data-act="aksi" data-cmd="start" data-nama="${esc(a.nama)}">${a.tab==="akun"?"▶ Jalankan":"↻ Coba lagi"}</button>`}
  <button class="btn small" data-act="aksi" data-cmd="ganti_ip" data-nama="${esc(a.nama)}">Ganti IP</button>
  <button class="btn small" data-act="resetParkir" data-nama="${esc(a.nama)}">Reset parkir</button>
  <button class="btn small" data-act="aksi" data-cmd="toggle" data-nama="${esc(a.nama)}">${a.enabled?"Nonaktifkan":"Aktifkan"}</button>
- ${a.pending_task?`<button class="btn small danger" data-act="resolvePending" data-nama="${esc(a.nama)}">Resolve pending</button>`:""}
- ${a.wd_unknown?`<button class="btn small danger" data-act="resolveWd" data-nama="${esc(a.nama)}">Resolve WD</button>`:""}
+ ${a.pending_task?`<button class="btn small danger" data-act="resolvePending" data-nama="${esc(a.nama)}" data-pid="${esc(a.pending_task.id)}" data-state="${esc(a.pending_task.state)}" data-claimed="${esc(a.pending_task.claimed_at)}">Resolve pending</button>`:""}
+ ${a.wd_unknown?`<button class="btn small danger" data-act="resolveWd" data-nama="${esc(a.nama)}" data-amount="${esc(a.wd_intent_amount||0)}" data-created="${esc(a.wd_intent_created_at||0)}">Resolve WD</button>`:""}
  <button class="btn small" data-act="hapusAkun" data-nama="${esc(a.nama)}">Hapus</button></div></article>`;}
 function navGambar(){const st=data.stats,b=data.biaya;
  const tabs=[["dashboard","⌂","Ringkasan",""],["akun","◎","Akun",st.aktif],
@@ -408,6 +559,7 @@ function gambar(){if(!data||!data.stats)return;navGambar();
    ["Suspend",st.suspend,"Checkpoint terparkir","#e879f9","suspend"]]
    .map(([n,v,d,c,t])=>`<button class="panel kpi" data-act="set" data-var="tab" data-val="${t}"><span class="label"><span class="dot" data-bg="${c}"></span>${n}</span><b>${v}</b><span>${d}</span></button>`).join("")}</div>
   <div class="alerts">
+  ${data.disk_stale?`<div class="alert rose"><div><h3>State di disk berubah oleh proses/panel lain</h3><p>Data di layar bisa stale. Start & resolve ditahan sampai panel ini sinkron (restart panel ini, atau STOP semua lalu cek ulang). Jangan jalan dobel dua panel.</p></div></div>`:""}
   ${data.state_corrupt_no_backup?`<div class="alert rose"><div><h3>State korup tanpa backup valid — panel fail-closed</h3><p>Pulihkan state.json, akun tidak jalan.</p></div></div>`:""}${data.corrupt_restored?`<div class="alert rose"><div><h3>State korup dipulihkan dari backup</h3><p>Cek akun/parkir/pending sebelum jalan.</p></div></div>`:""}
   ${b.wallet_belum_sync?`<div class="alert rose"><div><h3>Saldo Wallet Steel belum sync</h3><p>Session ditahan (fail-closed) sampai sync di Biaya Steel.</p></div></div>`:""}
   ${b.release_unknown?`<div class="alert amber"><div><h3>${b.release_unknown} session release tidak terkonfirmasi (orphan)</h3><p>Session Steel mungkin masih hidup maks 5 menit (timeout session), biaya ditagih maksimum. Daftar + link bukti di tab Biaya Steel / Riwayat; cek di app.steel.dev, jangan buat session dobel buat akun yang sama.</p></div><button class="btn small" data-act="set" data-var="tab" data-val="biaya">Lihat orphan</button></div>`:""}
@@ -466,7 +618,7 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   ${data.orphans.slice().reverse().map(o=>`<tr><td>${o.time?new Date(o.time*1000).toLocaleString("id-ID"):"-"}</td>
    <td>${esc(o.account)}</td><td><span class="kecil">${esc(o.session_id)}</span></td>
    <td><span class="badge amber">release belum terkonfirmasi</span></td>
-   <td>${bukti(o.url,o.session_id)||"-"} <button class="btn small danger" data-act="resolveOrphan" data-session="${esc(o.session_id)}">Resolve orphan</button></td></tr>`).join("")}
+   <td>${bukti(o.url,o.session_id)||"-"} <button class="btn small danger" data-act="resolveOrphan" data-session="${esc(o.session_id)}" data-account="${esc(o.account)}" data-time="${esc(o.time||0)}">Resolve orphan</button></td></tr>`).join("")}
   </tbody></table></div>`:""}
   <div class="panel form-card mt16"><h3>Tambah stok API key</h3>
   <p>Tempel 1 key per baris, boleh 3, 4, 10, atau lebih sekaligus. Egi isi sendiri di sini, jangan lewat chat. Tersimpan hidden, tidak ditampilkan ulang.</p>
@@ -481,7 +633,7 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   ${data.accounts.filter(a=>a.wd_unknown).map(a=>`<div class="alert rose mb12"><div>
    <h3>@${esc(a.nama)} — WD belum jelas</h3>
    <p>wd_intent tersimpan sebelum POST; hasil tidak diketahui dan panel tidak submit ulang. Cek saldo pr.social + wallet dulu. Resolve hanya sesudah yakin (reauth); sesudahnya WD tidak armed sampai saldo turun.</p></div>
-   <button class="btn small danger" data-act="resolveWd" data-nama="${esc(a.nama)}">Resolve WD</button></div>`).join("")}
+   <button class="btn small danger" data-act="resolveWd" data-nama="${esc(a.nama)}" data-amount="${esc(a.wd_intent_amount||0)}" data-created="${esc(a.wd_intent_created_at||0)}">Resolve WD</button></div>`).join("")}
   <div class="chips mb12">${["semua","submitted","repeated","error","unknown"]
    .map(f=>`<button class="chip ${wdFilter===f?"on":""}" data-act="set" data-var="wdFilter" data-val="${f}">${f}</button>`).join("")}</div>
   <div class="panel table-wrap"><table class="table"><thead><tr><th>Waktu</th><th>Akun</th><th>Jumlah</th><th>Wallet</th><th>Status</th><th>Pesan</th></tr></thead><tbody>
@@ -561,12 +713,12 @@ function gambarDaftar(){let list=data.accounts.filter(a=>a.tab==="akun"&&a.nama.
  if(urut==="status")list.sort((x,y)=>(y.running-x.running)||x.nama.localeCompare(y.nama));
  $("daftar").innerHTML=`<div class="grid">${list.map(kartu).join("")||'<div class="panel empty">Tidak ada akun.</div>'}</div>`;}
 async function aksi(cmd,nama){let pw="";if(["toggle","ganti_ip","start_all","start_ulang","start","resolve_pending","resolve_wd"].includes(cmd)){pw=prompt("Password dashboard buat aksi ini:")||"";if(!pw)return;}await api("/api/aksi",{cmd,nama:nama||"",reauth_password:pw});muat();}
-async function resolvePending(nama){if(!confirm("Resolve pending "+nama+"? Pastikan sudah cek pr.social sendiri. Tugas tidak diklik ulang dan diblokir 7 hari."))return;
- const pw=prompt("Password dashboard buat resolve pending:");if(pw)await api("/api/aksi",{cmd:"resolve_pending",nama,reauth_password:pw});muat();}
-async function resolveWd(nama){if(!confirm("Resolve WD "+nama+"? Pastikan sudah cek saldo/wallet: WD mungkin sudah terkirim. Sesudah resolve, WD tidak armed sampai saldo turun."))return;
- const pw=prompt("Password dashboard buat resolve WD:");if(pw)await api("/api/aksi",{cmd:"resolve_wd",nama,reauth_password:pw});muat();}
-async function resolveOrphan(session_id){if(!confirm("Resolve orphan "+session_id+"? Pastikan session sudah dicek di app.steel.dev dan tidak hidup lagi."))return;
- const pw=prompt("Password dashboard buat resolve orphan:");if(pw)await api("/api/aksi",{cmd:"resolve_orphan",session_id,reauth_password:pw});muat();}
+async function resolvePending(d){if(!confirm("Resolve pending "+d.nama+" tugas #"+d.pid+" state "+d.state+"? Syarat: sudah cek pr.social sendiri DAN tidak ada panel/proses lain yang menjalankan akun ini. Tugas tidak diklik ulang dan diblokir 7 hari. Kalau pending berubah sejak layar dimuat, server menolak."))return;
+ const pw=prompt("Password dashboard buat resolve pending:");if(pw)await api("/api/aksi",{cmd:"resolve_pending",nama:d.nama,confirm:"RESOLVE_PENDING",expected:{id:+d.pid,state:d.state,claimed_at:+d.claimed},reauth_password:pw});muat();}
+async function resolveWd(d){if(!confirm("Resolve WD "+d.nama+" $"+Number(d.amount||0).toFixed(2)+"? Syarat: sudah cek saldo/wallet (WD mungkin sudah terkirim) DAN tidak ada panel/proses lain yang menjalankan akun ini. Sesudah resolve, WD tidak armed sampai saldo turun. Kalau wd_intent berubah sejak layar dimuat, server menolak."))return;
+ const pw=prompt("Password dashboard buat resolve WD:");if(pw)await api("/api/aksi",{cmd:"resolve_wd",nama:d.nama,confirm:"RESOLVE_WD",expected:{amount:+d.amount,created_at:+d.created},reauth_password:pw});muat();}
+async function resolveOrphan(d){if(!confirm("Resolve orphan "+d.session+" akun "+d.account+"? Syarat: session sudah dicek di app.steel.dev, tidak hidup lagi, dan tidak ada panel lain yang memakainya."))return;
+ const pw=prompt("Password dashboard buat resolve orphan:");if(pw)await api("/api/aksi",{cmd:"resolve_orphan",session_id:d.session,confirm:"RESOLVE_ORPHAN",expected:{account:d.account,time:+d.time},reauth_password:pw});muat();}
 async function resetParkir(nama){const pw=prompt("Password dashboard buat reset parkir:");if(pw)await api("/api/aksi",{cmd:"reset",nama,reauth_password:pw});muat();}
 async function hapusAkun(nama){if(!confirm("Hapus "+nama+"?"))return;const pw=prompt("Password dashboard buat hapus akun:");if(pw)await api("/api/aksi",{cmd:"hapus",nama,reauth_password:pw});muat();}
 async function tambah(){let pw=prompt("Password dashboard (tambah/perbaiki akun):")||"";if(!pw)return;
@@ -585,10 +737,13 @@ async function simpanSetting(){const pw=prompt("Password dashboard buat simpan s
 async function tesProxy(){const pw=prompt("Password dashboard buat simpan+tes proxy:");if(!pw)return;const b=settingBody();b.reauth_password=pw;await api("/api/proxy-save-test",b);muat();}
 async function unduh(path,nama,pw){const r=await fetch(path,{method:"POST",
  headers:{"Content-Type":"application/json","X-CSRF":csrf},body:JSON.stringify({reauth_password:pw||""})});
- if(!r.ok){alert("Gagal ("+r.status+")");return;}
- const b=await r.blob(),a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=nama;a.click();}
-async function exportAkun(){const pw=prompt("Password dashboard buat export:");if(pw)unduh("/api/export","panel-steel-backup.json",pw);}
-async function exportWd(){const pw=prompt("Password dashboard buat export log WD:");if(pw)unduh("/api/wd-log/export","panel-steel-wd-log.json",pw);}
+ if(!r.ok){let pesan="";try{pesan=(await r.json()).pesan||"";}catch(e){}
+  alert("Export GAGAL ("+r.status+"): "+(pesan||"tidak ada file yang dibuat"));return;}
+ const b=await r.blob(),a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=nama;a.click();
+ $("msg").textContent="Export terunduh: "+nama+" (snapshot saat export; file = akses login, simpan aman).";}
+function capWaktu(){return new Date().toISOString().replace(/[:.]/g,"-").slice(0,19);}
+async function exportAkun(){const pw=prompt("Password dashboard buat export:");if(pw)unduh("/api/export","panel-steel-backup-"+capWaktu()+".json",pw);}
+async function exportWd(){const pw=prompt("Password dashboard buat export log WD:");if(pw)unduh("/api/wd-log/export","panel-steel-wd-log-"+capWaktu()+".json",pw);}
 function ukuran(n){return n>=1048576?(n/1048576).toFixed(2)+" MB":Math.max(1,Math.round(n/1024))+" KB";}
 function setImpStatus(t,err){impStatus=t;impErr=!!err;const el=$("imp_status");
  if(el){el.textContent=t;el.className=err?"err":"";}}
@@ -599,12 +754,18 @@ async function pilihFile(input){const f=input.files&&input.files[0];
  impFile=f;setImpPct(-1);setImpStatus("File kepilih: "+f.name+" ("+ukuran(f.size)+"), lagi dicek…");
  try{const j=JSON.parse(await f.text());
   if(!j||typeof j!=="object"||Array.isArray(j))throw new Error("bukan objek JSON");
-  const asing=Object.keys(j).filter(k=>!["app","version","settings","accounts","wd_log","deleted","rem"].includes(k));
+  const asing=Object.keys(j).filter(k=>!["app","version","settings","accounts","wd_log","deleted","rem","exported_at","export_instance"].includes(k));
   if(asing.length)throw new Error("field tidak dikenal: "+asing.join(", "));
   if(!Array.isArray(j.accounts)||j.accounts.length>5000)throw new Error("accounts harus list maks 5000");
   if(j.accounts.some(a=>!a||typeof a!=="object"||!/^[A-Za-z0-9._]{1,30}$/.test(String(a.nama||a.username||"").trim())))
    throw new Error("ada nama akun tidak valid");
-  setImpStatus("✅ File siap: "+f.name+" ("+ukuran(f.size)+"), "+j.accounts.length+" akun. Tap IMPORT FILE ITU.");
+  const nama2=j.accounts.map(a=>String(a.nama||a.username).trim().toLowerCase());
+  if(new Set(nama2).size!==nama2.length)throw new Error("ada akun dobel di file");
+  let umur="tanpa exported_at (export lama, umur tidak terbukti)";
+  if(j.exported_at){const ea=+j.exported_at;
+   if(!isFinite(ea)||ea>Date.now()/1000+300)throw new Error("exported_at masa depan, file ditolak server");
+   umur="export "+new Date(ea*1000).toLocaleString("id-ID")+(Date.now()/1000-ea>7*86400?" — SUDAH >7 HARI, credential/parkir bisa basi":"");}
+  setImpStatus("✅ File siap: "+f.name+" ("+ukuran(f.size)+"), "+j.accounts.length+" akun, "+umur+". Tap IMPORT FILE ITU.");
  }catch(e){impFile=null;setImpStatus("❌ File "+f.name+" bukan JSON export ("+e.message+").",true);}}
 function importAkun(){const f=impFile||($("imp_file")&&$("imp_file").files[0]);
  if(!f){setImpStatus("❌ Pilih file dulu.",true);return;}
@@ -641,6 +802,10 @@ p{color:#9fb0c7;font-size:13px}</style><body>
 <p>Akses aman lewat HTTPS reverse proxy / Tailscale / SSH tunnel. HTTP publik tidak terenkripsi.</p>
 </body></html>"""
 
+_SETTING_SENTUH = ("steel_api_key", "steel_api_keys", "proxy_host",
+    "proxy_pass", "proxy_on", "proxy_port", "proxy_user", "wd_auto",
+    "user_agent", "max_jam", "max_hari", "jeda_menit", "paralel",
+    "fleet_attempt_jam", "fleet_attempt_hari")
 def apply_setting(body):
     if not isinstance(body,dict): raise ValueError("body setting harus objek")
     asing = set(body) - _SETTING_KEYS
@@ -658,82 +823,248 @@ def apply_setting(body):
     for k in ("paralel", "max_jam", "max_hari", "jeda_menit",
               "fleet_attempt_jam", "fleet_attempt_hari", "proxy_port"):
         if k in body and body[k] is not None:
-            _angka_ketat(body[k], k)
+            x = _angka_ketat(body[k], k)
+            if x != int(x):
+                raise ValueError(f"{k} harus bilangan bulat")
     with ENGINE.store.lock:
         return _apply_setting_locked(body)
 def _apply_setting_locked(body):
     s = ENGINE.store.settings
-    if str(body.get("steel_api_key") or "").strip():
-        eng.add_keys(s, str(body["steel_api_key"]).strip())
-    # Host proxy berubah: password lama TIDAK dikirim ke host baru.
+    # Validasi yang bisa gagal SEBELUM mutasi apa pun: dulu add_keys
+    # jalan duluan, lalu cek host proxy gagal -> key baru tertinggal
+    # di memori dan ikut tersimpan pada save berikutnya padahal
+    # setting dilaporkan ditolak.
     if "proxy_host" in body:
-        host_baru=str(body.get("proxy_host") or "").strip()
-        if host_baru and host_baru.lower()!=str(s.get("proxy_host") or "").lower() and s.get("proxy_pass") and not str(body.get("proxy_pass") or "").strip():
+        host_baru = str(body.get("proxy_host") or "").strip()
+        if host_baru and host_baru.lower() != str(s.get("proxy_host") or "").lower() \
+                and s.get("proxy_pass") \
+                and not str(body.get("proxy_pass") or "").strip():
             raise ValueError("host proxy berubah: isi ulang password proxy (password lama tidak dikirim ke host baru)")
-        s["proxy_host"]=host_baru
-    if str(body.get("proxy_pass") or "").strip():
-        s["proxy_pass"] = str(body["proxy_pass"]).strip()
-    # Partial: hanya field yang hadir yang diubah.
-    if "proxy_on" in body: s["proxy_on"]=bool(body.get("proxy_on"))
-    if "wd_auto" in body: s["wd_auto"]=bool(body.get("wd_auto"))
-    if "user_agent" in body:
-        s["user_agent"] = eng.clean_user_agent(body.get("user_agent"))
-    if "proxy_user" in body:
-        s["proxy_user"] = str(body.get("proxy_user") or "").strip()
-    for k, lo, hi in (("proxy_port",1,65535),("max_jam",1,10),("max_hari",1,240),
-                      ("jeda_menit",2,120),
-                      ("fleet_attempt_jam",1,9),("fleet_attempt_hari",1,eng.FLEET_ATTEMPT_HARI_HARD)):
-        try: s[k] = max(lo, min(hi, int(body.get(k))))
-        except (TypeError, ValueError): pass
-    try: s["paralel"] = max(1, min(eng.PARALEL_HARD_CAP, int(body.get("paralel"))))
-    except (TypeError, ValueError): pass
-    # DataImpulse port 10000 -> 823 (sticky sessid), host dibersihkan.
-    eng.normalize_settings(s)
-    eng.ensure_key_pool(s)
-    if not ENGINE.store.save(): raise ValueError("state gagal disimpan (fail-closed)")
+    # Snapshot hanya field yang disentuh form ini. Gagal simpan /
+    # exception di tengah -> field itu kembali persis; field runtime
+    # lain (fleet history, canary, circuit, budget) tidak ikut
+    # di-rollback dashboard.
+    _snap = {k: copy.deepcopy(s.get(k)) for k in _SETTING_SENTUH}
+    try:
+        if str(body.get("steel_api_key") or "").strip():
+            eng.add_keys(s, str(body["steel_api_key"]).strip())
+        if "proxy_host" in body:
+            s["proxy_host"] = str(body.get("proxy_host") or "").strip()
+        if str(body.get("proxy_pass") or "").strip():
+            s["proxy_pass"] = str(body["proxy_pass"]).strip()
+        # Partial: hanya field yang hadir yang diubah.
+        if "proxy_on" in body: s["proxy_on"]=bool(body.get("proxy_on"))
+        if "wd_auto" in body: s["wd_auto"]=bool(body.get("wd_auto"))
+        if "user_agent" in body:
+            s["user_agent"] = eng.clean_user_agent(body.get("user_agent"))
+        if "proxy_user" in body:
+            s["proxy_user"] = str(body.get("proxy_user") or "").strip()
+        for k, lo, hi in (("proxy_port",1,65535),("max_jam",1,10),("max_hari",1,240),
+                          ("jeda_menit",2,120),
+                          ("fleet_attempt_jam",1,9),("fleet_attempt_hari",1,eng.FLEET_ATTEMPT_HARI_HARD)):
+            if body.get(k) is not None:
+                s[k] = max(lo, min(hi, int(float(body[k]))))
+        if body.get("paralel") is not None:
+            s["paralel"] = max(1, min(eng.PARALEL_HARD_CAP, int(float(body["paralel"]))))
+        # DataImpulse port 10000 -> 823 (sticky sessid), host dibersihkan.
+        eng.normalize_settings(s)
+        eng.ensure_key_pool(s)
+        if not ENGINE.store.save():
+            raise ValueError("state gagal disimpan (fail-closed), setting tidak diubah")
+    except Exception:
+        for k, v in _snap.items(): s[k] = v
+        raise
     n = len(s.get("steel_api_keys") or [])
     return f"Setting tersimpan. Stok API key Steel: {n} key (rotasi otomatis)."
 
-def _stat_state():
-    """(mtime_ns, size, inode) state.json di disk, atau None.
-    Dipakai export: stat sebelum DAN sesudah export harus sama,
-    kalau proses lain menulis di tengah, hasil dibuang (409),
-    bukan export stale yang tampak sukses."""
+def _fingerprint_state():
+    """(sha256 isi, mtime_ns, size, inode) state.json, None kalau
+    tidak ada, 'rusak' kalau tidak terbaca/terlalu besar. Hash isi,
+    bukan mtime saja: tulis ulang ukuran sama + mtime sama (granular
+    filesystem / utime) tetap terdeteksi berubah."""
     try:
         st = os.stat(ENGINE.store.path)
-        return (st.st_mtime_ns, st.st_size, st.st_ino)
-    except OSError:
+        if st.st_size > 64 * 1024 * 1024: return "rusak"
+        with open(ENGINE.store.path, "rb") as f: raw = f.read()
+        return (hashlib.sha256(raw).hexdigest(), st.st_mtime_ns,
+                st.st_size, st.st_ino)
+    except FileNotFoundError:
         return None
+    except OSError:
+        return "rusak"
+def _disk_state():
+    """(data_disk_atau_None, fingerprint). Parse gagal -> ('rusak', fp).
+    Isi mengandung secret: hanya dipakai banding di memori, tidak
+    pernah dikirim/dilog."""
+    fp = _fingerprint_state()
+    if fp is None or fp == "rusak": return fp, fp
+    try:
+        with open(ENGINE.store.path, encoding="utf-8") as f:
+            data = json.load(f)
+        return (data if isinstance(data, dict) else "rusak"), fp
+    except Exception:
+        return "rusak", fp
+def _disk_stale():
+    """True kalau state di disk berubah sejak load/save proses ini
+    (proses/panel lain menulis). mtime saja tidak cukup buat export
+    (lihat _snapshot_disk_cocok), tapi buat banner + tahan start/
+    resolve ini sinyal fail-closed yang murah."""
+    try:
+        mt = os.path.getmtime(ENGINE.store.path)
+    except OSError:
+        return bool(getattr(ENGINE.store, "_disk_mtime", 0))
+    return abs(mt - getattr(ENGINE.store, "_disk_mtime", 0)) > 0.001
+def _snapshot_disk_cocok():
+    """(cocok, alasan, fingerprint). Disk dibandingkan ke snapshot
+    persisten terakhir proses ini (_snapshot_accounts/settings):
+    - disk beda dari snapshot = proses lain menulis sejak save kita
+      -> memori stale, export/resolve dari memori tidak jujur.
+    - memori boleh beda dari disk (mutasi belum tersimpan): itu
+      bukan stale, snapshot yang jadi patokan, bukan memori kini.
+    wd_log/deleted: entri disk harus sudah dikenal memori (entri
+    disk yang tidak dikenal = tulisan proses lain)."""
+    data, fp = _disk_state()
+    st = ENGINE.store
+    if data is None:
+        if getattr(st, "_snapshot_accounts", None):
+            return False, "state.json hilang dari disk", fp
+        return True, "", fp
+    if data == "rusak":
+        return False, "state.json di disk tidak terbaca/korup", fp
+    snap_a = getattr(st, "_snapshot_accounts", None)
+    if isinstance(snap_a, dict):
+        disk_a = {}
+        for row in data.get("accounts") or []:
+            if isinstance(row, dict) and row.get("nama"):
+                disk_a[str(row["nama"]).lower()] = row
+        if set(disk_a) != set(snap_a):
+            return False, "daftar akun di disk beda (proses lain menulis)", fp
+        # Banding field relevan saja: load mensanitasi state legacy
+        # (default/clamp/karantina) sehingga baris disk mentah bisa
+        # beda dari snapshot tanpa ada proses lain menulis.
+        def _relevan(r):
+            r = r or {}
+            return {
+                "sessionid": r.get("sessionid") or "",
+                "cookie_token": r.get("cookie_token") or "",
+                "cookie_kd": r.get("cookie_kd") or "",
+                "pending": eng.valid_pending(r.get("pending_task")),
+                "wd_intent": r.get("wd_intent") or None,
+                "wd_armed": r.get("wd_armed") is not False,
+                "stopped": bool(r.get("stopped")),
+                "enabled": r.get("enabled") is not False,
+                "sesi_mati": bool(r.get("sesi_mati")),
+                "feedback_until": float(r.get("feedback_until") or 0),
+                "feedback_count": int(float(r.get("feedback_count") or 0)),
+                "suspend_recheck_at": float(r.get("suspend_recheck_at") or 0),
+                "rest_until": float(r.get("rest_until") or 0),
+                "balance": float(r.get("balance") if r.get("balance") is not None else -1),
+                "blocked": r.get("blocked_tasks") or {},
+                "history": sorted(set(r.get("history") or [])),
+                "attempt": sorted(set(r.get("attempt_history") or [])),
+                "queue": sorted(str(x) for x in r.get("queue") or []),
+                "claimed": sorted(str(x) for x in r.get("claimed") or []),
+                "proxy_salt": int(float(r.get("proxy_salt") or 0)),
+                "profiles": r.get("steel_profiles") or {},
+            }
+        for nama, row in disk_a.items():
+            if _relevan(row) != _relevan(snap_a.get(nama)):
+                return False, f"akun {nama} di disk beda (proses lain menulis)", fp
+    snap_s = getattr(st, "_snapshot_settings", None)
+    if isinstance(snap_s, dict) and isinstance(data.get("settings"), dict):
+        disk_s = copy.deepcopy(data["settings"])
+        eng.normalize_settings(disk_s)
+        for k in ("max_jam", "max_hari", "jeda_menit", "paralel",
+                  "fleet_attempt_jam", "fleet_attempt_hari", "proxy_on",
+                  "proxy_host", "proxy_port", "proxy_user", "proxy_pass",
+                  "wd_auto", "user_agent", "wallet_balance_usd",
+                  "wallet_sync_at", "cost_alert_usd", "steel_budget_usd",
+                  "circuit_until", "canary_nama", "canary_until",
+                  "canary_attempts", "canary_failed", "fleet_stopped"):
+            if k in disk_s and disk_s[k] != snap_s.get(k):
+                return False, f"setting {k} di disk beda (proses lain menulis)", fp
+        def _keys(s):
+            return sorted((str(r.get("id")), str(r.get("status")),
+                           bool(r.get("enabled", True)),
+                           float(r.get("cooldown_until") or 0))
+                          for r in (s.get("steel_api_keys") or [])
+                          if isinstance(r, dict))
+        if _keys(disk_s) != _keys(snap_s):
+            return False, "stok API key di disk beda (proses lain menulis)", fp
+    mem_wd = {(w.get("time"), w.get("account"), w.get("amount"),
+               w.get("status")) for w in st.wd_log if isinstance(w, dict)}
+    for w in data.get("wd_log") or []:
+        if isinstance(w, dict) and (w.get("time"), w.get("account"),
+                w.get("amount"), w.get("status")) not in mem_wd:
+            return False, "wd_log di disk ada entri tak dikenal (proses lain menulis)", fp
+    for k, v in (data.get("deleted") or {}).items():
+        mem = (st.deleted or {}).get(k)
+        if not isinstance(mem, dict) or \
+                float(mem.get("deleted_at") or 0) < float((v or {}).get("deleted_at") or 0):
+            return False, "tombstone di disk tak dikenal (proses lain menulis)", fp
+    return True, "", fp
+
 
 class Handler(BaseHTTPRequestHandler):
     timeout = 15  # per-recv; total header/body dibatasi deadline di bawah
     def log_message(self, *a): pass
+    def _peer_ip(self):
+        raw = self.client_address[0] if self.client_address else ""
+        try:
+            ip = ipaddress.ip_address(str(raw).strip())
+        except ValueError:
+            return None
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        return ip
+    def _proxy_tepercaya(self):
+        """Header X-Forwarded-* hanya dipercaya kalau PEER TCP-nya
+        memang reverse proxy tepercaya, bukan sekadar bind loopback
+        atau env TRUST_PROXY: bind publik + TRUST_PROXY=1 dulu membuat
+        klien publik langsung bisa memalsukan XFF sesukanya.
+        - peer loopback = proxy/tunnel lokal (cloudflared/nginx
+          sehost): dipercaya.
+        - peer private (Docker bridge/LAN proxy) hanya bila
+          DASHBOARD_TRUST_PROXY=1 eksplisit.
+        - peer publik: tidak pernah, header diabaikan."""
+        ip = self._peer_ip()
+        if ip is None: return False
+        if ip.is_loopback: return True
+        return os.environ.get("DASHBOARD_TRUST_PROXY") == "1" and ip.is_private
     def _https(self):
-        # X-Forwarded-Proto hanya dipercaya dari reverse proxy lokal
-        # (bind loopback) atau bila DASHBOARD_TRUST_PROXY=1 eksplisit;
-        # dari klien publik header itu bisa dipalsukan.
-        if os.environ.get("DASHBOARD_TRUST_PROXY") != "1" and BIND not in ("127.0.0.1", "localhost", "::1"):
+        if not self._proxy_tepercaya():
             return False
-        proto = (self.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        # Ambil hop TERAKHIR: itu yang ditambah proxy tepercaya
+        # terdekat. Elemen pertama bisa disisipi klien sebelum proxy
+        # (X-Forwarded-Proto: https dari HTTP polos).
+        proto = (self.headers.get("X-Forwarded-Proto") or "").rsplit(",", 1)[-1].strip().lower()
         return proto == "https"
     def _cookie_secure(self):
         return self._https() or os.environ.get("DASHBOARD_COOKIE_SECURE") == "1"
     def _client_ip(self):
-        """IP klien buat lockout. X-Forwarded-For HANYA dipercaya
-        dalam kondisi yang sama dengan X-Forwarded-Proto (bind
-        loopback = reverse proxy lokal, atau TRUST_PROXY=1):
-        di belakang proxy, client_address adalah IP proxy yang
-        sama buat semua orang — penyerang bisa mengunci pemilik
-        sah. Dari klien publik langsung, header itu dipalsukan
-        jadi diabaikan."""
-        langsung = self.client_address[0] if self.client_address else "?"
-        if os.environ.get("DASHBOARD_TRUST_PROXY") != "1" and \
-                BIND not in ("127.0.0.1", "localhost", "::1"):
+        """IP klien buat lockout. X-Forwarded-For hanya dari peer
+        proxy tepercaya (lihat _proxy_tepercaya) dan yang diambil
+        hop TERAKHIR (ditambah proxy terdekat), BUKAN elemen
+        pertama: klien bisa mengirim 'X-Forwarded-For: <IP korban>'
+        lalu proxy menambahkan IP asli di belakangnya — elemen
+        pertama = spoof buat mengunci korban / rotasi identitas
+        bypass per-IP. Nilai harus IP valid dan dikanonikkan
+        (representasi lain dari IP sama tidak jadi identitas baru).
+        Trade-off jujur: rantai >1 proxy, hop terakhir adalah proxy
+        sebelumnya, jadi lockout per-IP bisa berbagi antar klien di
+        belakang proxy itu; cap global tetap membatasi."""
+        ip = self._peer_ip()
+        langsung = str(ip) if ip else "?"
+        if not self._proxy_tepercaya():
             return langsung
-        xff = (self.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
-        if re.fullmatch(r"[0-9a-fA-F:.]{3,45}", xff or ""):
-            return xff
-        return langsung
+        xff = (self.headers.get("X-Forwarded-For") or "").rsplit(",", 1)[-1].strip()
+        try:
+            klien = ipaddress.ip_address(xff)
+        except ValueError:
+            return langsung
+        if isinstance(klien, ipaddress.IPv6Address) and klien.ipv4_mapped:
+            klien = klien.ipv4_mapped
+        return str(klien)
     def handle_one_request(self):
         # Slow-drip header: total baca request-line+header maks 30 detik,
         # bukan 15 detik per byte. Timer dibatalkan saat do_GET/do_POST
@@ -795,6 +1126,15 @@ class Handler(BaseHTTPRequestHandler):
                     out["orphans"] = []
                 out["lock_dir"] = LOCK_DIR
                 out["instance"] = INSTANCE_ID
+                # Proses/panel lain menulis state: data di layar bisa
+                # stale. UI menampilkan banner; start/resolve dari
+                # snapshot stale ditahan server (STOP tetap boleh).
+                out["disk_stale"] = _disk_stale()
+                _wd_created = {a["nama"]: float((a.get("wd_intent") or {}).get("created_at") or 0)
+                               if isinstance(a.get("wd_intent"), dict) else 0
+                               for a in ENGINE.store.accounts}
+                for _a in out.get("accounts") or []:
+                    _a["wd_intent_created_at"] = _wd_created.get(_a.get("nama"), 0)
             out["csrf"] = sess["csrf"]
             return self._kirim(200, json.dumps(out))
         if not sess:
@@ -856,12 +1196,18 @@ class Handler(BaseHTTPRequestHandler):
         raw = b"".join(potongan)
         if path == "/login":
             ip = self._client_ip()
-            if _gagal_terkunci(LOGIN_GAGAL, ip):
-                return self._kirim(429, "Terlalu banyak gagal login. Tunggu maks 15 menit.",
-                                   "text/html; charset=utf-8")
+            if _reserve_gagal(LOGIN_GAGAL, ip) is None:
+                tunggu = _retry_after_gagal(LOGIN_GAGAL, ip)
+                return self._kirim(429,
+                    f"Login terkunci sementara (maks 10 gagal/15 menit per IP, "
+                    f"100 global — bisa juga karena serangan dari IP lain). "
+                    f"Coba lagi dalam ±{max(1, tunggu//60)} menit; percobaan "
+                    f"selama terkunci tidak memperpanjang lockout.",
+                    "text/html; charset=utf-8",
+                    headers={"Retry-After": str(tunggu)})
             pw = (parse_qs(raw.decode(errors="ignore")).get("password") or [""])[0]
             if PASSWORD and hmac.compare_digest(pw.encode(), PASSWORD.encode()):
-                _bersihkan_gagal(LOGIN_GAGAL, ip)
+                _sukses_gagal(LOGIN_GAGAL, ip)
                 token = secrets.token_urlsafe(32); now = time.time()
                 with LOCK:
                     # Buang yang kedaluwarsa/idle dulu; sesi AKTIF tidak
@@ -879,7 +1225,7 @@ class Handler(BaseHTTPRequestHandler):
                 secure = "; Secure" if self._cookie_secure() else ""
                 return self._kirim(302, b"", headers={"Location":"/",
                     "Set-Cookie":f"panel_steel={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=86400{secure}"})
-            _catat_gagal(LOGIN_GAGAL, ip)
+            # Reservasi di awal sudah tercatat sebagai gagal ini.
             ENGINE.store.log("Login dashboard GAGAL.", "sistem")
             time.sleep(1)
             return self._kirim(401, "Password salah. <a href='/'>Coba lagi</a>", "text/html; charset=utf-8")
@@ -903,12 +1249,34 @@ class Handler(BaseHTTPRequestHandler):
             except Exception: return self._kirim(400, json.dumps({"pesan":"JSON tidak valid"}))
             if not isinstance(body,dict): return self._kirim(400, json.dumps({"pesan":"body harus objek JSON"}))
         ip = self._client_ip()
-        terkunci = _gagal_terkunci(REAUTH_GAGAL, ip)
-        reauth = bool(PASSWORD) and not terkunci and hmac.compare_digest(
-            str(body.get("reauth_password") or "").encode(), PASSWORD.encode())
-        if body.get("reauth_password") and not reauth and not terkunci:
-            _catat_gagal(REAUTH_GAGAL, ip)  # saat terkunci tidak dicatat: lockout tidak memanjang
-        elif reauth: _bersihkan_gagal(REAUTH_GAGAL, ip)
+        # Reauth hanya dihitung/diperiksa untuk aksi yang memang
+        # membutuhkannya. Dulu password basi di body aksi tanpa
+        # reauth (stop/cek/logout) ikut tercatat gagal dan bisa
+        # mengunci pemilik; sebaliknya saat terkunci pesan lama
+        # "password salah" padahal password bisa benar.
+        _cmd = body.get("cmd") if path == "/api/aksi" else None
+        butuh_reauth = path in ("/api/tambah", "/api/keys", "/api/wallet",
+                                "/api/setting", "/api/proxy-save-test",
+                                "/api/export", "/api/wd-log/export",
+                                "/api/import") or _cmd in (
+            "toggle", "ganti_ip", "start_all", "start_ulang", "start",
+            "hapus", "reset", "resolve_pending", "resolve_wd",
+            "resolve_orphan")
+        reauth = False
+        if butuh_reauth:
+            if _reserve_gagal(REAUTH_GAGAL, ip) is None:
+                tunggu = _retry_after_gagal(REAUTH_GAGAL, ip)
+                return self._kirim(429, json.dumps({"pesan":
+                    f"Aksi berpassword terkunci sementara (maks 10 gagal/"
+                    f"15 menit per IP, 100 global). Coba lagi dalam "
+                    f"±{max(1, tunggu//60)} menit; percobaan selama "
+                    f"terkunci tidak memperpanjang lockout."}),
+                    headers={"Retry-After": str(tunggu)})
+            reauth = bool(PASSWORD) and hmac.compare_digest(
+                str(body.get("reauth_password") or "").encode(),
+                PASSWORD.encode())
+            if reauth: _sukses_gagal(REAUTH_GAGAL, ip)
+            # Gagal/kosong: reservasi tetap tercatat sebagai gagal.
         try:
             if path == "/api/logout":
                 with LOCK: SESSIONS.pop(token, None)
@@ -966,11 +1334,22 @@ class Handler(BaseHTTPRequestHandler):
                 with ENGINE.store.lock:
                     if not _etag_cocok(body):
                         return self._kirim(409, json.dumps({"pesan":"Form Biaya basi (setting berubah di tempat lain). Data dimuat ulang, cek lalu simpan lagi."}))
-                    s["wallet_balance_usd"]=saldo; s["cost_alert_usd"]=alert; s["steel_budget_usd"]=budget
-                    s["wallet_sync_at"] = time.time()
-                    if not ENGINE.store.save(): return self._kirim(500, json.dumps({"pesan":"state gagal disimpan"}))
+                    _snap_w = {k: s.get(k) for k in ("wallet_balance_usd",
+                        "cost_alert_usd", "steel_budget_usd", "wallet_sync_at")}
+                    try:
+                        s["wallet_balance_usd"]=saldo; s["cost_alert_usd"]=alert; s["steel_budget_usd"]=budget
+                        s["wallet_sync_at"] = time.time()
+                        if not ENGINE.store.save():
+                            raise ValueError("state gagal disimpan")
+                    except Exception:
+                        # Rollback field Wallet saja: sync gagal tidak
+                        # boleh ikut tersimpan pada save berikutnya.
+                        s.update(_snap_w)
+                        return self._kirim(500, json.dumps({"pesan":"state gagal disimpan, saldo Wallet tidak diubah"}))
                 b = eng.biaya_summary(ENGINE.store)
-                pesan = f"Saldo Wallet tersync. Estimasi sisa kredit ${b['sisa_estimasi']:.4f}."
+                sisa = b.get("sisa_estimasi")
+                pesan = ("Saldo Wallet tersync. Estimasi sisa kredit "
+                         + (f"${sisa:.4f}." if sisa is not None else "belum terhitung."))
             elif path == "/api/aksi":
                 cmd, nama = body.get("cmd"), body.get("nama") or ""
                 if cmd not in ("start", "stop", "start_all", "start_ulang",
@@ -983,15 +1362,140 @@ class Handler(BaseHTTPRequestHandler):
                     return self._kirim(400, json.dumps({"pesan":"nama akun tidak valid"}))
                 if cmd in ("toggle","ganti_ip","start_all","start_ulang","start","hapus","reset","resolve_pending","resolve_wd","resolve_orphan") and not reauth:
                     return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
-                pesan = {"start":lambda:ENGINE.start(nama,reauth=reauth),"stop":lambda:ENGINE.stop(nama),
-                         "start_all":lambda:ENGINE.start_all(reauth=reauth),"start_ulang":lambda:ENGINE.start_ulang(reauth=reauth),
-                         "stop_all":ENGINE.stop_all,"hapus":lambda:ENGINE.delete_account(nama,reauth=reauth),
-                         "toggle":lambda:ENGINE.toggle_enabled(nama),
-                         "reset":lambda:ENGINE.reset_parkir(nama, reauth=reauth),
-                         "ganti_ip":lambda:ENGINE.ganti_ip(nama, reauth=reauth),"cek":ENGINE.cek,"resolve_pending":lambda:ENGINE.resolve_pending(nama,reauth=reauth),
-                         "resolve_wd":lambda:ENGINE.resolve_wd_intent(nama,reauth=reauth),
-                         "resolve_orphan":lambda:ENGINE.resolve_orphan(body.get("session_id"),reauth=reauth),
-                         }[cmd]()
+                nama = nama.strip().lower() if isinstance(nama, str) else ""
+                # --- safe-resolve eksplisit: confirm token + expected
+                # snapshot dari layar. Pending/wd/orphan berubah sejak
+                # layar dimuat (worker/panel lain) -> 409, tidak ada
+                # yang di-resolve dari data basi.
+                if cmd in ("resolve_pending", "resolve_wd", "resolve_orphan"):
+                    token = {"resolve_pending": "RESOLVE_PENDING",
+                             "resolve_wd": "RESOLVE_WD",
+                             "resolve_orphan": "RESOLVE_ORPHAN"}[cmd]
+                    exp = body.get("expected")
+                    if body.get("confirm") != token or not isinstance(exp, dict):
+                        return self._kirim(400, json.dumps({"pesan":
+                            "Resolve ditolak: konfirmasi eksplisit + snapshot "
+                            "expected wajib (muat ulang layar, cek lagi, lalu resolve)."}))
+                    disk, _fp = _disk_state()
+                    if disk == "rusak":
+                        return self._kirim(409, json.dumps({"pesan":
+                            "Resolve ditolak: state.json di disk tidak terbaca. "
+                            "Pulihkan/restart panel dulu."}))
+                    disk_akun = None
+                    if isinstance(disk, dict):
+                        disk_akun = next((r for r in disk.get("accounts") or []
+                                          if isinstance(r, dict) and
+                                          str(r.get("nama") or "").lower() == nama), None)
+                        if nama and disk_akun is None:
+                            return self._kirim(409, json.dumps({"pesan":
+                                "Resolve ditolak: akun tidak ada di state disk "
+                                "(dihapus/proses lain). Restart panel ini untuk sinkron."}))
+                    a = ENGINE.store.find(nama) if nama else None
+                    _snap_r = None
+                    if cmd == "resolve_pending":
+                        p = eng.valid_pending((a or {}).get("pending_task"))
+                        if not p:
+                            return self._kirim(409, json.dumps({"pesan":"Tidak ada pending kini (sudah berubah/selesai). Muat ulang layar."}))
+                        if exp.get("id") != p["id"] or exp.get("state") != p["state"] or \
+                                abs(float(exp.get("claimed_at") or 0) - p["claimed_at"]) > 0.001:
+                            return self._kirim(409, json.dumps({"pesan":"Pending berubah sejak layar dimuat, resolve ditolak. Cek ulang pending kini."}))
+                        if disk_akun is not None:
+                            pd = eng.valid_pending(disk_akun.get("pending_task"))
+                            if not pd or pd["id"] != p["id"] or pd["state"] != p["state"]:
+                                return self._kirim(409, json.dumps({"pesan":"Pending di disk beda dari layar (proses/panel lain). Resolve ditolak, restart panel ini untuk sinkron."}))
+                        _snap_r = (a, {k: copy.deepcopy(a.get(k)) for k in
+                                       ("pending_task", "blocked_tasks",
+                                        "rest_until", "rest_info")})
+                    elif cmd == "resolve_wd":
+                        w = (a or {}).get("wd_intent")
+                        if not isinstance(w, dict):
+                            return self._kirim(409, json.dumps({"pesan":"Tidak ada wd_intent kini (sudah berubah/selesai). Muat ulang layar."}))
+                        if abs(float(exp.get("amount") or 0) - float(w.get("amount") or 0)) > 0.0001 or \
+                                abs(float(exp.get("created_at") or 0) - float(w.get("created_at") or 0)) > 0.001:
+                            return self._kirim(409, json.dumps({"pesan":"wd_intent berubah sejak layar dimuat, resolve ditolak. Cek ulang saldo/wallet."}))
+                        if disk_akun is not None:
+                            wd = disk_akun.get("wd_intent")
+                            if not isinstance(wd, dict) or \
+                                    abs(float(wd.get("created_at") or 0) - float(w.get("created_at") or 0)) > 0.001:
+                                return self._kirim(409, json.dumps({"pesan":"wd_intent di disk beda dari layar (proses/panel lain). Resolve ditolak, restart panel ini untuk sinkron."}))
+                        _snap_r = (a, {k: copy.deepcopy(a.get(k)) for k in
+                                       ("wd_intent", "wd_armed",
+                                        "wd_intent_cleared_at", "wd_error_time")})
+                    else:  # resolve_orphan
+                        sid = str(body.get("session_id") or "")
+                        kini = next((o for o in ENGINE.orphan_sessions()
+                                     if o.get("session_id") == sid), None)
+                        if not kini:
+                            return self._kirim(409, json.dumps({"pesan":"Orphan tidak ada kini (sudah di-resolve/berubah). Muat ulang layar."}))
+                        if str(exp.get("account") or "") != str(kini.get("account") or "") or \
+                                abs(float(exp.get("time") or 0) - float(kini.get("time") or 0)) > 0.001:
+                            return self._kirim(409, json.dumps({"pesan":"Orphan berubah sejak layar dimuat, resolve ditolak. Cek ulang di app.steel.dev."}))
+                        if isinstance(disk, dict):
+                            cocok = any(isinstance(u, dict) and
+                                        eng.clean_steel_session_id(u.get("session_id")) == sid and
+                                        u.get("release_unknown") and
+                                        not u.get("orphan_resolved")
+                                        for u in disk.get("steel_usage") or [])
+                            if not cocok:
+                                return self._kirim(409, json.dumps({"pesan":"Orphan di disk beda dari layar (proses/panel lain). Resolve ditolak, restart panel ini untuk sinkron."}))
+                        _snap_r = ("usage", copy.deepcopy(ENGINE.store.steel_usage))
+                    try:
+                        pesan = {"resolve_pending": lambda: ENGINE.resolve_pending(nama, reauth=reauth),
+                                 "resolve_wd": lambda: ENGINE.resolve_wd_intent(nama, reauth=reauth),
+                                 "resolve_orphan": lambda: ENGINE.resolve_orphan(body.get("session_id"), reauth=reauth)}[cmd]()
+                    except Exception as e:
+                        # Save exception (bukan False): engine belum
+                        # tentu rollback. Kembalikan snapshot dashboard
+                        # supaya resolve gagal tidak ikut tersimpan
+                        # pada save berikutnya.
+                        if _snap_r and _snap_r[0] == "usage":
+                            ENGINE.store.steel_usage = _snap_r[1]
+                        elif _snap_r:
+                            _snap_r[0].update(_snap_r[1])
+                        return self._kirim(500, json.dumps({"pesan":
+                            f"Resolve gagal ({type(e).__name__}), state dikembalikan, tidak ada yang di-resolve."}))
+                elif cmd in ("start", "start_all", "start_ulang"):
+                    # Start atomik terhadap quiesce dari sisi cmd:
+                    # pegang _mutation_lock engine selama start, jadi
+                    # import/resolve/reset (quiesce) tidak bisa mulai
+                    # di tengah start_all yang sudah membuka fleet /
+                    # membersihkan STOP. Quiesce yang sudah jalan ->
+                    # start ditahan utuh tanpa efek samping, bukan
+                    # separuh jalan lalu ditahan.
+                    if _disk_stale():
+                        return self._kirim(409, json.dumps({"pesan":
+                            "Start ditahan: state di disk berubah oleh proses/panel lain, "
+                            "data layar bisa stale. Restart panel ini (atau STOP semua lalu cek ulang) sebelum start."}))
+                    _mlock = getattr(ENGINE, "_mutation_lock", None)
+                    if _mlock is not None and not _mlock.acquire(timeout=2):
+                        return self._kirim(409, json.dumps({"pesan":
+                            "Start ditahan: mutasi/import/resolve lagi jalan (quiesce). "
+                            "Tidak ada akun yang dijalankan, coba lagi sebentar."}))
+                    try:
+                        pesan = {"start": lambda: ENGINE.start(nama, reauth=reauth),
+                                 "start_all": lambda: ENGINE.start_all(reauth=reauth),
+                                 "start_ulang": lambda: ENGINE.start_ulang(reauth=reauth)}[cmd]()
+                    finally:
+                        if _mlock is not None: _mlock.release()
+                elif cmd in ("hapus", "reset", "ganti_ip") or (
+                        cmd == "toggle" and
+                        (ENGINE.store.find(nama) or {}).get("enabled") is False):
+                    # Aksi permisif/destruktif dari snapshot stale
+                    # ditahan. Menonaktifkan/STOP (restriktif) tetap
+                    # boleh kapan pun.
+                    if _disk_stale():
+                        return self._kirim(409, json.dumps({"pesan":
+                            "Aksi ditahan: state di disk berubah oleh proses/panel lain, "
+                            "data layar bisa stale. Restart panel ini untuk sinkron dulu."}))
+                    pesan = {"hapus": lambda: ENGINE.delete_account(nama, reauth=reauth),
+                             "reset": lambda: ENGINE.reset_parkir(nama, reauth=reauth),
+                             "ganti_ip": lambda: ENGINE.ganti_ip(nama, reauth=reauth),
+                             "toggle": lambda: ENGINE.toggle_enabled(nama)}[cmd]()
+                else:
+                    pesan = {"stop": lambda: ENGINE.stop(nama),
+                             "stop_all": ENGINE.stop_all,
+                             "toggle": lambda: ENGINE.toggle_enabled(nama),
+                             "cek": ENGINE.cek}[cmd]()
             elif path == "/api/setting":
                 if not reauth: return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 with ENGINE.store.lock:  # cek etag + simpan atomik thd perubahan lain
@@ -1004,79 +1508,112 @@ class Handler(BaseHTTPRequestHandler):
                     if not _etag_cocok(body):
                         return self._kirim(409, json.dumps({"pesan":"Form Setting basi (setting berubah di tempat lain). Data dimuat ulang, cek lalu simpan lagi."}))
                     apply_setting(body)
-                s = ENGINE.store.settings
+                # Setting SUDAH tersimpan sebelum tes (nama tombol
+                # SIMPAN + TES): hasil tes apa pun, pesan harus jujur
+                # bahwa setting tidak di-rollback oleh tes gagal.
+                with ENGINE.store.lock:
+                    s = copy.deepcopy(ENGINE.store.settings)
                 kurang = eng.proxy_missing(s)
                 if kurang:
-                    pesan = ("Proxy WAJIB tapi belum lengkap: "
+                    pesan = ("Setting tersimpan, tapi proxy WAJIB belum lengkap: "
                              + ", ".join(kurang))
                 elif not ENGINE._debit_external(None,"dashboard_proxy_test"):
-                    pesan = "Tes proxy ditahan attempt budget fleet."
+                    pesan = "Setting tersimpan. Tes proxy ditahan attempt budget fleet (proxy belum terbukti)."
                 else:
                     url = eng.proxy_url(s, "tes")
                     ok, ip, info = eng.test_proxy_url(url, timeout=20)
-                    pesan = (f"Tes proxy OK ({s['proxy_host']}:"
+                    pesan = (f"Setting tersimpan. Tes proxy OK ({s['proxy_host']}:"
                              f"{s['proxy_port']}), IP keluar {ip}"
-                             if ok else f"Tes proxy GAGAL: {info}")
+                             if ok else
+                             f"Setting TETAP tersimpan, tes proxy GAGAL: {info}. "
+                             "Akun tetap tidak jalan sampai proxy terbukti.")
             elif path == "/api/export":
                 if not reauth: return self._kirim(403, json.dumps({"pesan":"password salah"}))
-                # Tolak export korup/stale: state korup tanpa backup =
-                # data tidak utuh; file state di disk lebih baru dari
-                # memori = proses lain menulis, export bakal ketinggalan.
                 st = ENGINE.store
                 if getattr(st, "state_corrupt_no_backup", False):
-                    return self._kirim(409, json.dumps({"pesan":"Export ditolak: state korup tanpa backup valid. Pulihkan state.json dulu."}))
-                stat_awal = _stat_state()
-                mt = stat_awal[0] / 1e9 if stat_awal else 0
-                if mt and abs(mt - getattr(st, "_disk_mtime", 0)) > 0.001:
-                    return self._kirim(409, json.dumps({"pesan":"Export ditolak: state di disk berubah oleh proses lain (stale). Restart panel lalu export lagi."}))
-                data_export = ENGINE.export_data()
-                # Race stale: proses lain menulis selagi export
-                # dibuat -> buang hasil, jangan kirim snapshot campur.
-                if _stat_state() != stat_awal or \
-                        getattr(st, "state_corrupt_no_backup", False):
-                    return self._kirim(409, json.dumps({"pesan":"Export ditolak: state berubah selagi export dibuat (proses lain menulis). Coba lagi."}))
-                isi = json.dumps(data_export, indent=1)
-                cek = json.loads(isi)  # validasi hasil sebelum dikirim
-                if cek.get("app") != "panel-steel" or not isinstance(cek.get("accounts"), list) \
-                   or any(not isinstance(a, dict) or not a.get("nama") for a in cek["accounts"]):
-                    return self._kirim(500, json.dumps({"pesan":"Export ditolak: hasil export tidak valid."}))
+                    return self._kirim(409, json.dumps({"pesan":"Export ditolak: state korup tanpa backup valid. Pulihkan state.json dulu. Tidak ada file dibuat."}))
+                # Snapshot konsisten: store.lock dipegang selama
+                # fingerprint+export+validasi (export_data flock
+                # lintas proses + deepcopy di bawah lock yang sama).
+                # Sebelum: disk harus cocok snapshot persisten kita
+                # (proses lain menulis = memori stale, mtime saja
+                # tidak cukup). Sesudah: fingerprint hash isi harus
+                # sama persis, kalau berubah hasil dibuang.
+                with st.lock:
+                    cocok, alasan, fp_awal = _snapshot_disk_cocok()
+                    if not cocok:
+                        return self._kirim(409, json.dumps({"pesan":
+                            f"Export ditolak: {alasan}. Restart panel ini untuk sinkron, lalu export lagi. Tidak ada file dibuat."}))
+                    try:
+                        data_export = ENGINE.export_data()
+                    except ValueError as e:
+                        return self._kirim(409, json.dumps({"pesan":
+                            f"Export ditolak: {e}. Tidak ada file dibuat."}))
+                    if _fingerprint_state() != fp_awal or \
+                            getattr(st, "state_corrupt_no_backup", False):
+                        return self._kirim(409, json.dumps({"pesan":"Export ditolak: state berubah selagi export dibuat (proses lain menulis). Coba lagi. Tidak ada file dibuat."}))
+                    data_export["exported_at"] = time.time()
+                    data_export["export_instance"] = INSTANCE_ID
+                    isi = json.dumps(data_export, indent=1)
+                    cek = json.loads(isi)  # validasi hasil sebelum dikirim
+                    _sensitif = {"steel_api_key", "steel_api_keys", "proxy_pass",
+                                 "wallet_balance_usd", "wallet_sync_at"}
+                    _nama_cek = [a.get("nama") for a in cek.get("accounts") or []
+                                 if isinstance(a, dict)]
+                    if cek.get("app") != "panel-steel" or \
+                            not isinstance(cek.get("accounts"), list) or \
+                            len(_nama_cek) != len(cek["accounts"]) or \
+                            len(set(_nama_cek)) != len(_nama_cek) or \
+                            any(not n or not _NAMA_RE.fullmatch(str(n)) for n in _nama_cek) or \
+                            _sensitif & set((cek.get("settings") or {}).keys()):
+                        return self._kirim(500, json.dumps({"pesan":"Export ditolak: hasil export tidak valid / memuat field sensitif. Tidak ada file dibuat."}))
                 ENGINE.store.log("Export semua akun dari dashboard.", "sistem")
                 return self._kirim(200, isi,
-                    headers={"Content-Disposition":"attachment; filename=panel-steel-backup.json"})
+                    headers={"Content-Disposition":"attachment; filename=panel-steel-backup.json",
+                             "X-Exported-At": str(int(data_export["exported_at"]))})
             elif path == "/api/wd-log/export":
                 if not reauth: return self._kirim(403, json.dumps({"pesan":"password salah"}))
                 if getattr(ENGINE.store, "state_corrupt_no_backup", False):
-                    return self._kirim(409, json.dumps({"pesan":"Export ditolak: state korup tanpa backup valid."}))
-                import copy as _cp
-                stat_awal = _stat_state()
+                    return self._kirim(409, json.dumps({"pesan":"Export ditolak: state korup tanpa backup valid. Tidak ada file dibuat."}))
                 with ENGINE.store.lock:
-                    _wd = _cp.deepcopy(list(reversed(ENGINE.store.wd_log)))
+                    cocok, alasan, fp_awal = _snapshot_disk_cocok()
+                    if not cocok:
+                        return self._kirim(409, json.dumps({"pesan":
+                            f"Export log WD ditolak: {alasan}. Restart panel ini untuk sinkron. Tidak ada file dibuat."}))
+                    _wd = copy.deepcopy(list(reversed(ENGINE.store.wd_log)))
                     _wd_unknown = sum(1 for a in ENGINE.store.accounts
                                       if a.get("wd_intent"))
-                if _stat_state() != stat_awal:
-                    return self._kirim(409, json.dumps({"pesan":"Export log WD ditolak: state berubah selagi export (proses lain menulis). Coba lagi."}))
-                # Konsisten dengan export akun: snapshot di bawah lock
-                # yang sama, stale race ditolak. Header memberi tahu
-                # ada WD unknown yang belum resolve (log saja tidak
-                # membuktikan WD selesai).
+                    if _fingerprint_state() != fp_awal:
+                        return self._kirim(409, json.dumps({"pesan":"Export log WD ditolak: state berubah selagi export (proses lain menulis). Coba lagi. Tidak ada file dibuat."}))
+                # Header memberi tahu ada WD unknown yang belum
+                # resolve (log saja tidak membuktikan WD selesai).
                 return self._kirim(200, json.dumps(_wd, indent=1),
                     headers={"Content-Disposition":"attachment; filename=panel-steel-wd-log.json",
-                             "X-WD-Unknown": str(_wd_unknown)})
+                             "X-WD-Unknown": str(_wd_unknown),
+                             "X-Exported-At": str(int(time.time()))})
             elif path == "/api/import":
                 if not reauth:
                     return self._kirim(403, json.dumps({"pesan":"password dashboard salah"}))
                 try:
-                    # Schema ketat dashboard dulu (tipe/ukuran/field
-                    # dikenal, setting sensitif dibuang), baru engine.
-                    teks_bersih = validasi_import(body.get("text") or "")
+                    # Schema ketat dashboard dulu, baru engine.
+                    teks_bersih, info_import = validasi_import(body.get("text") or "")
                     baru, ganti = ENGINE.import_data(teks_bersih)
                 except ValueError as e:
                     return self._kirim(400, json.dumps({"pesan":str(e)}))
-                pesan = f"Import OK: {baru} akun baru, {ganti} diganti. Stok API key lama dipertahankan."
+                pesan = (f"Import OK: {baru} akun baru, {ganti} diganti. "
+                         "Stok API key + proxy + wallet lama dipertahankan; "
+                         "rem circuit/canary/fleet dari file diterapkan ketat."
+                         + (f" Catatan file: {info_import}." if info_import else ""))
             else:
                 return self._kirim(404, json.dumps({"pesan":"tidak ketemu"}))
         except ValueError as e:
             pesan = str(e)
+        except Exception as e:
+            # Jujur gagal, bukan koneksi putus tanpa pesan. Detail
+            # exception tidak dikirim (bisa memuat path/secret).
+            return self._kirim(500, json.dumps({"pesan":
+                f"Aksi gagal di server ({type(e).__name__}). "
+                "Cek status akun sebelum mengulang aksi yang sama."}))
         return self._kirim(200, json.dumps({"pesan": pesan}))
 
 class Server(ThreadingHTTPServer):
