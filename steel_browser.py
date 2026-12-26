@@ -3112,8 +3112,8 @@ def _egress_expected(account, settings=None):
         return False, "", "", ("expected egress IP kosong/tidak valid, "
                                "stop sebelum IG")
     negara = str(proof.get("country") or "").strip().upper()
-    if not re.fullmatch(r"[A-Z]{2}", negara):
-        return False, "", "", ("expected egress negara kosong/tidak "
+    if negara and not re.fullmatch(r"[A-Z]{2}", negara):
+        return False, "", "", ("expected egress negara tidak "
                                "valid, stop sebelum IG")
     salt_proof = _salt_int(proof.get("salt"))
     salt_snap = _salt_int(a.get("_proxy_salt_snapshot"))
@@ -3198,9 +3198,9 @@ def _egress_dalam_session(page, account, deadline, settings=None,
                              data.get("country") or "").strip().upper()
         except Exception:
             continue
-        if ip and len(negara) == 2:
+        if ip:
             break
-    if not ip or len(negara) != 2:
+    if not ip:
         # Fallback: IP dari ipify, negara dari ipapi per-IP.
         try:
             if _sisa_ms(deadline, 20000) >= 3000:
@@ -3228,13 +3228,17 @@ def _egress_dalam_session(page, account, deadline, settings=None,
         ip = str(ipaddress.ip_address(ip)) if ip else ""
     except ValueError:
         ip = ""
-    if not ip or not re.fullmatch(r"[A-Z]{2}", negara or ""):
+    if not ip:
         return False, ip, negara, ("egress Steel tidak terbukti "
-                                   "(IP/negara dari dalam session kosong)")
+                                   "(IP dari dalam session kosong)")
     if ip != mau_ip:
         return False, ip, negara, (f"egress Steel {ip} beda IP expected "
                                    f"{mau_ip} snapshot, stop sebelum IG")
-    if negara != mau_negara:
+    # Negara best-effort: kosong di salah satu sisi tidak menahan
+    # (ipapi sering gagal); hanya beda nyata dua-duanya ada = stop.
+    if not re.fullmatch(r"[A-Z]{2}", negara or ""):
+        negara = mau_negara
+    elif mau_negara and negara != mau_negara:
         return False, ip, negara, (f"egress Steel negara {negara} beda "
                                    f"expected {mau_negara}, stop sebelum IG")
     return True, ip, negara, "egress Steel terbukti dari dalam session"
@@ -3384,8 +3388,7 @@ def _finalize_contract(d, holder, aksi=None):
     d["egress_ip"] = h.get("egress_ip") or ""
     d["egress_country"] = h.get("egress_country") or ""
     d["egress_verified"] = bool(
-        h.get("egress_verified") is True and
-        d["egress_ip"] and d["egress_country"])
+        h.get("egress_verified") is True and d["egress_ip"])
     d["device_pin"] = h.get("device_pin")
     d["fingerprint"] = h.get("fingerprint") or {}
     d["fingerprint_pin"] = h.get("fingerprint_pin")

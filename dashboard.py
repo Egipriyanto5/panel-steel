@@ -708,7 +708,7 @@ function gambar(){if(!data||!data.stats)return;navGambar();
   <button class="btn primary" data-act="simpanSetting">SIMPAN SETTING</button>
   <button class="btn" data-act="set" data-var="tab" data-val="biaya">Stok API Key (${data.biaya.keys.length})</button></article>
   <article class="panel form-card"><h3>Proxy sticky per akun (WAJIB)</h3>
-  <p>Akun tidak jalan tanpa proxy. DataImpulse: host <b>gw.dataimpulse.com</b> port <b>823</b> (port 10000 otomatis dibetulkan ke 823). Username isi login dasar saja, panel yang menambah <b>;sessid.…;sessttl.3600</b> per akun (sessttl = detik, sticky IP 1 jam). Proxy dites sebelum session termasuk tunnel ke instagram.com, lalu egress IP+negara dibuktikan lagi dari dalam session Steel sebelum IG disentuh; gagal/beda = stop, ganti IP + coba lagi.</p>
+  <p>Akun tidak jalan tanpa proxy. DataImpulse: host <b>gw.dataimpulse.com</b> port <b>823</b> (port 10000 otomatis dibetulkan ke 823). Username isi login dasar saja, panel yang menambah <b>;sessid.…;sessttl.3600</b> per akun (sessttl = detik, sticky IP 1 jam). Proxy dites sebelum session termasuk tunnel ke instagram.com, lalu egress IP dibuktikan lagi dari dalam session Steel sebelum IG disentuh (negara best-effort, kosong tidak menahan); IP gagal/beda = stop, ganti IP + coba lagi.</p>
   <label><input type="checkbox" id="s_proxy_on" class="w-auto" ${s.proxy_on?"checked":""}> Proxy NYALA (wajib)</label>
   <label>Host proxy</label><input id="s_proxy_host" value="${esc(s.proxy_host)}" placeholder="gw.dataimpulse.com">
   <label>Port proxy (DataImpulse = 823)</label><input id="s_proxy_port" type="number" value="${s.proxy_port}">

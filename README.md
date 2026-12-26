@@ -8,7 +8,7 @@ dijalankan di **Steel cloud browser**, bukan instagrapi dan bukan
 browser di VPS. Tiap akun punya profile Steel sendiri
 (`persistProfile` + `profileId` per akun), proxy sticky per akun
 (wajib, akun tidak jalan tanpa proxy), session Steel timeout maks 5 menit (dipotong di sisi browser)
-dan di-release sesudah aksi (release gagal = orphan/release_unknown, karantina); egress IP+negara dibuktikan
+dan di-release sesudah aksi (release gagal = orphan/release_unknown, karantina); egress IP dibuktikan (negara best-effort, kosong tidak menahan selama IP cocok + tunnel instagram.com lolos)
 dari dalam session sebelum IG disentuh.
 
 Aturan main sama seperti Panel Tugas:
@@ -537,7 +537,7 @@ ulang / tidak submit WD ulang). Alert Ringkasan menghitung
 pending/WD/orphan; daftar orphan Steel (release belum
 terkonfirmasi, link bukti, status jelas bukan bukti masih hidup)
 di tab Biaya Steel. Egress Steel dibuktikan dari dalam session
-(IP+negara cocok tes proxy salt yang sama) sebelum cookie
+(IP cocok tes proxy salt yang sama; negara best-effort) sebelum cookie
 di-inject/IG disentuh; snapshot proxy/settings dibekukan di awal
 tugas. Orphan: timeout session Steel dipotong maks 5 menit di
 sisi browser, id dari websocketUrl dipakai buat release, biaya

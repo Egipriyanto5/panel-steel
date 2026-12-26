@@ -392,14 +392,16 @@ def _buang_pin_global(a):
     return a
 
 def egress_proof_ok(a,snap):
-    """Gate engine bukti egress LENGKAP (cermin steel_browser):
-    IP+negara+salt+host/port/user+password_sha256 snapshot+umur+
-    catatan proxy_ip akun wajib cocok semua. Separuh = gagal."""
+    """Gate engine bukti egress (cermin steel_browser):
+    IP+salt+host/port/user+password_sha256 snapshot+umur+
+    catatan proxy_ip akun wajib cocok. Negara best-effort:
+    ipapi gagal/kosong BUKAN alasan tahan akun selama IP keluar
+    terbukti + tunnel instagram.com lolos di test_proxy."""
     a=a or {}; snap=snap if isinstance(snap,dict) else {}
     proof=a.get("_egress_proof") if isinstance(a.get("_egress_proof"),dict) else {}
     ip=valid_ip(proof.get("ip")) if "valid_ip" in globals() else ""
     negara=str(proof.get("country") or "").strip().upper()
-    if not ip or not re.fullmatch(r"[A-Z]{2}",negara): return False
+    if not ip or (negara and not re.fullmatch(r"[A-Z]{2}",negara)): return False
     try:
         if int(proof.get("salt"))!=int(a.get("_proxy_salt_snapshot",a.get("proxy_salt") or 0)): return False
     except Exception: return False
@@ -619,10 +621,10 @@ def test_proxy_url(url, timeout=15, debit_hook=None):
         return False, "", "proxy balas bukan IP"
     negara=""
     try:
-        if debit_hook is not None and not debit_hook():
-            return False, ip, f"IP keluar terbukti {ip}, negara belum terbukti (attempt budget penuh sebelum cek negara)"
-        rc=requests.get("https://ipapi.co/country/", allow_redirects=False,proxies={"http":url,"https":url},timeout=5)
-        if rc.status_code==200 and len(rc.text.strip())==2: negara=rc.text.strip().upper()
+        if debit_hook is None or debit_hook():
+            rc=requests.get("https://ipapi.co/country/", allow_redirects=False,proxies={"http":url,"https":url},timeout=5)
+            _neg=rc.text.strip().upper()
+            if rc.status_code==200 and re.fullmatch(r"[A-Z]{2}",_neg): negara=_neg
     except Exception: pass
     # Preflight tunnel ke IG: ipify/ipapi lolos BUKAN bukti proxy
     # bisa CONNECT instagram.com:443 (kasus blank ->
@@ -2450,8 +2452,9 @@ class Engine:
             if not self._debit_external(a,"proxy_test"):
                 return False,"","attempt budget penuh sebelum tes proxy"
             ok, ip, info = test_proxy_url(url, debit_hook=lambda: self._debit_external(a,"proxy_country",_fleet_only=True))
-            if ok and len(str(info or ""))!=2:
-                ok=False; info="negara egress proxy tidak terbukti"
+            # Negara kosong (ipapi gagal) tidak menahan: yang wajib
+            # IP keluar terbukti + tunnel IG lolos (test_proxy_url).
+            if ok and not re.fullmatch(r"[A-Z]{2}",str(info or "")): info=""
             if ok:
                 _lain=next((x for x in self.store.accounts
                             if x["nama"]!=a["nama"] and proxy_ip_cache(x)==ip),None)

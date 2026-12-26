@@ -308,6 +308,28 @@ class TestProxyDanSteel(unittest.TestCase):
             self.assertNotEqual(ig_coba[0], ig_coba[1])  # sessid beda
             self.assertIn("sessttl.3600", ig_coba[1])
 
+    def test_tes_proxy_negara_kosong_tunnel_ig_lolos_jalan(self):
+        # ipapi negara gagal/kosong BUKAN alasan tahan akun: IP
+        # keluar terbukti + tunnel instagram.com lolos = jalan,
+        # salt tidak naik (tidak bakar rotasi IP).
+        from unittest import mock
+        class Resp:
+            def __init__(self, code, text=""):
+                self.status_code, self.text = code, text
+        with tempfile.TemporaryDirectory() as d:
+            e, st, a = self._engine_proxy(d)
+            def fake_get(url, proxies=None, timeout=None, **kw):
+                if "ipify" in url: return Resp(200, "203.0.113.9")
+                if "instagram.com" in url: return Resp(200, "User-agent: *")
+                return Resp(429, "rate limited")  # ipapi negara gagal
+            with mock.patch.object(eng.requests, "get", fake_get):
+                ok, ip, info = e.test_proxy(a)
+            self.assertTrue(ok); self.assertEqual(ip, "203.0.113.9")
+            self.assertEqual(a["proxy_salt"], 0)
+            self.assertEqual(a["proxy_country"], "")
+            self.assertEqual(a["_egress_proof"]["country"], "")
+            self.assertTrue(eng.egress_proof_ok(a, st.settings))
+
     def test_proxy_failed_di_session_ganti_ip_retry(self):
         with tempfile.TemporaryDirectory() as d:
             e, st, a = self._engine_proxy(d)
