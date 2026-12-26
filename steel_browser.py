@@ -56,7 +56,7 @@ BACKOFF = (2, 5)         # detik antar retry (IP rotate berganti)
 REUSE_MAKS_DETIK = 12 * 60   # umur maks session idle dipakai ulang
 REUSE_IDLE_DETIK = 4 * 60    # idle tanpa tugas > ini = lepas session
 # Status yang session-nya TIDAK boleh dipakai ulang.
-_STATUS_LEPAS = {"login", "suspend", "feedback", "rate_limit",
+_STATUS_LEPAS = {"login", "suspend", "feedback", "rate_limit", "macet",
                  "please_wait", "proxy_failed", "blank", "timeout"}
 
 

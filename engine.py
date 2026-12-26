@@ -662,7 +662,7 @@ def classify_page(text, url=""):
     # ketemu, tombol terlihat open instagram,log in,sign up) —
     # itu LOGOUT, bukan MACET. Kombinasi dua tombol ini tidak
     # tampil di halaman profil yang sudah login.
-    if _LOGIN_TOMBOL.search(teks) and _SIGNUP_TOMBOL.search(teks):
+    if re.search(r"log ?in with facebook",teks,re.I) or (_LOGIN_TOMBOL.search(teks) and _SIGNUP_TOMBOL.search(teks)):
         return "login"
     if re.search(r"open instagram", teks, re.I) and (
             _LOGIN_TOMBOL.search(teks) or _SIGNUP_TOMBOL.search(teks)):
