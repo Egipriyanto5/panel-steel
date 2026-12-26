@@ -42,7 +42,7 @@ def test_retry_sebelum_klik():
         return {"status": "ok", "info": "klik follow", "clicked": True,
                 "profile_id": "prof-dummy"}
 
-    hasil = sb.do_action("k", AKUN, SETTING, "follow", "target_contoh",
+    hasil = sb.do_action("k", AKUN, dict(SETTING, retry_tugas=2), "follow", "target_contoh",
                          _deps={"attempt_once": attempt,
                                 "sleep": tidur.append})
     cek("timeout goto di-retry sampai berhasil (3 percobaan)",
@@ -55,7 +55,7 @@ def test_timeout_habis():
     def attempt(*a):
         raise sb.StageTimeout("connect CDP", "TimeoutError")
 
-    hasil = sb.do_action("k", AKUN, SETTING, "follow", "target_contoh",
+    hasil = sb.do_action("k", AKUN, dict(SETTING, retry_tugas=2), "follow", "target_contoh",
                          _deps={"attempt_once": attempt,
                                 "sleep": lambda s: None})
     cek("timeout habis: status timeout, klik belum terjadi, tahap jelas",
@@ -124,7 +124,7 @@ def test_release_selalu():
         return 0.01
 
     hasil = sb.do_action(
-        "k", AKUN, SETTING, "follow", "target_contoh",
+        "k", AKUN, dict(SETTING, retry_tugas=2), "follow", "target_contoh",
         _deps={"create_session": create, "release_session": release,
                "connect": lambda s: FakeBrowser(),
                "sleep": lambda s: None})
@@ -195,7 +195,10 @@ def buat_engine():
     store.settings.update(proxy_on=True, proxy_host="proxy.contoh",
                           proxy_port=823, proxy_user="user__cr.id",
                           proxy_pass="dummy-pass")
-    return eng.Engine(store, wd_loop=False), store
+    e = eng.Engine(store, wd_loop=False)
+    # Test dummy: proxy dianggap sehat kecuali test proxy sendiri.
+    e.cek_proxy_akun = lambda a, paksa=False: True
+    return e, store
 
 
 def test_parkir():
@@ -470,6 +473,8 @@ def test_batal_macet_dan_reset_setting():
     e.reset_settings()
     cek("reset setting ke bawaan, API key tetap",
         store.settings["max_jam"] == 10
+        and store.settings["paralel"] == 50
+        and store.settings["stagger_detik"] == 2
         and store.settings["steel_api_key"] == "dummy")
 
 
@@ -828,6 +833,249 @@ def test_log_profile_backoff_gone_bukti():
         and "Bukti session terakhir" in dash)
 
 
+
+def test_fix_egi_proxy_dan_pacing():
+    d = eng.DEFAULT_SETTINGS
+    cek("default Egi paralel50 stagger2 cap10 jeda6 pacing1 klik15s",
+        d["paralel"] == 50 and d["stagger_detik"] == 2
+        and d["pacing_global_detik"] == 1
+        and d["max_jam"] == 10 and d["jeda_menit"] == 6
+        and d["tahan_tugas_detik"] == 60
+        and d["jeda_cek_kosong_detik"] == 60
+        and d["retry_tugas"] == 2 and d["klik_timeout_ms"] == 15000
+        and d["auto_start"] is False and d["kuota_aktif"] is False
+        and d["unfollow_aktif"] is False and d["surfing_aktif"] is False)
+    # setting lama paralel50/stagger2 TETAP (keputusan Egi)
+    tmp = tempfile.mkdtemp()
+    st0 = eng.Store(tmp)
+    st0.settings.update(paralel=50, stagger_detik=2)
+    st0.save()
+    st1 = eng.Store(tmp)
+    cek("setting lama 50/2 tetap, tanpa peringatan clamp",
+        st1.settings["paralel"] == 50
+        and st1.settings["stagger_detik"] == 2
+        and not any("di-clamp" in e["text"] for e in st1.events))
+    # pacing global: slot kedua menunggu gap
+    e, store = buat_engine()
+    store.settings["pacing_global_detik"] = 1
+    t0 = time.time()
+    e._pace_global({"nama": "a"})
+    e._pace_global({"nama": "b"})
+    cek("pacing global antar akun", time.time() - t0 >= 0.9)
+    # semaphore sebelum claim: fetch tidak jalan saat slot penuh
+    e2, store2 = buat_engine()
+    store2.settings["paralel"] = 1
+    e2.refresh_semaphore()
+    a2 = e2.add_account("akun_sem", '[{"name":"token","value":"t"},'
+                        '{"name":"kd","value":"k"}]', "123%3Adummy")
+    a2["account_id"] = 1
+    fetch = {"n": 0}
+    e2.pr.fetch_tasks = lambda akun, larang: fetch.__setitem__(
+        "n", fetch["n"] + 1) or []
+    e2.semaphore.acquire()
+    th = threading.Thread(target=e2._satu_tugas,
+                          args=(a2, threading.Event()), daemon=True)
+    th.start()
+    time.sleep(0.3)
+    cek("semaphore sebelum fetch/claim", fetch["n"] == 0)
+    e2.semaphore.release()
+    th.join(5)
+    cek("fetch jalan sesudah slot bebas", fetch["n"] == 1)
+    # backoff diperpanjang + circuit breaker + log grup
+    e._catat_start_rate_limit("a")
+    sampai1 = e.start_backoff_until
+    e._catat_start_rate_limit("b")
+    cek("backoff diperpanjang saat kena lagi",
+        e.start_backoff_until > sampai1)
+    e.start_backoff_until = 0
+    for _ in range(eng.CIRCUIT_BATAS):
+        e._catat_start_error("a", "dummy")
+    cek("circuit breaker pause global",
+        e.circuit_until > time.time() + 60)
+    n0 = len(store.events)
+    for _ in range(3):
+        store.log("error sama dummy", "error", "a")
+    cek("log error berulang digrup hitungan",
+        len(store.events) == n0 + 1
+        and store.events[-1]["count"] == 3)
+    # blacklist persisten lintas restart + dedupe lintas akun
+    e.gone_until["999"] = time.time() + 3600
+    e.gone_until["targetgone"] = time.time() + 3600
+    store.save()
+    st2 = eng.Store(store.dir)
+    cek("blacklist IG_ACCOUNT_GONE persisten",
+        "999" in st2.gone_until and "targetgone" in st2.gone_until)
+    # parsing proxy format umum + error tanpa password
+    for teks, scheme in [
+            ("user:pass@proxy.contoh:8080", "http"),
+            ("http://user:pass@proxy.contoh:8080", "http"),
+            ("socks5://user:pass@proxy.contoh:1080", "socks5"),
+            ("proxy.contoh:8080:user:pass", "http"),
+            ("proxy.contoh:8080", "http")]:
+        hasil = eng.parse_proxy(teks)
+        cek(f"parse proxy {scheme} {teks.split('@')[-1]}",
+            hasil["proxy_scheme"] == scheme
+            and hasil["proxy_host"] == "proxy.contoh")
+    try:
+        eng.parse_proxy("user:rahasia@proxy.contoh:bukanport")
+        cek("parse proxy rusak ditolak", False)
+    except ValueError as ex:
+        cek("parse proxy rusak jelas tanpa password",
+            "rahasia" not in str(ex) and "port" in str(ex))
+    # auth diteruskan ke Steel proxyUrl, scheme + encoding
+    sp = dict(SETTING, proxy_on=True, proxy_scheme="socks5",
+              proxy_host="proxy.contoh", proxy_port=1080,
+              proxy_user="user__cr.id", proxy_pass="p@ss:word")
+    body = eng.steel_payload(dict(AKUN), sp, "k")
+    cek("auth proxy diteruskan ke proxyUrl Steel",
+        body["proxyUrl"].startswith("socks5://user__cr.id%3Bsessid.")
+        and "p%40ss%3Aword@proxy.contoh:1080" in body["proxyUrl"])
+    # tidak ada fallback tanpa proxy: format kotor -> session ditolak
+    panggilan = {"n": 0}
+    asli_post = sb.requests.post
+    sb.requests.post = lambda *a, **k: panggilan.__setitem__(
+        "n", panggilan["n"] + 1)
+    try:
+        try:
+            sb.create_session("k", dict(AKUN), dict(
+                sp, proxy_host="http://proxy.contoh:1080"))
+            cek("proxy format kotor ditolak", False)
+        except sb.SteelError as ex:
+            cek("tidak ada fallback tanpa proxy",
+                panggilan["n"] == 0 and "proxy" in str(ex).lower())
+    finally:
+        sb.requests.post = asli_post
+    # klasifikasi error proxy
+    cek("error proxy terklasifikasi",
+        "auth" in eng.classify_proxy_error("407", 407)
+        and "TUNNEL" in eng.classify_proxy_error(
+            "ERR_TUNNEL_CONNECTION_FAILED")
+        and "CLOSED" in eng.classify_proxy_error(
+            "ERR_CONNECTION_CLOSED")
+        and "timeout" in eng.classify_proxy_error("timed out"))
+    # cek proxy gagal = jeda + tidak claim; ok = exit IP
+    e3, store3 = buat_engine()
+    e3.cek_proxy_akun = eng.Engine.cek_proxy_akun.__get__(e3)
+    a3 = e3.add_account("akun_proxy", '[{"name":"token","value":"t"},'
+                        '{"name":"kd","value":"k"}]', "123%3Adummy")
+    a3["account_id"] = 1
+    asli_get = eng.requests.get
+    def get_gagal(*a, **k):
+        raise eng.requests.ConnectionError(
+            "ERR_TUNNEL_CONNECTION_FAILED dummy-pass")
+    eng.requests.get = get_gagal
+    try:
+        pesan = e3.cek_proxy("akun_proxy")
+    finally:
+        eng.requests.get = asli_get
+    cek("cek proxy gagal: jeda + error ringkas tanpa password",
+        "PROXY GAGAL" in pesan and "TUNNEL" in pesan
+        and a3["rest_until"] > time.time()
+        and "dummy-pass" not in pesan
+        and all("dummy-pass" not in ev["text"]
+                for ev in store3.events))
+    fetch3 = {"n": 0}
+    e3.pr.fetch_tasks = lambda akun, larang: fetch3.__setitem__(
+        "n", fetch3["n"] + 1) or []
+    eng.requests.get = get_gagal
+    try:
+        a3["proxy_cek_time"] = 0
+        e3._satu_tugas(a3, threading.Event())
+    finally:
+        eng.requests.get = asli_get
+    cek("proxy gagal: tugas tidak di-claim/fetch", fetch3["n"] == 0)
+    class RespIP:
+        status_code = 200
+        def raise_for_status(self): pass
+        def json(self): return {"ip": "203.0.113.7"}
+    eng.requests.get = lambda *a, **k: RespIP()
+    try:
+        pesan = e3.cek_proxy("akun_proxy")
+    finally:
+        eng.requests.get = asli_get
+    cek("cek proxy ok tampil exit IP + jeda bersih",
+        "PROXY OK" in pesan and "203.0.113.7" in pesan
+        and a3["proxy_cek_ok"] and a3["rest_until"] == 0)
+    # profile recover tanpa profileId di respons create
+    bodies = []
+    class Resp:
+        def __init__(self, code, data):
+            self.status_code, self._d = code, data
+        def json(self): return self._d
+    def post2(url, headers=None, json=None, timeout=None):
+        bodies.append(json)
+        if len(bodies) == 1:
+            return Resp(404, {"message": "Profile 'x' not found. "
+                              "expired different organization"})
+        return Resp(200, {"id": "sess-recover",
+                          "websocketUrl": "ws://x"})
+    asli_get_sb = sb.requests.get
+    sb.requests.post = post2
+    sb.requests.get = lambda url, headers=None, timeout=None: Resp(
+        200, {"profileId": "prof-recover"})
+    try:
+        sess = sb.create_session("k", dict(AKUN), sp)
+    finally:
+        sb.requests.post = asli_post
+        sb.requests.get = asli_get_sb
+    cek("profile recover diambil dari session endpoint",
+        sess["profileId"] == "prof-recover"
+        and sess["_profile_recreated"])
+    a3["steel_profiles"] = {}
+    e3._catat_steel(a3, {"profile_id": "", "profile_recreated": True,
+                         "session_id": "sess-x", "attempts": 1}, "key1")
+    cek("profile recover tanpa ID: marker pending per key tersimpan",
+        a3["steel_profiles"][eng.steel_key_id("key1")]
+        == "pending:sess-x"
+        and "profileId" not in eng.steel_payload(a3, sp, "key1"))
+    # tombol hilang klasifikasi + klik timeout terverifikasi
+    page = FakeIGPage("Log in to Instagram")
+    try:
+        sb._klik_follow(page, tunggu_ms=10)
+        cek("tombol hilang login terklasifikasi", False)
+    except sb.TargetUnavailable as ex:
+        cek("tombol hilang login terklasifikasi", ex.status == "login")
+    state = {"following": False}
+    btn = FakeBtn("Follow")
+    btn_fol = FakeBtn("Following", visible=False)
+    def klik_timeout():
+        btn.visible = False
+        btn_fol.visible = True
+        raise TimeoutError("klik timeout dummy")
+    btn.on_click = klik_timeout
+    page = FakeIGPage("profil", tombol=[btn, btn_fol])
+    hasil = sb._klik_follow(page, tunggu_ms=1000, klik_ms=15000)
+    cek("klik timeout diverifikasi sebelum uncertain",
+        "terverifikasi" in hasil)
+    cek("klik timeout dari setting 15 detik",
+        sb._klik_ms({"klik_timeout_ms": 15000}) == 15000
+        and sb._klik_ms({}) == 15000)
+    # pacing 0 = mati, tidak menunggu
+    e.store.settings["pacing_global_detik"] = 0
+    e._pace_next = time.time() + 30
+    t0 = time.time()
+    e._pace_global({"nama": "a"})
+    cek("pacing 0 mati tidak menunggu", time.time() - t0 < 0.5)
+    e.store.settings["pacing_global_detik"] = 1
+    # cek proxy semua: 12 akun bersamaan, semua ok
+    e4, store4 = buat_engine()
+    for i in range(12):
+        a4 = e4.add_account(f"akun_cp{i}", '[{"name":"token","value":"t"},'
+                            '{"name":"kd","value":"k"}]', "123%3Adummy")
+        a4["account_id"] = i + 1
+    e4.cek_proxy_akun = lambda a, paksa=False: True
+    cek("cek proxy semua 12 akun ok",
+        "12 OK, 0 GAGAL" in e4.cek_proxy())
+    # bind publik default
+    dash = (pathlib.Path(__file__).parent / "dashboard.py").read_text()
+    inst = (pathlib.Path(__file__).parent / "install.sh").read_text()
+    cek("bind dashboard publik default + cek proxy di UI",
+        'DASHBOARD_BIND", "0.0.0.0"' in dash
+        and "DASHBOARD_BIND=0.0.0.0" in inst
+        and "CEK PROXY" in dash and "PROXY GAGAL" in dash
+        and "dummy-pass" not in dash)
+
+
 if __name__ == "__main__":
     test_retry_sebelum_klik()
     test_timeout_habis()
@@ -854,4 +1102,5 @@ if __name__ == "__main__":
     test_filter_tugas_follow_like_saja()
     test_pending_penuh_cap_lanjut()
     test_log_profile_backoff_gone_bukti()
+    test_fix_egi_proxy_dan_pacing()
     print(f"\n{LULUS} test lulus, 0 gagal.")

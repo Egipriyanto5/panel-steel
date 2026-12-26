@@ -26,8 +26,8 @@ import time
 import requests
 
 from engine import DATA_DIR, STEEL_BASE, UA_DEFAULT, classify_page, \
-    ds_user_id_from_sessionid, ig_cookies, proxy_missing, \
-    redact_secret, steel_key_id, steel_payload
+    classify_proxy_error, ds_user_id_from_sessionid, ig_cookies, \
+    proxy_missing, redact_secret, steel_key_id, steel_payload
 
 # timeout per tahap (detik, kecuali klik/tunggu dalam ms untuk Playwright)
 T_CREATE = (10, 30)      # requests (connect, read)
@@ -35,7 +35,7 @@ T_RELEASE = (5, 15)
 T_CDP_MS = 30_000        # connect_over_cdp
 T_GOTO_MS = 45_000       # page.goto domcontentloaded
 T_TUNGGU_MS = 15_000     # tunggu tombol Follow/Like muncul
-T_KLIK_MS = 5_000        # klik tombol itu sendiri
+T_KLIK_MS = 15_000       # klik tombol (setting klik_timeout_ms)
 RETRY_MAKS = 2           # retry sesudah percobaan pertama
 BACKOFF = (3, 8)         # detik antar retry
 
@@ -90,6 +90,11 @@ def create_session(api_key, account, settings):
     akun = account
     for percobaan in range(2):
         body = steel_payload(akun, settings, api_key)
+        if not body.get("proxyUrl"):
+            # DILARANG fallback diam-diam tanpa proxy.
+            raise SteelError(
+                "proxy wajib tapi proxyUrl kosong/format salah — "
+                "session Steel TIDAK dibuat tanpa proxy")
         try:
             r = requests.post(
                 STEEL_BASE + "/v1/sessions",
@@ -105,6 +110,13 @@ def create_session(api_key, account, settings):
         if r.status_code < 400 and data.get("websocketUrl"):
             if percobaan:
                 data["_profile_recreated"] = True
+            if not data.get("profileId"):
+                # persistProfile harusnya mengembalikan profileId;
+                # kalau tidak, ambil dari session/profile endpoint
+                # supaya profile hasil recover tetap tersimpan.
+                pid = _ambil_profile_id(api_key, data.get("id"))
+                if pid:
+                    data["profileId"] = pid
             return data
         pesan = str(data.get("message") or data.get("error")
                     or r.status_code)[:220]
@@ -120,6 +132,32 @@ def create_session(api_key, account, settings):
         err = SteelError(f"Steel buat session gagal: {pesan}")
         err.profile_expired = _profile_expired(pesan)
         raise err
+
+
+def _ambil_profile_id(api_key, session_id):
+    """Best-effort: profileId dari GET session, lalu list profiles
+    yang sourceSessionId-nya session ini. '' kalau tidak ketemu."""
+    if not session_id:
+        return ""
+    headers = {"Steel-Api-Key": api_key}
+    try:
+        r = requests.get(f"{STEEL_BASE}/v1/sessions/{session_id}",
+                         headers=headers, timeout=T_RELEASE)
+        data = r.json() or {}
+        pid = data.get("profileId") or (data.get("profile") or {}).get("id")
+        if pid:
+            return pid
+    except Exception:
+        pass
+    try:
+        r = requests.get(f"{STEEL_BASE}/v1/profiles",
+                         headers=headers, timeout=T_RELEASE)
+        for prof in (r.json() or {}).get("profiles") or []:
+            if prof.get("sourceSessionId") == session_id and prof.get("id"):
+                return prof["id"]
+    except Exception:
+        pass
+    return ""
 
 
 def release_session(api_key, session_id):
@@ -362,10 +400,40 @@ def _label_tombol(page):
     return ",".join(label) or "tidak ada tombol terlihat"
 
 
-def _klik_follow(page, tunggu_ms=T_TUNGGU_MS):
+def _klik_ms(settings):
+    try:
+        return max(3000, min(30000, int(
+            (settings or {}).get("klik_timeout_ms") or T_KLIK_MS)))
+    except (TypeError, ValueError):
+        return T_KLIK_MS
+
+
+def _klasifikasi_tombol_hilang(page, aksi):
+    """Tombol tidak ketemu: bedakan masalah akun vs tugas.
+
+    Return (status, info) atau None kalau halaman ok tapi tombol
+    memang tidak ada (skip+blacklist tugas, bukan parkir akun)."""
+    status = classify_page(_page_text(page), getattr(page, "url", ""))
+    if status in ("login", "suspend", "feedback", "rate_limit",
+                  "please_wait", "proxy_failed"):
+        return status, (f"tombol {aksi} tidak ketemu, halaman "
+                        f"{status}; klik belum terjadi")
+    if status == "private":
+        return "private", (f"target {aksi} private dan tombol "
+                           "tidak ketemu; klik belum terjadi")
+    if status == "blank":
+        return "blank", (f"halaman IG blank, tombol {aksi} tidak "
+                         "muncul; klik belum terjadi")
+    if status == "not_found":
+        return "not_found", (f"target {aksi} tidak ditemukan; "
+                             "klik belum terjadi")
+    return None
+
+
+def _klik_follow(page, tunggu_ms=T_TUNGGU_MS, klik_ms=T_KLIK_MS):
     """Return info jelas. Private tetap dicoba kalau tombol Follow ada."""
-    if _tombol_ada(page, ("Following", "Requested",
-                          "Mengikuti", "Diminta")):
+    sudah = ("Following", "Requested", "Mengikuti", "Diminta")
+    if _tombol_ada(page, sudah):
         return "sudah follow (tombol Following/Requested terlihat)"
     btn = _tunggu_tombol(
         page,
@@ -373,34 +441,33 @@ def _klik_follow(page, tunggu_ms=T_TUNGGU_MS):
                                    "Ikuti", "Ikuti Balik")),
         tunggu_ms, "follow")
     if btn is None:
-        if _tombol_ada(page, ("Following", "Requested",
-                              "Mengikuti", "Diminta")):
+        if _tombol_ada(page, sudah):
             return "sudah follow (tombol Following/Requested terlihat)"
-        status = classify_page(_page_text(page), getattr(page, "url", ""))
-        if status == "private":
-            raise TargetUnavailable(
-                "private",
-                "target Follow private dan tombol Follow tidak ketemu; "
-                "klik belum terjadi")
-        if status == "blank":
-            raise TargetUnavailable(
-                "blank",
-                "halaman IG blank, tombol Follow tidak muncul; "
-                "klik belum terjadi")
+        kelas = _klasifikasi_tombol_hilang(page, "follow")
+        if kelas:
+            raise TargetUnavailable(kelas[0], kelas[1])
         return None
     try:
-        btn.click(timeout=T_KLIK_MS)
+        btn.click(timeout=klik_ms)
     except Exception as e:
+        # Klik timeout: verifikasi status dulu sebelum uncertain.
+        try:
+            page.wait_for_timeout(1500)
+        except Exception:
+            pass
+        if _tombol_ada(page, sudah):
+            return ("klik follow berhasil (terverifikasi sesudah "
+                    "klik timeout)")
         raise ClickUncertain(f"klik follow uncertain: "
                              f"{type(e).__name__}")
-    page.wait_for_timeout(1200)
-    if _tombol_ada(page, ("Following", "Requested",
-                          "Mengikuti", "Diminta")):
-        return "klik follow berhasil (status Following/Requested)"
+    for _ in range(3):
+        page.wait_for_timeout(1200)
+        if _tombol_ada(page, sudah):
+            return "klik follow berhasil (status Following/Requested)"
     return "klik follow terkirim (status sesudah klik belum terbaca)"
 
 
-def _klik_like(page, tunggu_ms=T_TUNGGU_MS):
+def _klik_like(page, tunggu_ms=T_TUNGGU_MS, klik_ms=T_KLIK_MS):
     if _ikon_ada(page, ("Unlike", "Batal Suka")):
         return "sudah like (ikon Unlike terlihat)"
     ikon = _tunggu_tombol(
@@ -409,24 +476,29 @@ def _klik_like(page, tunggu_ms=T_TUNGGU_MS):
     if ikon is None:
         if _ikon_ada(page, ("Unlike", "Batal Suka")):
             return "sudah like (ikon Unlike terlihat)"
-        status = classify_page(_page_text(page), getattr(page, "url", ""))
-        if status == "blank":
-            raise TargetUnavailable(
-                "blank",
-                "halaman IG blank, tombol Like tidak muncul; "
-                "klik belum terjadi")
+        kelas = _klasifikasi_tombol_hilang(page, "like")
+        if kelas:
+            raise TargetUnavailable(kelas[0], kelas[1])
         return None
     try:
-        ikon.click(timeout=T_KLIK_MS)
+        ikon.click(timeout=klik_ms)
     except Exception as e:
+        try:
+            page.wait_for_timeout(1500)
+        except Exception:
+            pass
+        if _ikon_ada(page, ("Unlike", "Batal Suka")):
+            return ("klik like berhasil (terverifikasi sesudah "
+                    "klik timeout)")
         raise ClickUncertain(f"klik like uncertain: {type(e).__name__}")
-    page.wait_for_timeout(1000)
-    if _ikon_ada(page, ("Unlike", "Batal Suka")):
-        return "klik like berhasil (ikon Unlike terlihat)"
+    for _ in range(3):
+        page.wait_for_timeout(1000)
+        if _ikon_ada(page, ("Unlike", "Batal Suka")):
+            return "klik like berhasil (ikon Unlike terlihat)"
     return "klik like terkirim (status sesudah klik belum terbaca)"
 
 
-def _klik_unfollow(page, tunggu_ms=T_TUNGGU_MS):
+def _klik_unfollow(page, tunggu_ms=T_TUNGGU_MS, klik_ms=T_KLIK_MS):
     """Klik Following -> Unfollow. Klik uncertain tidak di-retry."""
     btn = _tunggu_tombol(
         page, lambda: _tombol_ada(page, ("Following", "Mengikuti")),
@@ -437,7 +509,7 @@ def _klik_unfollow(page, tunggu_ms=T_TUNGGU_MS):
             return "sudah tidak follow"
         return None
     try:
-        btn.click(timeout=T_KLIK_MS)
+        btn.click(timeout=klik_ms)
     except Exception as e:
         raise ClickUncertain(f"klik following uncertain: "
                              f"{type(e).__name__}")
@@ -447,7 +519,7 @@ def _klik_unfollow(page, tunggu_ms=T_TUNGGU_MS):
         raise ClickUncertain("klik following terjadi, tombol unfollow "
                              "tidak ketemu")
     try:
-        konfirmasi.click(timeout=T_KLIK_MS)
+        konfirmasi.click(timeout=klik_ms)
     except Exception as e:
         raise ClickUncertain(f"klik unfollow uncertain: "
                              f"{type(e).__name__}")
@@ -542,8 +614,8 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
                 status = classify_page(teks, url)
                 if status == "proxy_failed":
                     return {"status": "proxy_failed",
-                            "info": f"proxy gagal di tahap goto: "
-                                    f"{teks[:120]}",
+                            "info": "proxy gagal di tahap goto: "
+                                    + classify_proxy_error(teks),
                             "profile_id": profile_id,
                         "session_id": session_id,
                         "profile_recreated": profile_recreated}
@@ -614,15 +686,18 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
                 if aksi == "follow":
                     hasil = _klik_follow(
                         page, int(settings.get("tunggu_follow_ms")
-                                  or T_TUNGGU_MS))
+                                  or T_TUNGGU_MS),
+                        _klik_ms(settings))
                 elif aksi == "unfollow":
                     hasil = _klik_unfollow(
                         page, int(settings.get("tunggu_follow_ms")
-                                  or T_TUNGGU_MS))
+                                  or T_TUNGGU_MS),
+                        _klik_ms(settings))
                 else:
                     hasil = _klik_like(
                         page, int(settings.get("tunggu_like_ms")
-                                  or T_TUNGGU_MS))
+                                  or T_TUNGGU_MS),
+                        _klik_ms(settings))
             except TargetUnavailable as e:
                 return {"status": e.status,
                         "info": str(e) + "; tombol terlihat: "
@@ -644,6 +719,9 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
                             "profile_id": profile_id,
                         "session_id": session_id,
                         "profile_recreated": profile_recreated}
+                if not account.get("_debug_screenshot"):
+                    account["_debug_screenshot"] = True
+                    _screenshot(page, account)
                 return {"status": "macet",
                         "info": f"tombol {aksi} tidak ketemu sesudah "
                                 "tunggu penuh; halaman terbaca tapi tombol "

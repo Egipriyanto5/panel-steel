@@ -2,7 +2,8 @@
 """Dashboard Panel Steel BARU — stdlib saja, gaya panel lama.
 
 Login: DASHBOARD_PASSWORD di .env (wajib), password cuma login awal.
-Bind dari .env (installer: 0.0.0.0:18082, akses http://IP-VPS:18082).
+Bind dari .env, default 0.0.0.0:18082 publik (keputusan Egi,
+akses http://IP-VPS:18082). Password wajib; jangan sebar IP+password.
 Secret (API key Steel, password proxy, sessionid, cookie) tidak
 pernah dikirim ke browser; export/import tanpa password ulang dan
 tidak membawa API key/password proxy.
@@ -24,7 +25,7 @@ LOCK = threading.Lock()
 GAGAL_LOGIN = {}  # ip -> [waktu gagal]
 PASSWORD = os.environ.get("DASHBOARD_PASSWORD", "")
 PORT = int(os.environ.get("DASHBOARD_PORT", "18082"))
-BIND = os.environ.get("DASHBOARD_BIND", "127.0.0.1")
+BIND = os.environ.get("DASHBOARD_BIND", "0.0.0.0")
 
 HTML = """<!doctype html><html lang="id"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -130,7 +131,7 @@ function kartu(a){
  <div class="box"><div class="k">Follow / Like hari ini</div><b>${a.follow_hari_ini||0} / ${a.like_hari_ini||0}</b></div>
  <div class="box"><div class="k">Kuota</div><b>${a.kuota===null||a.kuota===undefined?"mati":a.kuota}</b></div></div>
  ${a.rest_sisa_detik?`<div class="warn">Istirahat sisa ${Math.floor(a.rest_sisa_detik/3600)}j ${Math.floor(a.rest_sisa_detik%3600/60)}m</div>`:""}
- <div class="kecil" style="margin-top:8px">Profile Steel ${a.profile_set?"tersimpan":"belum"} · proxy ${a.proxy_on?"nyala (sticky)":"MATI — wajib nyala"} · sesi Steel ${a.steel_sessions} · credits ${a.steel_credits}${a.steel_last_session_id?` · <a href="https://app.steel.dev/sessions/${encodeURIComponent(a.steel_last_session_id)}" target="_blank" rel="noopener">🎬 Bukti session terakhir</a>`:""}</div>
+ <div class="kecil" style="margin-top:8px">Profile Steel ${a.profile_set?"tersimpan":"belum"} · proxy ${a.proxy_gagal?'<b style="color:var(--red)">PROXY GAGAL</b>':a.proxy_cek_ok?("OK"+(a.proxy_ip?" exit "+esc(a.proxy_ip):"")):a.proxy_on?"nyala (sticky, belum dicek)":"MATI — wajib nyala"}${a.proxy_cek_time?" · cek "+new Date(a.proxy_cek_time*1000).toLocaleString("id-ID"):""}${a.proxy_cek_error?" · "+esc(a.proxy_cek_error):""} · sesi Steel ${a.steel_sessions} · credits ${a.steel_credits}${a.steel_last_session_id?` · <a href="https://app.steel.dev/sessions/${encodeURIComponent(a.steel_last_session_id)}" target="_blank" rel="noopener">🎬 Bukti session terakhir</a>`:""}</div>
  ${a.info?`<div class="warn">! ${esc(a.info)}${sisa(a.feedback_until||a.rest_until)}</div>`:""}
  ${a.pending_uncertain?`<div class="warn">! Klik-uncertain lama: tugas diblokir, akun lanjut tugas lain.</div>`:""}
  <div class="acts">${a.running
@@ -141,6 +142,7 @@ function kartu(a){
  <button onclick="aksi('cek_ig','${esc(a.nama)}')">CEK IG</button>
  <button onclick="aksi('refresh_wallet','${esc(a.nama)}')">PERBARUI SALDO</button>
  <button onclick="if(confirm('Tarik saldo ${esc(a.nama)} sekarang?'))aksi('wd_manual','${esc(a.nama)}')">TARIK SALDO</button>
+ <button onclick="aksi('cek_proxy','${esc(a.nama)}')">CEK PROXY</button>
  <button onclick="aksi('ganti_ip','${esc(a.nama)}')">GANTI IP</button>
  <button onclick="aksi('reset','${esc(a.nama)}')">RESET PARKIR</button>
  <button onclick="if(confirm('Hapus ${esc(a.nama)}?'))aksi('hapus','${esc(a.nama)}')">HAPUS</button>
@@ -169,7 +171,7 @@ function daftarAkun(tabNama){
  if(tabNama==="akun"){h+=formAkun();
   const catatan=data.events.slice(0,5);
   if(catatan.length)h+=`<div class="panel"><h3>Catatan terbaru</h3>${
-   catatan.map(e=>`<div class="kecil">${new Date(e.time*1000).toLocaleString("id-ID")} · ${esc(e.kategori||"sistem")} · ${esc(e.text)}</div>`).join("")}</div>`;}
+   catatan.map(e=>`<div class="kecil">${new Date(e.time*1000).toLocaleString("id-ID")} · ${esc(e.kategori||"sistem")} · ${esc(e.text)}${e.count>1?` <b>×${e.count}</b>`:""}</div>`).join("")}</div>`;}
  h+=list.length?`<div class="grid">${list.map(kartu).join("")}</div>`
    :`<div class="panel">Tidak ada akun di tab ini.</div>`;
  return h;}
@@ -246,11 +248,13 @@ function tabSetting(){
  return `<div class="panel"><h3>Setting</h3>
  <label>&lt;&lt;&lt; ISI API KEY STEEL DI SINI, 1 KEY PER BARIS &gt;&gt;&gt; (stok ${s.steel_api_key_count||0}, butuh minimal ${s.steel_api_key_needed||1}; kosongkan kalau tidak diganti)</label>
  <textarea id="s_key" rows="5" autocomplete="off" placeholder="key1&#10;key2&#10;key3&#10;key4&#10;key5"></textarea>
- <div class="kecil">Steel maks 10 browser bersamaan per API key. Paralel 50 = stok minimal 5 API key.</div>
+ <div class="kecil">Steel maks 10 browser bersamaan per API key. Paralel 50 = stok minimal 5 API key. Pacing global + cek proxy sebelum claim mengurangi Too many requests.</div>
  <h4>Mode &amp; tugas</h4>
  ${sel("s_mode","Mode akun",s.mode_akun,[["satu","Satu akun"],["bergantian","Bergantian saat kuota habis"],["bersamaan","Semua bersamaan (paralel maks 50)"]])}
  ${sel("s_jenis","Jenis tugas IG",s.jenis_tugas,[["semua","Semua (Follow + Like)"],["follow","Hanya Follow"],["like","Hanya Like"]])}
  ${num("s_paralel","Paralel akun (1-50, bawaan 50)",s.paralel,1,50)}
+ ${num("s_stagger","Stagger antar akun saat Jalankan Semua (detik, bawaan 2)",s.stagger_detik,0,120)}
+ ${num("s_pacing","Pacing global fetch+start pr.social (detik antar request, bawaan 1; 0=mati)",s.pacing_global_detik,0,30)}
  ${num("s_jam","Cap per jam (maks 10)",s.max_jam,1,10)}
  ${num("s_hari","Cap per 24 jam (maks 240)",s.max_hari,1,240)}
  ${num("s_jeda","Jeda antar aksi (menit)",s.jeda_menit,0,1440)}
@@ -266,6 +270,7 @@ function tabSetting(){
  ${num("s_tunggu_follow","Tunggu tombol Follow (ms)",s.tunggu_follow_ms,1000,120000,1000)}
  ${num("s_tunggu_like","Tunggu tombol Like (ms)",s.tunggu_like_ms,1000,120000,1000)}
  ${num("s_retry","Retry per tugas sebelum klik (klik uncertain tidak diulang)",s.retry_tugas,0,5)}
+ ${num("s_klik_timeout","Timeout klik tombol (ms, bawaan 15000)",s.klik_timeout_ms,3000,30000,1000)}
  ${chk("s_batal_macet","Batalkan tugas macet saat mulai",s.batalkan_macet_awal)}
  ${chk("s_hemat_media","Hemat kuota: sembunyikan gambar & video",s.hemat_media)}
  ${chk("s_screenshot","Simpan screenshot sebelum Follow",s.screenshot_sebelum_follow)}
@@ -312,9 +317,13 @@ function tabSetting(){
  ${chk("s_wd","Auto WD &gt; $0.10",s.wd_auto)}
  <label>Saldo Wallet Steel terakhir $ (manual dari steel.dev)</label>
  <input id="s_wallet" type="number" step="0.01" value="${s.steel_wallet_last||""}">
- <h4>Proxy sticky per akun (WAJIB nyala)</h4>
+ <h4>Proxy sticky per akun (WAJIB nyala, tanpa fallback tanpa proxy)</h4>
  ${chk("s_proxy_on","Proxy NYALA",s.proxy_on)}
- <label>Host proxy</label><input id="s_phost" value="${esc(s.proxy_host)}">
+ <label>Proxy lengkap (tempel dari provider: user:pass@host:port atau host:port:user:pass atau socks5://user:pass@host:port; kosongkan kalau isi manual di bawah)</label>
+ <input id="s_proxy_raw" type="password" autocomplete="off" placeholder="tempel proxy lengkap (tersembunyi)">
+ <div class="acts"><button onclick="aksi('cek_proxy')">CEK PROXY SEMUA AKUN</button></div>
+ ${sel("s_pscheme","Scheme proxy",s.proxy_scheme,[["http","http"],["https","https"],["socks5","socks5"]])}
+ <label>Host proxy (tanpa scheme/port)</label><input id="s_phost" value="${esc(s.proxy_host)}">
  <label>Port proxy</label><input id="s_pport" type="number" value="${s.proxy_port}">
  <label>Username proxy</label><input id="s_puser" value="${esc(s.proxy_user)}">
  <label>&lt;&lt;&lt; ISI PASSWORD PROXY DI SINI &gt;&gt;&gt; ${s.proxy_pass_set?"(sudah terisi)":""}</label>
@@ -335,12 +344,12 @@ async function simpanSetting(){
  const v=id=>$(id).value,n=id=>+$(id).value,c=id=>$(id).checked;
  const j=await api("/api/setting",{
  steel_api_key:v("s_key"),mode_akun:v("s_mode"),jenis_tugas:v("s_jenis"),
- paralel:n("s_paralel"),max_jam:n("s_jam"),max_hari:n("s_hari"),
+ paralel:n("s_paralel"),stagger_detik:n("s_stagger"),pacing_global_detik:n("s_pacing"),max_jam:n("s_jam"),max_hari:n("s_hari"),
  jeda_menit:n("s_jeda"),jeda_aman_detik:n("s_jeda_aman"),
  tahan_tugas_detik:n("s_tahan"),jeda_cek_kosong_detik:n("s_cek_kosong"),
  pr_base_url:v("s_pr_url"),pr_login_timeout_ms:n("s_pr_timeout"),
  pr_ua:v("s_pr_ua"),tunggu_follow_ms:n("s_tunggu_follow"),
- tunggu_like_ms:n("s_tunggu_like"),retry_tugas:n("s_retry"),
+ tunggu_like_ms:n("s_tunggu_like"),retry_tugas:n("s_retry"),klik_timeout_ms:n("s_klik_timeout"),
  batalkan_macet_awal:c("s_batal_macet"),hemat_media:c("s_hemat_media"),
  screenshot_sebelum_follow:c("s_screenshot"),
  idle_session_detik:n("s_idle"),ua:v("s_ua"),
@@ -363,7 +372,7 @@ async function simpanSetting(){
  jeda_restart_detik:n("s_jeda_restart"),batas_log:n("s_batas_log"),
  offset_timezone_jam:n("s_tz"),wd_auto:c("s_wd"),
  steel_wallet_last:n("s_wallet")||0,
- proxy_on:c("s_proxy_on"),proxy_host:v("s_phost"),
+ proxy_on:c("s_proxy_on"),proxy_raw:v("s_proxy_raw"),proxy_scheme:v("s_pscheme"),proxy_host:v("s_phost"),
  proxy_port:n("s_pport"),proxy_user:v("s_puser"),
  proxy_pass:v("s_ppass")});
  if(j._status>=200&&j._status<300)hapusDirty("s_");muat(true);}
@@ -420,7 +429,8 @@ function gambar(paksa){
  <div class="sub">${st.total} akun · ${esc(data.settings.jenis_tugas)} ·
  mode ${esc(data.settings.mode_akun)} · auto WD &gt; $0.10 ·
  penghasilan hari ini $${(st.earn_today||0).toFixed(4)} ·
- ${st.feedback} Feedback · ${st.suspend} Suspend</div></div>
+ ${st.feedback} Feedback · ${st.suspend} Suspend</div>
+ ${st.circuit_until&&st.circuit_until>Date.now()/1000?`<div class="warn">Jeda otomatis pr.social (backoff/circuit breaker) sampai ${new Date(st.circuit_until*1000).toLocaleString("id-ID")}, lanjut sendiri sesudahnya.</div>`:""}</div>
  <div class="stats">
  <div class="stat"><div class="k">Aktif</div><b>${st.aktif}</b></div>
  <div class="stat"><div class="k">STOP</div><b>${st.stop}</b></div>
@@ -469,6 +479,11 @@ color:#06281c;font-weight:800;cursor:pointer}.err{color:#fb7185;font-size:13px}
 
 def apply_setting(body):
     s = ENGINE.store.settings
+    if str(body.get("proxy_raw") or "").strip():
+        parsed = eng.parse_proxy(body["proxy_raw"])
+        body = dict(body, **parsed)
+        if parsed["proxy_pass"]:
+            body["proxy_pass"] = parsed["proxy_pass"]
     rahasia = {k: s.get(k) or ([] if k == "steel_api_keys" else "")
                for k in eng._SECRET_KEYS}
     baru = eng.clean_settings(body, s)
@@ -489,13 +504,23 @@ def apply_setting(body):
                         for a in ENGINE.store.accounts)
             baru["steel_wallet_last"] = wallet
             baru["steel_wallet_baseline"] = total
+    err_proxy = eng.proxy_format_error(baru)
+    if err_proxy:
+        raise ValueError("Setting proxy tidak disimpan: " + err_proxy)
     ENGINE.store.settings = baru
     ENGINE.pr.settings = baru
     ENGINE.store.save()
     ENGINE.refresh_semaphore()
     perlu = -(-eng.clamp_paralel(baru.get("paralel")) // eng.STEEL_PER_KEY)
     stok = len(eng.steel_keys(baru))
-    return "Setting tersimpan." + (
+    peringatan = ""
+    try:
+        if int(body.get("paralel") or 0) > eng.PARALEL_MAKS:
+            peringatan = (f" Paralel {body.get('paralel')} di-clamp "
+                          f"ke {baru['paralel']} (maks {eng.PARALEL_MAKS}).")
+    except (TypeError, ValueError):
+        pass
+    return "Setting tersimpan." + peringatan + (
         f" Stok API key Steel: {stok} (butuh minimal {perlu} untuk "
         f"paralel {eng.clamp_paralel(baru.get('paralel'))})."
         if stok else " API key Steel belum diisi.")
@@ -620,6 +645,7 @@ class Handler(BaseHTTPRequestHandler):
                       "reset": lambda: ENGINE.reset_parkir(nama),
                       "recheck": lambda: ENGINE.recheck_manual(nama),
                       "ganti_ip": lambda: ENGINE.ganti_ip(nama),
+                      "cek_proxy": lambda: ENGINE.cek_proxy(nama),
                       "cek_ig": lambda: ENGINE.recheck_manual(nama),
                       "refresh_wallet": lambda: ENGINE.refresh_wallet(nama),
                       "wd_manual": lambda: ENGINE.wd_manual(nama),
@@ -654,6 +680,9 @@ def main():
         raise SystemExit(
             "DASHBOARD_PASSWORD belum diisi di .env — panel tidak jalan "
             "tanpa password. Jalankan bash install.sh atau isi .env.")
+    if BIND == "0.0.0.0":
+        print("Dashboard publik 0.0.0.0 (HTTP, password wajib; "
+              "jangan sebar IP+password).", flush=True)
     server = ThreadingHTTPServer((BIND, PORT), Handler)
     print(f"Panel Steel baru jalan di http://{BIND}:{PORT}", flush=True)
     server.serve_forever()

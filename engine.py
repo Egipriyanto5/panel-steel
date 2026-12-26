@@ -7,7 +7,10 @@ timeout koneksi browser (di steel_browser.py).
 
 Aturan aman yang dipertahankan (sederhana):
 - cap per jam/hari + jeda antar aksi (setting, default 10/240/6mnt)
-- paralel maks 50, maks 10 browser/API key (50 akun = min 5 key)
+- paralel tetap maks 50, stagger 2 detik (keputusan Egi), stok API
+  key maks 10 browser/key (50 akun = min 5 key); dari fix Yus diambil
+  proxy health-check sebelum claim + pacing global ringan fetch+start
+  pr.social (default 1 detik antar request) + semaphore SEBELUM claim
 - Feedback/Suspend/challenge: parkir + berhenti total,
   recheck MANUAL saja (tombol COBA LAGI), tidak ada auto-recheck
 - pending task yang kliknya uncertain tidak pernah diklik ulang
@@ -23,6 +26,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import threading
 import time
 import uuid
@@ -42,6 +46,7 @@ DEFAULT_SETTINGS = {
     "max_jam": 10, "max_hari": 240, "jeda_menit": 6, "paralel": 50,
     "steel_api_key": "", "steel_api_keys": [], "proxy_on": True, "proxy_host": "",
     "proxy_port": 823, "proxy_user": "", "proxy_pass": "",
+    "proxy_scheme": "http",
     "wd_auto": True, "ua": UA_DEFAULT,
     "steel_wallet_last": 0, "steel_wallet_baseline": 0,
     # --- dari PR Automation Render, versi aman kita ---
@@ -64,6 +69,8 @@ DEFAULT_SETTINGS = {
     "kuota_follow": 1.0, "kuota_like": 0.5, "kuota_min_like": 2.0,
     "tahan_tugas_detik": 60, "jeda_aman_detik": 10,
     "jeda_cek_kosong_detik": 60,
+    "stagger_detik": 2, "pacing_global_detik": 1,
+    "klik_timeout_ms": 15000,
     "auto_start": False, "auto_restart": False,
     "jeda_restart_detik": 5, "batas_log": 2000,
     "offset_timezone_jam": 7,
@@ -92,7 +99,8 @@ _NUM_SPEC = {
     "unfollow_jeda_gelombang_detik": (0, 7200),
     "unfollow_jeda_min_detik": (5, 3600),
     "unfollow_jeda_max_detik": (5, 3600),
-    "surfing_jeda_cek_detik": (5, 3600),
+    "surfing_jeda_cek_detik": (5, 3600), "stagger_detik": (0, 120),
+    "pacing_global_detik": (0, 30), "klik_timeout_ms": (3000, 30000),
     "steel_wallet_last": (0, 1000000), "steel_wallet_baseline": (0, 1000000),
 }
 _FLOAT_KEYS = {k for k in _NUM_SPEC if k.startswith("kuota_")
@@ -103,7 +111,8 @@ _BOOL_KEYS = {"proxy_on", "wd_auto", "batalkan_macet_awal", "hemat_media",
               "auto_start", "auto_restart", "unfollow_aktif",
               "surfing_aktif"}
 _CHOICES = {"mode_akun": ("satu", "bergantian", "bersamaan"),
-            "jenis_tugas": ("semua", "follow", "like")}
+            "jenis_tugas": ("semua", "follow", "like"),
+            "proxy_scheme": ("http", "https", "socks5")}
 _SECRET_KEYS = ("steel_api_key", "steel_api_keys", "proxy_pass")
 
 
@@ -262,29 +271,118 @@ def sticky_user(base_user, nama, salt=0):
     return f"{u}__sessid.{sid};sessttl.3600"
 
 
+def parse_proxy(teks):
+    """Parsing proxy robust dari tempelan umum provider.
+
+    Terima: scheme://user:pass@host:port | user:pass@host:port |
+    host:port:user:pass | host:port. Return dict scheme/host/port/
+    user/pass. Format salah -> ValueError jelas TANPA mengutip
+    isi tempelan (bisa berisi password)."""
+    t = str(teks or "").strip()
+    if not t:
+        raise ValueError("proxy kosong")
+    if any(c.isspace() for c in t):
+        raise ValueError("format proxy salah: ada spasi")
+    scheme = "http"
+    sisa = t
+    if "://" in t:
+        scheme, sisa = t.split("://", 1)
+        scheme = scheme.lower()
+        if scheme not in ("http", "https", "socks5"):
+            raise ValueError(
+                "format proxy salah: scheme harus http/https/socks5")
+    user = pw = ""
+    if "@" in sisa:
+        auth, hostport = sisa.rsplit("@", 1)
+        if ":" not in auth:
+            raise ValueError(
+                "format proxy salah: auth harus user:pass@host:port")
+        user, pw = auth.split(":", 1)
+        user, pw = unquote(user), unquote(pw)
+        if ":" not in hostport:
+            raise ValueError("format proxy salah: port proxy tidak ada")
+        host, port_s = hostport.rsplit(":", 1)
+    else:
+        bagian = sisa.split(":")
+        if len(bagian) == 2:
+            host, port_s = bagian
+        elif len(bagian) == 4:
+            host, port_s, user, pw = bagian
+        else:
+            raise ValueError(
+                "format proxy salah: pakai user:pass@host:port "
+                "atau host:port:user:pass")
+    host = host.strip().strip("[]")
+    try:
+        port = int(port_s)
+    except (TypeError, ValueError):
+        raise ValueError("format proxy salah: port bukan angka")
+    if not host or not (0 < port < 65536):
+        raise ValueError("format proxy salah: host/port tidak valid")
+    if not re.match(r"^[A-Za-z0-9._-]+$", host):
+        raise ValueError("format proxy salah: host tidak valid")
+    if (user and not pw) or (pw and not user):
+        raise ValueError("format proxy salah: user/password tidak lengkap")
+    return {"proxy_scheme": scheme, "proxy_host": host,
+            "proxy_port": port, "proxy_user": user, "proxy_pass": pw}
+
+
+def proxy_format_error(settings):
+    """Error format setting proxy tersimpan, atau '' kalau beres.
+
+    Menangkap tempelan kotor lama: host berisi scheme/@/host:port,
+    scheme tidak dikenal, port di luar rentang."""
+    scheme = str(settings.get("proxy_scheme") or "http").lower()
+    if scheme not in ("http", "https", "socks5"):
+        return "scheme proxy harus http/https/socks5"
+    host = str(settings.get("proxy_host") or "").strip()
+    if host and ("://" in host or "@" in host or "/" in host
+                 or re.search(r":\d+$", host)):
+        return ("host proxy kotor (berisi scheme/@/port) — isi ulang "
+                "lewat kotak Proxy lengkap di Setting")
+    if host and not re.match(r"^[A-Za-z0-9._-]+$", host):
+        return "host proxy tidak valid"
+    try:
+        port = int(settings.get("proxy_port") or 0)
+    except (TypeError, ValueError):
+        return "port proxy bukan angka"
+    if host and not (0 < port < 65536):
+        return "port proxy di luar rentang 1-65535"
+    return ""
+
+
 def proxy_url(settings, nama=None, salt=0):
-    """URL proxy sticky 1 akun / None. Mengandung password: jangan dilog."""
-    if not settings.get("proxy_on"):
+    """URL proxy sticky 1 akun / None. Mengandung password: jangan dilog.
+
+    Format Steel: proxyUrl scheme://user:pass@host:port, auth di
+    dalam URL (bukan field terpisah). Username sticky berisi ';'
+    di-encode %3B supaya parsing URL tidak ambigu."""
+    if not settings.get("proxy_on") or proxy_format_error(settings):
         return None
     host = _clean(settings.get("proxy_host"))
     user = _clean(settings.get("proxy_user"))
     pw = str(settings.get("proxy_pass") or "").strip()
+    scheme = str(settings.get("proxy_scheme") or "http").lower()
     try:
         port = int(settings.get("proxy_port") or 0)
     except (TypeError, ValueError):
         port = 0
     if not host or not user or not pw or not (0 < port < 65536):
         return None
-    return (f"http://{quote(sticky_user(user, nama, salt), safe=';._-')}"
+    return (f"{scheme}://{quote(sticky_user(user, nama, salt), safe='._-')}"
             f":{quote(pw, safe='')}@{host}:{port}")
 
 
 def proxy_missing(settings):
     # Proxy WAJIB: tanpa proxy Steel jalan dari IP Steel bersama dan
-    # sessionid gampang kena blank/challenge. Tidak ada mode tanpa proxy.
+    # sessionid gampang kena blank/challenge. Tidak ada mode tanpa
+    # proxy dan TIDAK ada fallback diam-diam tanpa proxy.
     if not settings.get("proxy_on"):
         return ["proxy wajib NYALA (Setting > Proxy sticky)"]
     kurang = []
+    err = proxy_format_error(settings)
+    if err:
+        kurang.append(err)
     if not _clean(settings.get("proxy_host")):
         kurang.append("proxy wajib: host proxy kosong")
     if not _clean(settings.get("proxy_user")):
@@ -294,6 +392,28 @@ def proxy_missing(settings):
     return kurang
 
 
+def classify_proxy_error(teks, status_code=None):
+    """Klasifikasi error proxy ringkas, tanpa kredensial."""
+    t = str(teks or "").lower()
+    if status_code == 407 or "407" in t or "proxy authentication" in t:
+        return "auth proxy gagal (407): user/password salah atau expired"
+    if "err_tunnel_connection_failed" in t or "tunnel" in t:
+        return "tunnel proxy gagal (ERR_TUNNEL_CONNECTION_FAILED)"
+    if "err_connection_closed" in t or "connection closed" in t \
+            or "remote end closed" in t or "connection reset" in t:
+        return "koneksi proxy ditutup (ERR_CONNECTION_CLOSED)"
+    if "timed out" in t or "timeout" in t:
+        return "proxy timeout: server lambat/mati atau port salah"
+    if "name_not_resolved" in t or "name resolution" in t \
+            or "nodename" in t or "getaddrinfo" in t:
+        return "DNS proxy gagal: host proxy tidak ketemu"
+    if "connection refused" in t or "err_connection_refused" in t:
+        return "proxy menolak koneksi: port salah / proxy mati"
+    if "socks" in t:
+        return "proxy socks5 gagal: cek scheme socks5 + dukungan socks"
+    return "proxy gagal: " + redact_secret(str(teks or ""))[:120]
+
+
 # ---------- cap / jeda ----------
 BLOCK_UNCERTAIN_DETIK = 7 * 86400   # klik mungkin terjadi: jangan ulang
 BLOCK_CLAIMED_DETIK = 2 * 3600      # anti-rebutan claim/submit
@@ -301,6 +421,11 @@ BLOCK_GAGAL_DETIK = 2 * 3600        # target blank/private/dll
 BLOCK_PENUH_DETIK = 600             # SLOTS_TAKEN/TASK_IN_PROGRESS
 BLOCK_GONE_DETIK = 7 * 86400        # target IG_ACCOUNT_GONE
 START_BACKOFF = (60, 120, 300, 600) # Too many requests pr.social
+PROXY_JEDA_DETIK = 20 * 60          # proxy gagal -> jeda akun
+MACET_BATAS = 3                     # MACET beruntun -> jeda akun
+MACET_JEDA_DETIK = 30 * 60
+CIRCUIT_BATAS = 20                  # error start beruntun -> pause global
+CIRCUIT_JEDA_DETIK = 5 * 60
 
 
 def clean_history(history, now=None):
@@ -402,9 +527,13 @@ def jeda_wait(last_action, now, jeda_menit=6):
     return max(0, int(last_action + jeda_menit * 60 - now))
 
 
+PARALEL_MAKS = 50
+
+
 def clamp_paralel(v):
+    """Paralel maks 50 (keputusan Egi); >50 ter-clamp ke 50."""
     try:
-        return max(1, min(50, int(v)))
+        return max(1, min(PARALEL_MAKS, int(v)))
     except (TypeError, ValueError):
         return 50
 
@@ -457,7 +586,7 @@ _SECRET_LOG = [
     (re.compile(r"\b\d{5,}%3A[A-Za-z0-9_\-]{8,}(?:%3A\d+)?(?:%3A[A-Za-z0-9_\-]{8,})?", re.I), "•••sessionid•••"),
     (re.compile(r"\b\d{5,}:[A-Za-z0-9_\-]{8,}:\d+:[A-Za-z0-9_\-]{8,}"), "•••sessionid•••"),
     (re.compile(r"((?:token|kd|api[_ -]?key|password|cookie)\s*[:=]\s*)\S+", re.I), r"\1•••"),
-    (re.compile(r"(https?://[^:/\s]+:)[^@/\s]+@"), r"\1•••@"),
+    (re.compile(r"((?:https?|socks5)://[^:/\s]+:)[^@/\s]+@"), r"\1•••@"),
 ]
 
 
@@ -741,8 +870,12 @@ def steel_payload(account, settings, api_key=""):
         body["userAgent"] = ua
     profiles = account.get("steel_profiles") or {}
     profile = profiles.get(steel_key_id(api_key)) if api_key else ""
+    if profile and str(profile).startswith("pending:"):
+        profile = ""    # marker recover, bukan profileId asli
     if not profile and not profiles:
         profile = account.get("steel_profile_id") or ""
+        if str(profile).startswith("pending:"):
+            profile = ""
     if profile:
         body["profileId"] = profile
     url = proxy_url(settings, account.get("nama"),
@@ -799,6 +932,10 @@ class Store:
         self.accounts = []
         self.wd_log = []
         self.events = []
+        # Blacklist tugas GLOBAL persisten (IG_ACCOUNT_GONE + penuh):
+        # disimpan di state.json, tidak hilang saat panel restart.
+        self.gone_until = {}
+        self.full_until = {}
         self.load()
 
     def load(self):
@@ -815,8 +952,19 @@ class Store:
         if isinstance(data.get("settings"), dict):
             rahasia = {k: data["settings"].get(k) or ""
                        for k in _SECRET_KEYS}
-            self.settings = clean_settings(data["settings"])
+            mentah = data["settings"]
+            self.settings = clean_settings(mentah)
             self.settings.update(rahasia)
+            # Paralel di atas maks ter-clamp + diperingatkan.
+            # Paralel 50 / stagger 2 adalah setting Egi, tetap jalan.
+            try:
+                if int(mentah.get("paralel") or 0) > PARALEL_MAKS:
+                    self._peringatan_clamp = (
+                        f"Setting lama paralel {mentah.get('paralel')} "
+                        f"di-clamp ke {self.settings['paralel']} "
+                        f"(maks {PARALEL_MAKS}) demi aman.")
+            except (TypeError, ValueError):
+                pass
         self.accounts = [a for a in data.get("accounts") or []
                          if isinstance(a, dict) and a.get("nama")]
         # akun lama (versi sebelum audit) mungkin belum punya field baru
@@ -828,6 +976,23 @@ class Store:
             normalize_account(a)
         self.wd_log = list(data.get("wd_log") or [])[-500:]
         self.events = list(data.get("events") or [])[-int(self.settings.get("batas_log") or 2000):]
+        bl = data.get("global_blacklist") or {}
+        now = time.time()
+        for nama_bl, tujuan in (("gone", self.gone_until),
+                                ("full", self.full_until)):
+            mentah_bl = bl.get(nama_bl) if isinstance(bl, dict) else None
+            if isinstance(mentah_bl, dict):
+                for k, v in mentah_bl.items():
+                    try:
+                        if float(v) > now:
+                            tujuan[str(k)] = float(v)
+                    except (TypeError, ValueError):
+                        continue
+        if getattr(self, "_peringatan_clamp", ""):
+            self.events.append({
+                "time": int(now), "text": self._peringatan_clamp[:300],
+                "kategori": "sistem", "akun": "", "count": 1})
+            print(self._peringatan_clamp, flush=True)
 
     def save(self):
         with self.lock:
@@ -835,6 +1000,9 @@ class Store:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump({"settings": self.settings,
                            "accounts": self.accounts,
+                           "global_blacklist": {
+                               "gone": self.gone_until,
+                               "full": self.full_until},
                            "wd_log": self.wd_log[-500:],
                            "events": self.events[-int(self.settings.get("batas_log") or 2000):]}, f)
                 f.flush()
@@ -851,9 +1019,22 @@ class Store:
     def log(self, teks, kategori="sistem", akun=""):
         teks = redact_secret(teks)
         with self.lock:
+            # Log error berulang digrup jadi satu baris + hitungan,
+            # bukan ratusan baris sama di Riwayat.
+            if kategori == "error" and self.events:
+                terakhir = self.events[-1]
+                if (terakhir.get("kategori") == "error"
+                        and terakhir.get("akun") == akun
+                        and terakhir.get("text") == teks[:300]):
+                    terakhir["count"] = int(
+                        terakhir.get("count") or 1) + 1
+                    terakhir["time"] = int(time.time())
+                    print(teks, flush=True)
+                    return
             self.events.append({"time": int(time.time()),
                                 "text": teks[:300],
-                                "kategori": kategori, "akun": akun})
+                                "kategori": kategori, "akun": akun,
+                                "count": 1})
             batas = int(self.settings.get("batas_log") or 2000)
             self.events = self.events[-batas:]
         print(teks, flush=True)
@@ -877,7 +1058,10 @@ def new_account(nama):
             "suspend_info": "", "rest_until": 0, "rest_info": "",
             "last_action": 0, "last_submit": 0, "wd_armed": True,
             "wd_intent": None, "wd_error_time": 0,
-            "steel_sessions": 0, "steel_credits": 0.0,
+            "steel_sessions": 0, "steel_credits": 0.0, "macet_count": 0,
+            "proxy_until": 0, "proxy_info": "", "debug_terakhir": "",
+            "proxy_cek_ok": None, "proxy_cek_time": 0,
+            "proxy_cek_error": "", "proxy_ip": "",
             "steel_last_info": "", "history_aksi": [], "followed": [],
             "kuota": None, "kuota_time": 0, "earn_today": 0.0,
             "earn_date": "", "reward_today": 0.0}
@@ -887,6 +1071,11 @@ def new_account(nama):
 class PrClient:
     def __init__(self, settings=None):
         self.settings = settings if settings is not None else {}
+        # Hook pacing GLOBAL dipasang Engine: dipanggil sebelum tiap
+        # request pr.social (fetch daftar, start/claim, api-check),
+        # jadi 22 worker tidak hammer bersamaan. None = tanpa pacing
+        # (test unit klien saja).
+        self.pacing = None
 
     @property
     def base(self):
@@ -910,6 +1099,8 @@ class PrClient:
                           f"kd={a.get('cookie_kd', '')}"}
 
     def _get(self, a, path, referer="/tasks"):
+        if self.pacing is not None:
+            self.pacing(a)
         r = requests.get(self.base + path,
                          headers=self._headers(a, referer),
                          timeout=self.timeout)
@@ -919,6 +1110,8 @@ class PrClient:
             raise Exception(f"pr.social HTTP {r.status_code} bukan JSON")
 
     def _post(self, a, path, body=None, referer="/tasks"):
+        if self.pacing is not None:
+            self.pacing(a)
         r = requests.post(self.base + path,
                           headers=self._headers(a, referer),
                           json=body or {}, timeout=self.timeout)
@@ -997,11 +1190,20 @@ class Engine:
         self._unfollow_hari = ""
         self.status = {}
         self.inflight = {}
-        self.full_until = {}    # tid -> expiry tugas penuh (global)
-        self.gone_until = {}    # target/tid IG_ACCOUNT_GONE (global)
+        # Blacklist global PERSISTEN milik Store (state.json):
+        # referensi sama, mutasi di sini ikut tersimpan saat save().
+        self.full_until = self.store.full_until
+        self.gone_until = self.store.gone_until
         self.start_backoff_until = 0.0
         self.start_backoff_level = 0
         self.start_backoff_logged_until = 0.0
+        # Pacing global fetch+start + circuit breaker start error.
+        self._pace_lock = threading.Lock()
+        self._pace_next = 0.0
+        self._pace_stop = {}    # thread id -> Event stop worker
+        self.circuit_until = 0.0
+        self._start_error_beruntun = 0
+        self.pr.pacing = self._pace_global
         self.semaphore = threading.Semaphore(
             paralel_efektif(self.store.settings))
         self.key_lock = threading.Lock()
@@ -1156,7 +1358,7 @@ class Engine:
         if self.store.settings.get("mode_akun") == "satu":
             daftar = daftar[:1]
         for i, a in enumerate(daftar):
-            hasil.append(self.start(a["nama"], delay=i * STAGGER_DETIK))
+            hasil.append(self.start(a["nama"], delay=i * self._stagger()))
         self.wd_sweep_async()
         return " | ".join(hasil) or "Tidak ada akun di tab Akun."
 
@@ -1168,8 +1370,16 @@ class Engine:
         if self.store.settings.get("mode_akun") == "satu":
             daftar = daftar[:1]
         for i, a in enumerate(daftar):
-            hasil.append(self.start(a["nama"], delay=i * STAGGER_DETIK))
+            hasil.append(self.start(a["nama"], delay=i * self._stagger()))
         return " | ".join(hasil) or "Tidak ada akun belum jalan."
+
+    def _stagger(self):
+        try:
+            v = self.store.settings.get("stagger_detik")
+            return max(0, min(120, int(
+                STAGGER_DETIK if v is None else v)))
+        except (TypeError, ValueError):
+            return STAGGER_DETIK
 
     def stop_all(self):
         for nama in list(self.running):
@@ -1181,6 +1391,14 @@ class Engine:
         if not a:
             return "Akun tidak ketemu."
         a["proxy_salt"] = int(a.get("proxy_salt") or 0) + 1
+        a["proxy_until"] = 0
+        a["proxy_info"] = ""
+        a["proxy_cek_ok"] = None
+        a["proxy_cek_error"] = ""
+        a["proxy_ip"] = ""
+        if (a.get("rest_info") or "").startswith("proxy"):
+            a["rest_until"] = 0
+            a["rest_info"] = ""
         self.store.save()
         self.store.log(f"[{nama}] GANTI IP proxy (salt baru).", "sistem", nama)
         return f"[{nama}] IP proxy diganti, berlaku aksi berikutnya."
@@ -1357,6 +1575,11 @@ class Engine:
                     data["settings"], self.store.settings)
                 self.store.settings.update(rahasia)
                 self.pr.settings = self.store.settings
+                err_proxy = proxy_format_error(self.store.settings)
+                if err_proxy:
+                    self.store.log(
+                        "Import: setting proxy bermasalah: "
+                        + err_proxy, "error")
             for row in rows:
                 if not isinstance(row, dict):
                     continue
@@ -1577,13 +1800,15 @@ class Engine:
         with self.lock:
             larang |= {tid for tid, n in self.inflight.items()
                        if n != a["nama"]}
-            self.full_until = {tid: s for tid, s in self.full_until.items()
-                               if s > now}
-            larang |= set(self.full_until)
-            self.gone_until = {k: v for k, v in self.gone_until.items()
-                               if v > now}
-            larang |= {k for k in self.gone_until
-                       if str(k).isdigit()}
+            # Prune in-place: dict ini milik Store (persisten).
+            for kamus in (self.full_until, self.gone_until):
+                for k in [k for k, v in kamus.items() if v <= now]:
+                    del kamus[k]
+            for kamus in (self.full_until, self.gone_until):
+                for k in kamus:
+                    larang.add(k)
+                    if str(k).isdigit():
+                        larang.add(int(k))
         for lain in self.store.accounts:
             if lain["nama"] != a["nama"]:
                 larang |= blocked_ids(lain, now)
@@ -1608,11 +1833,18 @@ class Engine:
 
     def _catat_steel(self, a, hasil, api_key=""):
         if "profile_id" in hasil:
-            a["steel_profile_id"] = hasil.get("profile_id") or ""
+            pid = hasil.get("profile_id") or ""
+            if not pid and hasil.get("profile_recreated"):
+                # Recover terjadi tapi Steel tidak mengembalikan
+                # profileId: simpan marker pending per API key
+                # supaya profile lama yang rusak tidak dipakai lagi
+                # dan mapping per key tidak hilang.
+                pid = "pending:" + str(hasil.get("session_id") or "baru")
+            a["steel_profile_id"] = pid
             if api_key:
                 profiles = a.setdefault("steel_profiles", {})
-                if hasil.get("profile_id"):
-                    profiles[steel_key_id(api_key)] = hasil["profile_id"]
+                if pid:
+                    profiles[steel_key_id(api_key)] = pid
                 else:
                     profiles.pop(steel_key_id(api_key), None)
         if hasil.get("session_id"):
@@ -1657,6 +1889,20 @@ class Engine:
             a["sesi_mati"] = True
             self.store.log(f"[{nama}] SESI MATI, perbaiki sessionid.",
                            "error", nama)
+        elif hasil == "proxy_failed":
+            # Proxy mati: jeda akun, jangan claim beruntun lewat
+            # proxy yang sama. Saran Ganti IP di dashboard.
+            a["proxy_until"] = now + PROXY_JEDA_DETIK
+            a["proxy_info"] = str(info)[:200]
+            a["rest_until"] = max(a.get("rest_until") or 0,
+                                  a["proxy_until"])
+            a["rest_info"] = ("proxy gagal, jeda "
+                              f"{PROXY_JEDA_DETIK // 60} menit; "
+                              "Ganti IP lalu coba lagi")
+            self.store.log(
+                f"[{nama}] PROXY GAGAL, akun dijeda "
+                f"{PROXY_JEDA_DETIK // 60} menit (Ganti IP).",
+                "error", nama)
         self.store.save()
 
     def _worker(self, a, stop, delay=0):
@@ -1826,23 +2072,168 @@ class Engine:
                        "sistem")
         return dilakukan
 
+    # ----- pacing global + circuit breaker + proxy health -----
+    def _pace_global(self, a=None):
+        """Gerbang global request pr.social (fetch + start + check).
+
+        Satu slot per pacing_global_detik untuk SEMUA akun, dan
+        backoff/circuit dicek sebelum TIAP request, bukan cuma di
+        awal ronde. Dipanggil PrClient sebelum tiap _get/_post."""
+        nama = (a or {}).get("nama") or ""
+        stop = self._pace_stop.get(threading.get_ident())
+        if stop is not None and not self._start_backoff_wait(nama, stop):
+            raise Exception("stop saat pacing global")
+        try:
+            v = self.store.settings.get("pacing_global_detik")
+            gap = max(0, min(30, int(1 if v is None else v)))
+        except (TypeError, ValueError):
+            gap = 1
+        if gap <= 0:
+            return True     # pacing mati; backoff di atas tetap jalan
+        with self._pace_lock:
+            now = time.time()
+            mulai = max(now, self._pace_next)
+            self._pace_next = mulai + gap
+            tunggu = mulai - now
+        if tunggu > 0:
+            if stop is not None:
+                if not self._sleep(tunggu, stop):
+                    raise Exception("stop saat pacing global")
+            else:
+                time.sleep(tunggu)
+        return True
+
+    def _catat_start_error(self, nama, sebab=""):
+        """Circuit breaker: error start beruntun -> pause global."""
+        with self.lock:
+            self._start_error_beruntun += 1
+            n = self._start_error_beruntun
+            if n >= CIRCUIT_BATAS and self.circuit_until <= time.time():
+                self.circuit_until = time.time() + CIRCUIT_JEDA_DETIK
+                self._start_error_beruntun = 0
+            else:
+                return False
+        self.store.log(
+            f"Circuit breaker: {n} error start beruntun ({sebab}), "
+            f"pause global {CIRCUIT_JEDA_DETIK // 60} menit, "
+            "lanjut otomatis sesudahnya.", "error", nama)
+        return True
+
+    def _catat_start_sukses(self):
+        with self.lock:
+            self._start_error_beruntun = 0
+            self.start_backoff_level = 0
+
+    def cek_proxy_akun(self, a, paksa=False):
+        """Cek proxy akun LEWAT proxy ke endpoint ringan (exit IP).
+
+        Return True sehat. Gagal: akun dijeda + ditandai PROXY
+        GAGAL (proxy_cek_*), tanpa password di log/dashboard.
+        Hasil sehat di-cache 5 menit per akun+salt."""
+        s = self.store.settings
+        now = time.time()
+        if (not paksa and a.get("proxy_cek_ok")
+                and now - float(a.get("proxy_cek_time") or 0) < 300
+                and a.get("_proxy_cek_salt") == (a.get("proxy_salt") or 0)):
+            return True
+        kurang = proxy_missing(s)
+        url = proxy_url(s, a.get("nama"), a.get("proxy_salt") or 0)
+        if kurang or not url:
+            err = "; ".join(kurang) or "proxy belum lengkap"
+            a.update(proxy_cek_ok=False, proxy_cek_time=int(now),
+                     proxy_cek_error=err[:200], proxy_ip="")
+            self.store.save()
+            return False
+        try:
+            r = requests.get(
+                "https://api.ipify.org?format=json",
+                proxies={"http": url, "https": url}, timeout=(5, 15))
+            if r.status_code == 407:
+                raise Exception("407 proxy authentication required")
+            r.raise_for_status()
+            ip = str((r.json() or {}).get("ip") or "")
+            if not ip:
+                raise Exception("respons cek proxy kosong")
+        except Exception as e:
+            err = classify_proxy_error(
+                f"{type(e).__name__}: {e}",
+                getattr(getattr(e, "response", None), "status_code", None))
+            a.update(proxy_cek_ok=False, proxy_cek_time=int(now),
+                     proxy_cek_error=err[:200], proxy_ip="")
+            self.store.save()
+            self.store.log(f"[{a['nama']}] CEK PROXY GAGAL: {err}",
+                           "error", a["nama"])
+            return False
+        a.update(proxy_cek_ok=True, proxy_cek_time=int(now),
+                 proxy_cek_error="", proxy_ip=ip[:45],
+                 _proxy_cek_salt=a.get("proxy_salt") or 0)
+        if (a.get("rest_info") or "").startswith("proxy"):
+            a["rest_until"] = 0
+            a["rest_info"] = ""
+        a["proxy_until"] = 0
+        a["proxy_info"] = ""
+        self.store.save()
+        self.store.log(f"[{a['nama']}] CEK PROXY OK, exit IP {ip}.",
+                       "sistem", a["nama"])
+        return True
+
+    def cek_proxy(self, nama=""):
+        """Aksi dashboard: cek proxy 1 akun / semua akun."""
+        if nama:
+            a = self.store.find(nama)
+            if not a:
+                return "Akun tidak ketemu."
+            if self.cek_proxy_akun(a, paksa=True):
+                return (f"[{nama}] PROXY OK, exit IP "
+                        f"{a.get('proxy_ip')}.")
+            self._parkir(a, "proxy_failed",
+                         a.get("proxy_cek_error") or "")
+            return (f"[{nama}] PROXY GAGAL: "
+                    f"{a.get('proxy_cek_error')} Akun dijeda "
+                    f"{PROXY_JEDA_DETIK // 60} menit, tugas tidak "
+                    "di-claim. Cek format/auth atau Ganti IP.")
+        # 50 akun: cek bersamaan maks 10, jangan serial kena timeout.
+        from concurrent.futures import ThreadPoolExecutor
+        daftar = list(self.store.accounts)
+        with ThreadPoolExecutor(max_workers=10) as ex:
+            hasil = list(ex.map(
+                lambda a: self.cek_proxy_akun(a, paksa=True), daftar))
+        ok = sum(1 for h in hasil if h)
+        gagal = len(hasil) - ok
+        for a, h in zip(daftar, hasil):
+            if not h:
+                self._parkir(a, "proxy_failed",
+                             a.get("proxy_cek_error") or "")
+        return (f"Cek proxy semua: {ok} OK, {gagal} GAGAL "
+                "(yang gagal dijeda, tidak claim tugas).")
+
+    def _proxy_sehat(self, a):
+        """Health-check proxy SEBELUM claim (cache 5 menit)."""
+        return self.cek_proxy_akun(a)
+
     def _start_backoff_wait(self, nama, stop):
         """Backoff global start pr.social: semua akun berhenti start
         bersama, bangun bergeser per akun (anti thundering herd)."""
         with self.lock:
-            sampai = self.start_backoff_until
+            sampai = max(self.start_backoff_until, self.circuit_until)
         sisa = sampai - time.time()
         if sisa <= 0:
             return True
-        geser = (sum(nama.encode()) % 16)
+        geser = (sum(nama.encode()) % 61)
         self._set_status(nama, "backoff pr.social",
-                         f"Too many requests, tunggu {int(sisa)} detik")
+                         f"jeda global, tunggu {int(sisa)} detik")
         return self._sleep(sisa + geser, stop)
 
     def _catat_start_rate_limit(self, nama):
         now = time.time()
         with self.lock:
             if self.start_backoff_until > now:
+                # Kena lagi saat backoff aktif: perpanjang satu level.
+                level = min(self.start_backoff_level + 1,
+                            len(START_BACKOFF) - 1)
+                self.start_backoff_level = level
+                self.start_backoff_until = max(
+                    self.start_backoff_until, now + START_BACKOFF[level])
                 return max(1, int(self.start_backoff_until - now))
             level = min(self.start_backoff_level,
                         len(START_BACKOFF) - 1)
@@ -1860,8 +2251,37 @@ class Engine:
         return tunggu
 
     def _satu_tugas(self, a, stop):
+        """Semaphore/paralel diambil SEBELUM fetch+claim.
+
+        Dulu semaphore hanya membatasi aksi Steel sesudah claim,
+        jadi semua worker tetap fetch+start bersamaan dan kena
+        Too many requests. Sekarang maks paralel akun yang masuk
+        fetch/claim/aksi sekaligus."""
+        sem = self.semaphore
+        while not sem.acquire(timeout=2):
+            if stop.is_set():
+                return True
+            self._set_status(a["nama"], "antre paralel",
+                             "menunggu slot paralel")
+        self._pace_stop[threading.get_ident()] = stop
+        try:
+            return self._satu_tugas_isi(a, stop)
+        finally:
+            self._pace_stop.pop(threading.get_ident(), None)
+            sem.release()
+
+    def _satu_tugas_isi(self, a, stop):
         import steel_browser
         nama = a["nama"]
+        # Proxy wajib + sehat sebelum claim: gagal = jeda akun,
+        # tugas tidak di-claim, Steel session tidak dibuat.
+        if not self._proxy_sehat(a):
+            self._parkir(a, "proxy_failed",
+                         a.get("proxy_cek_error")
+                         or "cek proxy gagal sebelum claim")
+            self._set_status(nama, "proxy gagal",
+                             a.get("rest_info") or "proxy gagal")
+            return True
         # Ronde ulang: kalau semua tugas ronde ini penuh, tugas penuh
         # diblokir global 10 menit lalu fetch lagi cari tugas lain —
         # tidak parkir "semua tugas penuh" mencoba daftar yang sama.
@@ -1879,6 +2299,7 @@ class Engine:
                     self._set_status(nama, "backoff pr.social",
                                      f"tunggu {tunggu} detik")
                     return True
+                self._catat_start_error(nama, "fetch pr.social")
                 self._set_status(nama, "macet", f"pr.social: {e}")
                 self.store.log(f"[{nama}] pr.social error: {e}",
                                "error", nama)
@@ -1947,8 +2368,9 @@ class Engine:
                             continue
                         if kode in ("SLOTS_TAKEN", "TASK_IN_PROGRESS"):
                             with self.lock:
-                                self.full_until[tid] = \
+                                self.full_until[str(tid)] = \
                                     time.time() + BLOCK_PENUH_DETIK
+                            self.store.save()
                             penuh += 1
                             continue
                         if kode == "COOLDOWN":
@@ -1964,11 +2386,11 @@ class Engine:
                             f"[{nama}] start tugas {tid} ditolak "
                             f"{kode or r}, lanjut tugas lain.",
                             "error", nama)
+                        self._catat_start_error(nama, kode or "ditolak")
                         penuh += 1
                         continue
                     claimed = True
-                    with self.lock:
-                        self.start_backoff_level = 0
+                    self._catat_start_sukses()
                     if tid not in a.setdefault("claimed", []):
                         a["claimed"].append(tid)
                     a["claimed"] = a["claimed"][-100:]
@@ -1993,15 +2415,8 @@ class Engine:
                             self.store.save()
                             return True
                         self._set_status(nama, tugas["action"], "", target)
-                    sem = self.semaphore
-                    while not sem.acquire(timeout=2):
-                        if stop.is_set():
-                            clear_pending_lama(a)
-                            self.store.save()
-                            return True
                     api_key = self.acquire_key(stop)
                     if api_key is None:
-                        sem.release()
                         clear_pending_lama(a)
                         self.store.save()
                         return True
@@ -2011,7 +2426,6 @@ class Engine:
                             tugas["action"], target)
                     finally:
                         self.release_key(api_key)
-                        sem.release()
                     self._catat_steel(a, hasil, api_key)
                     if hasil.get("uncertain"):
                         # Klik mungkin terjadi: tugas diblokir 7 hari
@@ -2036,10 +2450,38 @@ class Engine:
                         info = redact_secret(hasil.get("info") or "")
                         if hasil.get("clicked"):
                             self._catat_cap(a, tugas["action"])
+                        elif hasil["status"] == "proxy_failed":
+                            # Proxy gagal sebelum klik: tugas TIDAK
+                            # diblokir (akun lain boleh ambil),
+                            # akun ini yang dijeda di _parkir.
+                            a["proxy_cek_ok"] = False
+                            a["proxy_cek_time"] = int(time.time())
+                            a["proxy_cek_error"] = info[:200]
                         else:
                             # Gagal sebelum klik: tidak kena cap/jeda,
                             # target ini diblokir, langsung tugas lain.
                             block_task(a, tid, BLOCK_GAGAL_DETIK)
+                            if hasil["status"] in (
+                                    "macet", "private", "not_found"):
+                                # Skip+blacklist tugas untuk SEMUA
+                                # akun (dedupe), bukan cuma akun ini.
+                                with self.lock:
+                                    self.full_until[str(tid)] = (
+                                        time.time()
+                                        + BLOCK_GAGAL_DETIK)
+                        if hasil["status"] == "macet" and \
+                                not hasil.get("clicked"):
+                            a["macet_count"] = int(
+                                a.get("macet_count") or 0) + 1
+                            a["debug_terakhir"] = info[:300]
+                            if a["macet_count"] >= MACET_BATAS:
+                                a["macet_count"] = 0
+                                a["rest_until"] = max(
+                                    a.get("rest_until") or 0,
+                                    time.time() + MACET_JEDA_DETIK)
+                                a["rest_info"] = (
+                                    f"MACET {MACET_BATAS}x beruntun, "
+                                    f"jeda {MACET_JEDA_DETIK // 60} menit")
                         self._parkir(a, hasil["status"], info)
                         label = {"blank": "IG BLANK",
                                  "private": "TARGET PRIVATE",
@@ -2059,6 +2501,7 @@ class Engine:
                         self.store.save()
                         return True
                     self._catat_cap(a, tugas["action"])
+                    a["macet_count"] = 0
                     a["feedback_until"] = a["feedback_count"] = 0
                     a["feedback_info"] = ""
                     hari = hari_key(time.time(), self.store.settings.get(
@@ -2181,6 +2624,13 @@ class Engine:
                 "rest_until": a.get("rest_until") or 0,
                 "profile_set": bool(a.get("steel_profile_id")),
                 "proxy_on": bool(self.store.settings.get("proxy_on")),
+                "proxy_cek_ok": a.get("proxy_cek_ok"),
+                "proxy_cek_time": a.get("proxy_cek_time") or 0,
+                "proxy_cek_error": a.get("proxy_cek_error") or "",
+                "proxy_ip": a.get("proxy_ip") or "",
+                "proxy_gagal": bool(
+                    (a.get("proxy_until") or 0) > now
+                    or a.get("proxy_cek_ok") is False),
                 "steel_sessions": a.get("steel_sessions") or 0,
                 "steel_last_session_id": a.get(
                     "steel_last_session_id") or "",
@@ -2235,6 +2685,8 @@ class Engine:
             "steel_credits": total_credits,
             "steel_sisa_est": sisa_est,
             "earn_today": round(sum(x["earn_today"] for x in akun), 4),
+            "circuit_until": int(max(self.circuit_until,
+                                     self.start_backoff_until)),
             "surfing_aktif": bool(self.store.settings.get("surfing_aktif")),
             "unfollow_aktif": bool(self.store.settings.get("unfollow_aktif")),
         }

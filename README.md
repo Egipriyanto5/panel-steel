@@ -25,7 +25,7 @@ Di `steel_browser.py`:
   sesudah 3 percobaan, klik belum terjadi`.
 - Klasifikasi sederhana: blank / login / challenge (suspend) /
   feedback / proxy gagal / rate limit.
-- Profile Steel per akun dipakai ulang, proxy sticky per akun `sessttl.3600` (1 jam)
+- Profile Steel per akun dipakai ulang, proxy sticky per akun
   kalau diisi, User-Agent per akun konsisten.
 
 Timeout tidak bisa hilang 100% (jaringan/Steel/IG di luar kendali
@@ -34,10 +34,13 @@ panel) — sekarang ditangani retry + log jelas, bukan macet diam.
 ## Aturan main
 
 - Cap default **10/jam + 240/24 jam**, jeda **6 menit** (Setting).
-- Paralel default **50, maks 50** akun, stagger 2 detik antar akun
-  saat Jalankan Semua. Steel maks **10 browser bersamaan per API
-  key**, jadi paralel 50 butuh **stok minimal 5 API key**; panel
-  menyebar akun ke key paling longgar (10/key).
+- Paralel **50** akun (min 5 API key Steel), stagger **2 detik**
+  antar akun saat Jalankan Semua (keputusan Egi). Dari fix Yus:
+  cek proxy sebelum claim (gagal = akun dijeda, tugas tidak
+  di-claim, tombol CEK PROXY per akun/semua), pacing global
+  fetch+start pr.social default 1 detik antar request (0=mati),
+  semaphore sebelum claim, blacklist tugas persisten, profile
+  Steel recover per API key, log error berulang digrup.
 - **Feedback**: parkir, berhenti total sampai cooldown habis,
   lalu **COBA LAGI manual** (1x recheck). Tidak ada auto-recheck.
 - **Suspend/challenge**: parkir total, recheck manual saja.
@@ -59,16 +62,15 @@ jalan via Docker kalau ada, selain itu venv + systemd/manual.
 Update: jalankan `bash install.sh` lagi — `.env` dan `data/`
 tidak ditimpa.
 
-Dashboard bind **0.0.0.0:18082**, buka `http://IP-VPS:18082`
-(password cuma login awal). HTTP publik tidak terenkripsi,
-pakai password kuat dan jangan sebar alamat panel.
+Dashboard bind **0.0.0.0:18082** publik (keputusan Egi): buka
+http://IP-VPS:18082, login password dashboard. Jangan sebar
+IP+password.
 
 ## Isi API key Steel (wajib, sekali)
 
 1. Ambil API key di dashboard **steel.dev → API Keys**.
 2. Panel Steel → **Setting** → kotak
-   `<<< ISI API KEY STEEL DI SINI, 1 KEY PER BARIS >>>`
-   (50 akun = 5 key) → **SIMPAN SETTING**.
+   `<<< ISI API KEY STEEL DI SINI >>>` → **SIMPAN SETTING**.
 3. Kotak kosong lagi sesudah tersimpan itu normal; key tidak
    pernah ditampilkan ulang. Jangan kirim key lewat chat.
 
@@ -116,3 +118,19 @@ password proxy lama tidak ikut dan harus diisi ulang di Setting).
 
 Catatan: Playwright hanya `connect_over_cdp` ke browser Steel,
 tidak perlu download Chromium lokal.
+
+## v2: setting dari PR Automation Render
+
+Ditambah setting timing pr.social/IG (timeout login/request,
+tunggu tombol Follow/Like terpisah, jeda lapor, batas cek status,
+retry sebelum klik), jenis tugas Follow/Like, mode akun
+Satu/Bergantian/Bersamaan (paralel maks 50), kuota
+token-bucket opsional (bawaan mati, refill aman 10/jam), tahan
+tugas + jeda aman, istirahat Action Block + lanjut otomatis,
+hemat media, auto-start/auto-restart, batas log, reset setting,
+tab Dompet, kartu penghasilan/follow/like hari ini, dan unfollow
+terjadwal + whitelist (bawaan MATI, belum terbukti live; hanya
+follow hasil panel ini umur >24 jam). Surfing hanya setting,
+belum aktif live. Abaikan pembatasan IG, Upstash, dan Kernel
+sengaja tidak diterapkan. Detail + tabel perbandingan ada di
+LAPORAN-panel-steel-baru-v2.md.
