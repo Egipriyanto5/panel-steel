@@ -103,11 +103,11 @@ async function api(path,body){const r=await fetch(path,{method:body?"POST":"GET"
  body:body?JSON.stringify(body):undefined});
  const j=await r.json().catch(()=>({}));j._status=r.status;if(j.csrf)csrf=j.csrf;
  if(j.pesan)$("msg").textContent=j.pesan;return j;}
-async function muat(){data=await api("/api/status");gambar();}
+async function muat(paksa){data=await api("/api/status");gambar(!!paksa);}
 async function logout(){await api("/api/logout",{});location.reload();}
 async function aksi(a,nama){const j=await api("/api/aksi",{aksi:a,nama:nama||""});
  if(j._status>=200&&j._status<300){if(a==="reset_setting")hapusDirty("s_");
-  if(a==="hapus_semua")hapusDirty("f_");}muat();}
+  if(a==="hapus_semua")hapusDirty("f_");}muat(true);}
 function stopSemua(){if(confirm("Stop semua akun yang jalan?"))aksi("stop_all");}
 function sisa(ts){if(!ts)return"";let d=Math.max(0,ts-Date.now()/1000);
  return " ("+Math.floor(d/3600)+"j "+Math.floor(d%3600/60)+"m lagi)";}
@@ -148,24 +148,24 @@ function kartu(a){
 function formAkun(){return `<div class="panel"><h3>Tambah / Perbaiki Akun</h3>
  <label>Username IG</label><input id="f_nama" placeholder="username">
  <label>Cookie pr.social (export cookie-editor JSON, harus ada token + kd)</label>
- <textarea id="f_cookie" rows="3" placeholder='[{"name":"token","value":"..."},{"name":"kd","value":"..."}]'></textarea>
+ <input id="f_cookie" type="password" autocomplete="off" placeholder='tempel cookie JSON token + kd (tersembunyi)'>
  <label>&lt;&lt;&lt; TEMPEL SESSIONID IG DI SINI &gt;&gt;&gt;</label>
- <textarea id="f_sess" rows="2"></textarea>
+ <input id="f_sess" type="password" autocomplete="off" placeholder="tempel sessionid (tersembunyi •••)">
  <label>Nama/ID profil browser Steel (opsional, kosong = dibuat otomatis)</label>
  <input id="f_profile" placeholder="profileId Steel">
  <label>User-Agent akun ini (opsional)</label><input id="f_ua">
  <button class="primary" onclick="simpanAkun()">SIMPAN AKUN</button>
  <div class="acts"><button class="stop" onclick="if(confirm('Hapus SEMUA akun dari panel?'))aksi('hapus_semua')">KOSONGKAN SEMUA AKUN</button></div>
- <div class="kecil">Perbaiki akun: isi username sama + sessionid baru, parkir bersih otomatis. Kosongkan kotak yang tidak diganti.</div></div>`;}
+ <div class="kecil">Perbaiki akun: isi username sama + sessionid baru, parkir bersih otomatis. Kosongkan kotak yang tidak diganti. Sessionid & cookie dimasker, tidak tampil di layar/log.</div></div>`;}
 async function simpanAkun(){const j=await api("/api/tambah",{nama:$("f_nama").value,
  cookie:$("f_cookie").value,sessionid:$("f_sess").value,
  steel_profile_id:$("f_profile").value,ua:$("f_ua").value});
- if(j._status>=200&&j._status<300)hapusDirty("f_");muat();}
+ if(j._status>=200&&j._status<300)hapusDirty("f_");muat(true);}
 function daftarAkun(tabNama){
  let list=data.accounts.filter(a=>a.tab===tabNama);
  if(cari)list=list.filter(a=>a.nama.toLowerCase().includes(cari.toLowerCase()));
  let h=`<div class="tools"><input id="cari_akun" placeholder="Cari akun…" value="${esc(cari)}"
-  oninput="cari=this.value;gambar()"></div>`;
+  oninput="cari=this.value" onchange="gambar(true)"></div>`;
  if(tabNama==="akun"){h+=formAkun();
   const catatan=data.events.slice(0,5);
   if(catatan.length)h+=`<div class="panel"><h3>Catatan terbaru</h3>${
@@ -201,14 +201,14 @@ function tabRiwayat(){
  if(riwayatFilter!=="semua")list=list.filter(e=>(e.kategori||"sistem")===riwayatFilter);
  if(riwayatAkun)list=list.filter(e=>(e.akun||"")===riwayatAkun);
  return `<div class="tools"><select id="riwayat_akun" style="width:220px;margin:0"
-   onchange="riwayatAkun=this.value;gambar()">
+   onchange="riwayatAkun=this.value;gambar(true)">
    <option value="">Semua akun</option>
    ${data.accounts.map(a=>`<option value="${esc(a.nama)}" ${riwayatAkun===a.nama?"selected":""}>${esc(a.nama)}</option>`).join("")}
    </select>${cats.map(([k,label])=>{
    const n=k==="semua"?data.events.length
      :data.events.filter(e=>(e.kategori||"sistem")===k).length;
    return `<button class="chip ${riwayatFilter===k?"on":""}"
-     onclick="riwayatFilter='${k}';gambar()">${label} <span class="count">${n}</span></button>`;}).join("")}</div>
+     onclick="riwayatFilter='${k}';gambar(true)">${label} <span class="count">${n}</span></button>`;}).join("")}</div>
  <div class="panel">${list.length?list.map(e=>
   `<div style="padding:7px 0;border-bottom:1px solid var(--line)">
    <span class="kecil">${new Date(e.time*1000).toLocaleString("id-ID")}</span>
@@ -366,7 +366,7 @@ async function simpanSetting(){
  proxy_on:c("s_proxy_on"),proxy_host:v("s_phost"),
  proxy_port:n("s_pport"),proxy_user:v("s_puser"),
  proxy_pass:v("s_ppass")});
- if(j._status>=200&&j._status<300)hapusDirty("s_");muat();}
+ if(j._status>=200&&j._status<300)hapusDirty("s_");muat(true);}
 async function exportAkun(){
  const j=await api("/api/export",{});
  if(!j.data)return;
@@ -399,9 +399,15 @@ async function importAkun(){
    setImportStatus("\u2705 "+(j.pesan||"Import selesai."));}
   else setImportStatus("\u274c Import GAGAL: "+(j.pesan||("HTTP "+j._status)));
  }catch(e){setImportStatus("\u274c Import GAGAL: "+e.message);}
- importBusy=false;await muat();
+ importBusy=false;await muat(true);
  const el=$("b_status");if(el)el.textContent=importStatus;}
-function gambar(){
+function inputSedangDipakai(){
+ const aktif=document.activeElement;
+ const fokusInput=!!(aktif&&aktif.id&&
+  ["INPUT","TEXTAREA","SELECT"].includes(aktif.tagName));
+ return fokusInput||Object.keys(dirtyInputs).length>0||
+  !!importFile||importBusy;}
+function gambar(paksa){
  if(!data||!data.stats)return;
  const aktif=document.activeElement;
  const fokus=aktif&&aktif.id?{id:aktif.id,awal:aktif.selectionStart,akhir:aktif.selectionEnd}:null;
@@ -427,9 +433,13 @@ function gambar(){
   ["riwayat","Riwayat",data.events.length],
   ["biaya","Biaya Steel",null],["setting","Setting",null]];
  $("tabs").innerHTML=tabs.map(([k,label,n])=>
-  `<button class="${tab===k?"on":""}" onclick="tab='${k}';gambar()">${label}${
+  `<button class="${tab===k?"on":""}" onclick="tab='${k}';gambar(true)">${label}${
    n===null?"":` <span class="count">${n}</span>`}</button>`).join("");
  $("bawah").textContent=st.running?`${st.aktif} akun jalan`:"Sistem berhenti";
+ // Polling TIDAK rerender isi saat user mengetik / ada input dirty:
+ // statistik di atas + tab + status bawah saja yang diperbarui.
+ // Ini mencegah semua input teks glitch/kehilangan fokus tiap 5 detik.
+ if(!paksa&&inputSedangDipakai()&&$("isi").innerHTML.trim())return;
  $("isi").innerHTML=
   tab==="akun"?daftarAkun("akun"):
   tab==="feedback"?daftarAkun("feedback"):
@@ -438,7 +448,7 @@ function gambar(){
   tab==="biaya"?tabBiaya():tabSetting();
  pulihkanDirty(fokus);
 }
-muat();setInterval(()=>{if(!document.hidden&&!(tab==="setting"&&(importFile||importBusy)))muat();},5000);
+muat(true);setInterval(()=>{if(!document.hidden)muat();},5000);
 </script></body></html>"""
 
 LOGIN_HTML = """<!doctype html><html lang="id"><head><meta charset="utf-8">

@@ -20,12 +20,13 @@ Perbaikan di sini (sederhana, tidak lebih):
   dikembalikan untuk tab Biaya Steel; kalau tidak ada, 0.
 """
 import random
+import re
 import time
 
 import requests
 
 from engine import DATA_DIR, STEEL_BASE, UA_DEFAULT, classify_page, \
-    ds_user_id_from_sessionid, steel_payload
+    ds_user_id_from_sessionid, redact_secret, steel_payload
 
 # timeout per tahap (detik, kecuali klik/tunggu dalam ms untuk Playwright)
 T_CREATE = (10, 30)      # requests (connect, read)
@@ -52,6 +53,13 @@ class StageTimeout(Exception):
 
 class ClickUncertain(Exception):
     """Klik sudah dicoba, hasil tidak pasti — JANGAN retry."""
+
+
+class TargetUnavailable(Exception):
+    """Target private/tidak ditemukan; klik belum terjadi."""
+    def __init__(self, status, info):
+        super().__init__(info)
+        self.status = status
 
 
 def _is_timeout_error(e):
@@ -153,104 +161,194 @@ def _dismiss_dialogs(page):
             pass
 
 
-def _tombol_ada(page, teks_list):
-    for teks in teks_list:
-        try:
-            btn = page.get_by_role("button", name=teks, exact=True)
-            if btn.count() and btn.first.is_visible():
-                return btn.first
-        except Exception:
-            continue
+def _norm(teks):
+    return " ".join(str(teks or "").strip().lower().split())
+
+
+def _visible(loc):
+    try:
+        return bool(loc.count() and loc.first.is_visible())
+    except Exception:
+        return False
+
+
+def _first_visible(loc):
+    try:
+        for i in range(min(loc.count(), 12)):
+            item = loc.nth(i)
+            if item.is_visible():
+                return item
+    except Exception:
+        pass
     return None
 
 
+def _tombol_ada(page, teks_list):
+    """Cari tombol Follow/Like robust: role exact -> role contains ->
+    button/a/[role=button] teks -> aria-label/title. Label IG sering
+    berubah bahasa/format, exact saja gampang meleset."""
+    wanted = [_norm(t) for t in teks_list]
+    for teks in teks_list:
+        try:
+            btn = _first_visible(page.get_by_role(
+                "button", name=teks, exact=True))
+            if btn:
+                return btn
+        except Exception:
+            pass
+    pola = re.compile(r"^\s*(?:" + "|".join(
+        re.escape(t) for t in teks_list) + r")\s*$", re.I)
+    for selector in ("button", "a[role='button']", "[role='button']"):
+        try:
+            btn = _first_visible(page.locator(selector).filter(
+                has_text=pola))
+            if btn:
+                return btn
+        except Exception:
+            pass
+    for attr in ("aria-label", "title"):
+        for teks in teks_list:
+            try:
+                btn = _first_visible(page.locator(
+                    f'button[{attr}="{teks}"], '
+                    f'a[{attr}="{teks}"], '
+                    f'[role="button"][{attr}="{teks}"]'))
+                if btn:
+                    return btn
+            except Exception:
+                pass
+    # terakhir: scan teks tombol yang terlihat (nested span dll)
+    try:
+        loc = page.locator("button, a[role='button'], [role='button']")
+        for i in range(min(loc.count(), 80)):
+            item = loc.nth(i)
+            try:
+                if item.is_visible() and _norm(item.inner_text()) in wanted:
+                    return item
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return None
+
+
+def _ikon_ada(page, label_list):
+    for label in label_list:
+        for selector in (
+                f'svg[aria-label="{label}"]',
+                f'button[aria-label="{label}"]',
+                f'[role="button"][aria-label="{label}"]',
+                f'[aria-label="{label}"]'):
+            try:
+                item = _first_visible(page.locator(selector))
+                if item:
+                    return item
+            except Exception:
+                pass
+    return None
+
+
+def _tunggu_tombol(page, cari, tunggu_ms, aksi):
+    """Poll sampai tombol muncul; bedakan blank/private/not_found."""
+    batas = time.time() + max(1, int(tunggu_ms or T_TUNGGU_MS)) / 1000
+    while True:
+        btn = cari()
+        if btn:
+            return btn
+        status = classify_page(_page_text(page), getattr(page, "url", ""))
+        if status == "not_found":
+            raise TargetUnavailable(
+                "not_found",
+                f"target {aksi} tidak ditemukan / halaman tidak tersedia; "
+                "tombol tidak ada, klik belum terjadi")
+        if status == "private" and aksi == "like":
+            raise TargetUnavailable(
+                "private",
+                "target Like private; postingan tidak bisa dibuka, "
+                "klik belum terjadi")
+        if time.time() >= batas:
+            return None
+        _dismiss_dialogs(page)
+        try:
+            page.wait_for_timeout(700)
+        except Exception:
+            time.sleep(0.7)
+
+
 def _klik_follow(page, tunggu_ms=T_TUNGGU_MS):
-    """Return 'sudah follow'/'klik follow'/None.
-    Raise StageTimeout kalau tombol tidak muncul (sebelum klik),
-    ClickUncertain kalau klik dicoba tapi hasilnya tidak pasti."""
+    """Return info jelas. Private tetap dicoba kalau tombol Follow ada."""
     if _tombol_ada(page, ("Following", "Requested",
                           "Mengikuti", "Diminta")):
-        return "sudah follow"
-    btn = _tombol_ada(page, ("Follow", "Follow Back",
-                             "Ikuti", "Ikuti Balik"))
+        return "sudah follow (tombol Following/Requested terlihat)"
+    btn = _tunggu_tombol(
+        page,
+        lambda: _tombol_ada(page, ("Follow", "Follow Back",
+                                   "Ikuti", "Ikuti Balik")),
+        tunggu_ms, "follow")
     if btn is None:
-        # beri waktu halaman selesai render sekali
-        try:
-            page.wait_for_selector(
-                "button", timeout=tunggu_ms, state="visible")
-        except Exception as e:
-            raise StageTimeout("tunggu tombol follow",
-                               type(e).__name__)
-        btn = _tombol_ada(page, ("Follow", "Follow Back",
-                                 "Ikuti", "Ikuti Balik"))
-        if btn is None:
-            if _tombol_ada(page, ("Following", "Requested",
-                                  "Mengikuti", "Diminta")):
-                return "sudah follow"
-            return None
+        if _tombol_ada(page, ("Following", "Requested",
+                              "Mengikuti", "Diminta")):
+            return "sudah follow (tombol Following/Requested terlihat)"
+        status = classify_page(_page_text(page), getattr(page, "url", ""))
+        if status == "private":
+            raise TargetUnavailable(
+                "private",
+                "target Follow private dan tombol Follow tidak ketemu; "
+                "klik belum terjadi")
+        if status == "blank":
+            raise TargetUnavailable(
+                "blank",
+                "halaman IG blank, tombol Follow tidak muncul; "
+                "klik belum terjadi")
+        return None
     try:
         btn.click(timeout=T_KLIK_MS)
     except Exception as e:
         raise ClickUncertain(f"klik follow uncertain: "
                              f"{type(e).__name__}")
-    return "klik follow"
+    page.wait_for_timeout(1200)
+    if _tombol_ada(page, ("Following", "Requested",
+                          "Mengikuti", "Diminta")):
+        return "klik follow berhasil (status Following/Requested)"
+    return "klik follow terkirim (status sesudah klik belum terbaca)"
 
 
 def _klik_like(page, tunggu_ms=T_TUNGGU_MS):
-    for label in ("Unlike", "Batal Suka"):
-        try:
-            if page.locator(f'svg[aria-label="{label}"]').count():
-                return "sudah like"
-        except Exception:
-            pass
-    ikon = None
-    for label in ("Like", "Suka"):
-        try:
-            loc = page.locator(f'svg[aria-label="{label}"]').first
-            if loc.count():
-                ikon = loc
-                break
-        except Exception:
-            continue
+    if _ikon_ada(page, ("Unlike", "Batal Suka")):
+        return "sudah like (ikon Unlike terlihat)"
+    ikon = _tunggu_tombol(
+        page, lambda: _ikon_ada(page, ("Like", "Suka")),
+        tunggu_ms, "like")
     if ikon is None:
-        try:
-            page.wait_for_selector("article, main",
-                                   timeout=tunggu_ms, state="visible")
-        except Exception as e:
-            raise StageTimeout("tunggu tombol like", type(e).__name__)
-        for label in ("Like", "Suka"):
-            try:
-                loc = page.locator(f'svg[aria-label="{label}"]').first
-                if loc.count():
-                    ikon = loc
-                    break
-            except Exception:
-                continue
-        if ikon is None:
-            return None
+        if _ikon_ada(page, ("Unlike", "Batal Suka")):
+            return "sudah like (ikon Unlike terlihat)"
+        status = classify_page(_page_text(page), getattr(page, "url", ""))
+        if status == "blank":
+            raise TargetUnavailable(
+                "blank",
+                "halaman IG blank, tombol Like tidak muncul; "
+                "klik belum terjadi")
+        return None
     try:
         ikon.click(timeout=T_KLIK_MS)
     except Exception as e:
         raise ClickUncertain(f"klik like uncertain: {type(e).__name__}")
-    return "klik like"
+    page.wait_for_timeout(1000)
+    if _ikon_ada(page, ("Unlike", "Batal Suka")):
+        return "klik like berhasil (ikon Unlike terlihat)"
+    return "klik like terkirim (status sesudah klik belum terbaca)"
 
 
 def _klik_unfollow(page, tunggu_ms=T_TUNGGU_MS):
     """Klik Following -> Unfollow. Klik uncertain tidak di-retry."""
-    btn = _tombol_ada(page, ("Following", "Mengikuti"))
+    btn = _tunggu_tombol(
+        page, lambda: _tombol_ada(page, ("Following", "Mengikuti")),
+        tunggu_ms, "unfollow")
     if btn is None:
-        try:
-            page.wait_for_selector("button", timeout=tunggu_ms,
-                                   state="visible")
-        except Exception as e:
-            raise StageTimeout("tunggu tombol following",
-                               type(e).__name__)
-        btn = _tombol_ada(page, ("Following", "Mengikuti"))
-        if btn is None:
-            if _tombol_ada(page, ("Follow", "Follow Back",
-                                  "Ikuti", "Ikuti Balik")):
-                return "sudah tidak follow"
-            return None
+        if _tombol_ada(page, ("Follow", "Follow Back",
+                              "Ikuti", "Ikuti Balik")):
+            return "sudah tidak follow"
+        return None
     try:
         btn.click(timeout=T_KLIK_MS)
     except Exception as e:
@@ -353,7 +451,33 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
             page.wait_for_timeout(random.randint(2500, 4500))
             _dismiss_dialogs(page)
             status = classify_page(_page_text(page), page.url)
-            if status != "ok":
+            if status == "blank":
+                # IG kadang blank sesaat: tunggu + reload 1x sebelum vonis.
+                page.wait_for_timeout(3000)
+                try:
+                    page.reload(wait_until="domcontentloaded",
+                                timeout=T_GOTO_MS)
+                except Exception:
+                    pass
+                page.wait_for_timeout(2500)
+                _dismiss_dialogs(page)
+                status = classify_page(_page_text(page), page.url)
+                if status == "blank":
+                    return {"status": "blank",
+                            "info": "IG BLANK sesudah tunggu + reload 1x; "
+                                    "tombol tidak muncul, klik belum terjadi",
+                            "profile_id": profile_id}
+            if status == "not_found":
+                return {"status": "not_found",
+                        "info": "target tidak ditemukan / halaman tidak "
+                                "tersedia; klik belum terjadi",
+                        "profile_id": profile_id}
+            if status == "private" and aksi != "follow":
+                return {"status": "private",
+                        "info": "target private; konten tidak bisa dibuka, "
+                                "klik belum terjadi",
+                        "profile_id": profile_id}
+            if status not in ("ok", "private"):
                 return {"status": status,
                         "info": f"halaman IG: {status} di {page.url[:80]}",
                         "profile_id": profile_id}
@@ -363,18 +487,22 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
             if aksi == "follow" and settings.get(
                     "screenshot_sebelum_follow"):
                 _screenshot(page, account)
-            if aksi == "follow":
-                hasil = _klik_follow(
-                    page, int(settings.get("tunggu_follow_ms")
-                              or T_TUNGGU_MS))
-            elif aksi == "unfollow":
-                hasil = _klik_unfollow(
-                    page, int(settings.get("tunggu_follow_ms")
-                              or T_TUNGGU_MS))
-            else:
-                hasil = _klik_like(
-                    page, int(settings.get("tunggu_like_ms")
-                              or T_TUNGGU_MS))
+            try:
+                if aksi == "follow":
+                    hasil = _klik_follow(
+                        page, int(settings.get("tunggu_follow_ms")
+                                  or T_TUNGGU_MS))
+                elif aksi == "unfollow":
+                    hasil = _klik_unfollow(
+                        page, int(settings.get("tunggu_follow_ms")
+                                  or T_TUNGGU_MS))
+                else:
+                    hasil = _klik_like(
+                        page, int(settings.get("tunggu_like_ms")
+                                  or T_TUNGGU_MS))
+            except TargetUnavailable as e:
+                return {"status": e.status, "info": str(e),
+                        "profile_id": profile_id}
             if not hasil:
                 status = classify_page(_page_text(page), page.url)
                 if status != "ok":
@@ -382,8 +510,9 @@ def _attempt_once(api_key, account, settings, url, aksi, deps):
                             "info": f"sesudah buka target: {status}",
                             "profile_id": profile_id}
                 return {"status": "macet",
-                        "info": f"tombol {aksi} tidak ketemu di halaman "
-                                "(target hilang/private?)",
+                        "info": f"tombol {aksi} tidak ketemu sesudah "
+                                "tunggu penuh; halaman terbaca tapi tombol "
+                                "tidak ada, klik belum terjadi",
                         "profile_id": profile_id}
             page.wait_for_timeout(random.randint(2500, 4000))
             _dismiss_dialogs(page)
@@ -436,6 +565,7 @@ def _jalankan(api_key, account, settings, url, aksi=None, _deps=None):
             hasil.setdefault("uncertain", False)
             hasil["attempts"] = percobaan
             hasil["credits_used"] = total_credits
+            hasil["info"] = redact_secret(hasil.get("info") or "")
             hasil.setdefault("profile_id", profile_id)
             if percobaan > 1:
                 hasil["info"] = (f"{hasil.get('info', '')} "

@@ -154,6 +154,17 @@ def test_klasifikasi():
         == "proxy_failed")
     cek("halaman normal = ok",
         eng.classify_page("Follow 100 posts") == "ok")
+    cek("private terdeteksi",
+        eng.classify_page("This account is private") == "private"
+        and eng.classify_page("Akun ini privat") == "private")
+    cek("not found terdeteksi",
+        eng.classify_page("Sorry, this page isn't available")
+        == "not_found")
+    rahasia = "123456789:AbCdEfGhIjKlMnOp:28:XyZ123456789abcd"
+    bersih = eng.redact_secret(f"sessionid={rahasia} token=abc123")
+    cek("log masker sessionid/token",
+        rahasia not in bersih and "abc123" not in bersih
+        and "•••" in bersih)
 
 
 # ---------- engine: cap/gap/paralel ----------
@@ -477,6 +488,12 @@ def test_adaptasi_50_akun():
         "Password dashboard salah" not in dash
         and "ISI PASSWORD BACKUP PANEL LAMA" in dash
         and "1 KEY PER BARIS" in dash)
+    cek("polling tidak rerender isi saat fokus/dirty, statistik saja",
+        "function inputSedangDipakai()" in dash
+        and '["INPUT","TEXTAREA","SELECT"].includes(aktif.tagName)' in dash
+        and "Object.keys(dirtyInputs).length>0" in dash
+        and 'if(!paksa&&inputSedangDipakai()&&$("isi").innerHTML.trim())return;' in dash
+        and 'oninput="cari=this.value" onchange="gambar(true)"' in dash)
     cek("polling tidak menghapus input Setting dirty",
         "dirtyInputs" in dash
         and 'addEventListener("input",catatDirty)' in dash
@@ -484,6 +501,138 @@ def test_adaptasi_50_akun():
         and "pulihkanDirty(fokus)" in dash
         and 'hapusDirty("s_")' in dash
         and "el.setSelectionRange(fokus.awal,fokus.akhir)" in dash)
+
+
+
+class FakeLoc:
+    def __init__(self, items):
+        self.items = items
+    @property
+    def first(self):
+        return self.items[0] if self.items else FakeBtn("", False)
+    def count(self):
+        return len(self.items)
+    def nth(self, i):
+        return self.items[i]
+    def filter(self, has_text=None):
+        if has_text is None:
+            return self
+        return FakeLoc([b for b in self.items
+                        if has_text.search(b.text or "")])
+
+
+class FakeBtn:
+    def __init__(self, text="", visible=True, on_click=None):
+        self.text = text
+        self.visible = visible
+        self.on_click = on_click
+        self.clicked = 0
+    def is_visible(self):
+        return self.visible
+    def inner_text(self):
+        return self.text
+    def click(self, timeout=None):
+        self.clicked += 1
+        if self.on_click:
+            self.on_click()
+
+
+class FakeIGPage:
+    """Halaman IG dummy: role exact meleset, teks tombol nested."""
+    def __init__(self, teks_halaman="", tombol=None, ikon=None):
+        self.url = "https://www.instagram.com/target/"
+        self.teks = teks_halaman
+        self.tombol = tombol or []
+        self.ikon = ikon or []
+    def get_by_role(self, role, name=None, exact=False):
+        return FakeLoc([])  # exact role sengaja gagal
+    def locator(self, selector):
+        if "aria-label" in selector or "title=" in selector:
+            return FakeLoc([b for b in self.ikon
+                            if f'"{b.text}"' in selector])
+        return FakeLoc(self.tombol)
+    def evaluate(self, js):
+        return self.teks
+    def wait_for_timeout(self, ms):
+        pass
+
+
+def test_tombol_follow_like_private_blank():
+    # Follow private: tombol teks nested tetap ketemu + diklik
+    state = {"following": False}
+    btn_follow = FakeBtn(" Follow ")
+    btn_following = FakeBtn("Following", visible=False)
+    def sesudah_follow():
+        btn_follow.visible = False
+        btn_following.visible = True
+    btn_follow.on_click = sesudah_follow
+    page = FakeIGPage("This account is private",
+                      tombol=[btn_follow, btn_following])
+    hasil = sb._klik_follow(page, tunggu_ms=1000)
+    cek("follow private: tombol ketemu walau role exact meleset",
+        btn_follow.clicked == 1 and "berhasil" in hasil)
+    # Like: ikon aria-label ketemu, sesudah klik Unlike
+    ikon_like = FakeBtn("Like")
+    ikon_unlike = FakeBtn("Unlike", visible=False)
+    def sesudah_like():
+        ikon_like.visible = False
+        ikon_unlike.visible = True
+    ikon_like.on_click = sesudah_like
+    page = FakeIGPage("postingan", ikon=[ikon_like, ikon_unlike])
+    hasil = sb._klik_like(page, tunggu_ms=1000)
+    cek("like: ikon ketemu + verifikasi Unlike",
+        ikon_like.clicked == 1 and "berhasil" in hasil)
+    # Like private: jelas, tanpa klik
+    page = FakeIGPage("This account is private")
+    try:
+        sb._klik_like(page, tunggu_ms=1000)
+        cek("like private ditolak jelas", False)
+    except sb.TargetUnavailable as e:
+        cek("like private ditolak jelas",
+            e.status == "private" and "klik belum terjadi" in str(e))
+    # Blank: jelas, tanpa klik
+    page = FakeIGPage("")
+    try:
+        sb._klik_follow(page, tunggu_ms=10)
+        cek("follow blank ditolak jelas", False)
+    except sb.TargetUnavailable as e:
+        cek("follow blank ditolak jelas",
+            e.status == "blank" and "klik belum terjadi" in str(e))
+    dash = (pathlib.Path(__file__).parent / "dashboard.py").read_text()
+    cek("sessionid + cookie dimasker type=password",
+        'id="f_sess" type="password"' in dash
+        and 'id="f_cookie" type="password"' in dash
+        and '<textarea id="f_sess"' not in dash)
+
+
+
+def test_filter_tugas_follow_like_saja():
+    follow = [
+        {"id": 1, "action": "follow", "target": "a", "left": 999, "reward": 1},
+        {"id": 2, "action": "comment", "target": "b", "left": 999},
+        {"id": 3, "type": "share", "target": "c", "left": 999},
+        {"id": 4, "action": "like", "target": "d", "left": 999},
+        {"id": 5, "target": "e", "left": 999, "reward": 2},
+        {"id": 6, "action": "Follow_User", "target": "f", "left": 999},
+        {"id": 7, "action": "follow", "net": "tiktok", "target": "g"},
+        "bukan-dict",
+    ]
+    like = [
+        {"id": 11, "action": "LIKE", "left": 999},
+        {"id": 12, "task_type": "view", "left": 999},
+        {"id": 13, "action": "follow", "left": 999},
+        {"id": 14, "action": "like_post", "left": 999},
+        {"id": 1, "action": "like", "left": 999},
+    ]
+    hasil = eng.merge_tasks(follow, like)
+    ids = [(t["row"]["id"], t["action"]) for t in hasil]
+    cek("filter tugas: hanya follow/like valid, lain+mismatch skip",
+        ids == [(5, "follow"), (1, "follow"), (6, "follow"),
+                (11, "like"), (14, "like")])
+    cek("task_action jenis lain ditolak",
+        eng.task_action({"action": "subscribe"}, "follow") is None
+        and eng.task_action({"kind": "comment"}, "like") is None
+        and eng.task_action({}, "follow") == "follow")
 
 
 if __name__ == "__main__":
@@ -508,4 +657,6 @@ if __name__ == "__main__":
     test_batal_macet_dan_reset_setting()
     test_public_status_kartu()
     test_adaptasi_50_akun()
+    test_tombol_follow_like_private_blank()
+    test_filter_tugas_follow_like_saja()
     print(f"\n{LULUS} test lulus, 0 gagal.")

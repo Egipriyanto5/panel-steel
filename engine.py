@@ -351,10 +351,33 @@ _LOGIN = re.compile(r"login_required|log in to instagram|masuk ke instagram", re
 _PROXY_FAIL = re.compile(
     r"err_tunnel_connection_failed|err_proxy|proxy.*(?:failed|error)"
     r"|net::err_(?:connection|name_not_resolved|timed_out)", re.I)
+_PRIVATE = re.compile(
+    r"this account is private|account is private|akun ini privat"
+    r"|this is a private account|private account", re.I)
+_NOT_FOUND = re.compile(
+    r"this page (?:isn.t|is not) available|sorry,? this page"
+    r"|page not found|user not found|account (?:was )?not found"
+    r"|halaman (?:ini )?tidak tersedia|pengguna tidak ditemukan"
+    r"|akun tidak ditemukan|konten tidak tersedia", re.I)
+_SECRET_LOG = [
+    (re.compile(r"(sessionid\s*[:=]\s*)\S+", re.I), r"\1•••"),
+    (re.compile(r"\b\d{5,}%3A[A-Za-z0-9_\-]{8,}(?:%3A\d+)?(?:%3A[A-Za-z0-9_\-]{8,})?", re.I), "•••sessionid•••"),
+    (re.compile(r"\b\d{5,}:[A-Za-z0-9_\-]{8,}:\d+:[A-Za-z0-9_\-]{8,}"), "•••sessionid•••"),
+    (re.compile(r"((?:token|kd|api[_ -]?key|password|cookie)\s*[:=]\s*)\S+", re.I), r"\1•••"),
+    (re.compile(r"(https?://[^:/\s]+:)[^@/\s]+@"), r"\1•••@"),
+]
+
+
+def redact_secret(teks):
+    """Masker secret sebelum log/status tampil. Sessionid tidak pernah utuh."""
+    out = str(teks or "")
+    for pola, ganti in _SECRET_LOG:
+        out = pola.sub(ganti, out)
+    return out
 
 
 def classify_page(text, url=""):
-    """-> suspend|feedback|rate_limit|please_wait|login|proxy_failed|blank|ok"""
+    """-> suspend|feedback|rate_limit|please_wait|login|proxy_failed|private|not_found|blank|ok"""
     teks = f"{url or ''}\n{text or ''}"
     if re.search(r"/challenge/|/accounts/suspended|checkpoint", url or "", re.I):
         return "suspend"
@@ -370,6 +393,10 @@ def classify_page(text, url=""):
         return "login"
     if _PROXY_FAIL.search(teks):
         return "proxy_failed"
+    if _NOT_FOUND.search(teks):
+        return "not_found"
+    if _PRIVATE.search(teks):
+        return "private"
     if not str(text or "").strip():
         return "blank"
     return "ok"
@@ -417,22 +444,66 @@ def left_ok(row):
         return False
 
 
+_TASK_ALIAS = {
+    "follow": "follow", "follow_user": "follow",
+    "user_follow": "follow", "follow_account": "follow",
+    "like": "like", "like_post": "like", "post_like": "like",
+    "media_like": "like", "like_media": "like",
+}
+
+
+def task_action(row, bawaan):
+    """Hanya follow/like valid. Jenis lain / mismatch endpoint = None.
+
+    Endpoint list sudah difilter action=follow|like, jadi row tanpa
+    field action diterima sebagai bawaan. Kalau row menyebut jenis
+    eksplisit (action/type/task_type/kind/action_type), jenis itu
+    harus follow/like DAN sama dengan endpoint-nya; comment/share/
+    view/subscribe/dll selalu di-skip, tidak pernah di-claim.
+    """
+    if not isinstance(row, dict) or bawaan not in ("follow", "like"):
+        return None
+    for f in ("net", "network", "platform", "social_network"):
+        v = str(row.get(f) or "").strip().lower()
+        if v and v not in ("instagram", "ig", "insta"):
+            return None
+    eksplisit = []
+    for f in ("action", "type", "task_type", "kind", "action_type"):
+        v = row.get(f)
+        if isinstance(v, dict):
+            v = v.get("name") or v.get("type") or v.get("action")
+        v = re.sub(r"[\s-]+", "_", str(v or "").strip().lower())
+        if v:
+            eksplisit.append(v)
+    if not eksplisit:
+        return bawaan
+    hasil = {_TASK_ALIAS.get(v) for v in eksplisit}
+    if hasil != {bawaan}:
+        return None
+    return bawaan
+
+
 def merge_tasks(follow_rows, like_rows):
     out, seen = [], set()
     for rows, bawaan in ((follow_rows, "follow"), (like_rows, "like")):
         for row in rows or []:
             if not isinstance(row, dict):
                 continue
+            act = task_action(row, bawaan)
+            if not act:
+                continue
             rid = row.get("id") or 0
             if rid and rid in seen:
                 continue
             if rid:
                 seen.add(rid)
-            act = row.get("action") or ""
-            if act and act not in ("follow", "like"):
-                continue
-            out.append({"row": row, "action": act or bawaan})
-    out.sort(key=lambda t: -(t["row"].get("reward") or 0))
+            out.append({"row": row, "action": act})
+    def reward(t):
+        try:
+            return float(t["row"].get("reward") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    out.sort(key=lambda t: -reward(t))
     return out
 
 
@@ -648,9 +719,10 @@ class Store:
             os.replace(tmp, self.path)
 
     def log(self, teks, kategori="sistem", akun=""):
+        teks = redact_secret(teks)
         with self.lock:
             self.events.append({"time": int(time.time()),
-                                "text": str(teks)[:300],
+                                "text": teks[:300],
                                 "kategori": kategori, "akun": akun})
             batas = int(self.settings.get("batas_log") or 2000)
             self.events = self.events[-batas:]
@@ -748,6 +820,9 @@ class PrClient:
                         a, f"/api/cabinet/tasks/list?sort=reward&p={page}"
                            f"&net=instagram&action={action}")
                     rows = ((r.get("list") or {}).get("rows")) or []
+                    if not isinstance(rows, list):
+                        rows = []
+                    rows = [x for x in rows if isinstance(x, dict)]
                     baru += len(rows)
                     acc.extend(rows)
                 except Exception as e:
@@ -1370,7 +1445,7 @@ class Engine:
                 float(hasil.get("credits_used") or 0)
         except (TypeError, ValueError):
             pass
-        a["steel_last_info"] = str(hasil.get("info") or "")[:200]
+        a["steel_last_info"] = redact_secret(hasil.get("info") or "")[:200]
         self.store.save()
 
     def _parkir(self, a, hasil, info):
@@ -1590,6 +1665,12 @@ class Engine:
         for tugas in tugas_list:
             if stop.is_set():
                 return True
+            if tugas.get("action") not in ("follow", "like"):
+                self.store.log(
+                    f"[{nama}] tugas jenis "
+                    f"{tugas.get('action') or '?'} di-skip "
+                    "(hanya follow/like valid).", "sistem", nama)
+                continue
             row, tid = tugas["row"], tugas["row"].get("id")
             target = (parse_like_target(row) if tugas["action"] == "like"
                       else follow_target(row))
@@ -1679,15 +1760,21 @@ class Engine:
                     return True
                 a["pending"] = None
                 if hasil["status"] != "ok":
-                    self._parkir(a, hasil["status"],
-                                 hasil.get("info") or "")
-                    if hasil["status"] in ("macet", "blank",
-                                           "proxy_failed", "timeout"):
-                        self._set_status(nama, "macet",
-                                         hasil.get("info") or "")
-                        self.store.log(
-                            f"[{nama}] {hasil['status']}: "
-                            f"{hasil.get('info')}", "error", nama)
+                    info = redact_secret(hasil.get("info") or "")
+                    self._parkir(a, hasil["status"], info)
+                    label = {"blank": "IG BLANK", "private": "TARGET PRIVATE",
+                             "not_found": "TARGET TIDAK DITEMUKAN",
+                             "proxy_failed": "PROXY GAGAL",
+                             "timeout": "TIMEOUT SEBELUM KLIK",
+                             "macet": "MACET"}.get(hasil["status"],
+                                                   hasil["status"].upper())
+                    self._set_status(nama, label.lower(), info, target)
+                    self.store.log(
+                        f"[{nama}] {tugas['action']} {target} GAGAL — "
+                        f"{label}: {info} "
+                        f"(percobaan {hasil.get('attempts', 1)}, "
+                        f"klik={'ya' if hasil.get('clicked') else 'belum'})",
+                        "error", nama)
                     self.store.save()
                     return True
                 a["feedback_until"] = a["feedback_count"] = 0
@@ -1718,8 +1805,11 @@ class Engine:
                 if tid not in a.setdefault("queue", []):
                     a["queue"].append(tid)
                 self.store.save()
-                self.store.log(f"[{nama}] {tugas['action']} {target} OK.",
-                               "sukses", nama)
+                self.store.log(
+                    f"[{nama}] {tugas['action']} {target} OK — "
+                    f"{redact_secret(hasil.get('info') or 'klik berhasil')} "
+                    f"(percobaan {hasil.get('attempts', 1)}).",
+                    "sukses", nama)
                 try:
                     self.pr.fetch_wallet(a)
                     self.store.save()
