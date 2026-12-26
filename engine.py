@@ -56,9 +56,9 @@ DEFAULT_SETTINGS = {
     "user_agent": DEFAULT_USER_AGENT, "steel_budget_usd": 0,
     "canary_nama": "", "canary_until": 0, "canary_attempts": 0,
     "canary_failed": False, "canary_reserved": False, "fleet_stopped": False,
-    "canary_reserved_at":0,"canary_released_at":0,"fleet_stopped_at":0,"fleet_started_at":0,
+    "canary_reserved_at":0,"canary_released_at":0,"canary_updated_at":0,"fleet_stopped_at":0,"fleet_started_at":0,
     "fleet_external_history":[],"stagger_detik":20,
-    "steel_budget_reserved": {},
+    "steel_budget_reserved": {}, "steel_budget_released": {},
     "proxy_on": False, "proxy_host": "", "proxy_port": 823,
     "proxy_user": "", "proxy_pass": "",   # hidden, tidak dilog
     "wd_auto": True,
@@ -79,6 +79,19 @@ FLEET_ATTEMPT_HARI_HARD=216
 PENDING_TTL=2*3600
 RATE_LIMIT_REST = 6 * 3600
 PLEASE_WAIT_REST = 3600
+PENDING_TERMINAL=7*86400       # pending >7 hari: jalan keluar terminal otomatis
+MANUAL_OVERRIDE_TTL=2*3600     # override STOP manual kedaluwarsa
+CANARY_RESERVE_TTL=1800        # reservasi canary worker hidup tidak diambil alih
+KEY_LEASE_TTL=900
+STEEL_ROTASI_MAX=3             # maks key/session dicoba per panggilan
+STEEL_ROTASI_DEADLINE=600      # detik total rotasi+retry satu panggilan
+STEEL_CALL_BUDGET_USD=0.45     # plafon biaya kumulatif per panggilan
+DEBIT_PER_ATTEMPT_MAX=24       # maks request eksternal per attempt
+QUARANTINE_REST=24*3600
+
+
+class DebitError(Exception):
+    """Attempt budget fleet habis: request TIDAK dikirim."""
 
 
 def parse_multipart_form(raw, content_type):
@@ -160,6 +173,37 @@ def identity_keys(a):
     for pre,h in (("sess:",session_hash((a or {}).get("sessionid"))),("ds:",ds_hash((a or {}).get("sessionid"))),("cookie:",cookie_hash(a))):
         if h: out.append(pre+h)
     return out
+def _ts_ok(v, now=None):
+    """Timestamp kejadian lampau yang sah (masa depan ditolak)."""
+    now=time.time() if now is None else now
+    x=_finite(v) if "_finite" in globals() else 0.0
+    return x if 0<x<=now+300 else 0.0
+
+def _hist_bersih(vals, now=None):
+    now=time.time() if now is None else now
+    return sorted({x for x in (_finite(v) for v in vals or []
+                   if isinstance(v,(int,float)) and not isinstance(v,bool))
+                   if 0<x<=now+300})[-1000:]
+
+def _sanitize_probe(a, now=None):
+    """Feedback probe hanya sah sesudah cooldown habis; merge/import/
+    tombstone tidak boleh menghidupkan probe di tengah cooldown."""
+    now=time.time() if now is None else now
+    if a.get("feedback_probe") and not (
+            int(_finite(a.get("feedback_count")))>0
+            and _finite(a.get("feedback_until"))<=now
+            and not _finite(a.get("suspend_recheck_at"))):
+        a["feedback_probe"]=False
+    return a
+
+def _profile_ids(a):
+    """Semua profileId yang diklaim akun (per-key + legacy terikat)."""
+    out={str(v) for v in ((a or {}).get("steel_profiles") or {}).values()
+         if isinstance(v,str) and v}
+    if (a or {}).get("steel_profile_id"):
+        out.add(str(a["steel_profile_id"]))
+    return out
+
 def _finite(v, default=0.0):
     try:
         x=float(v)
@@ -215,6 +259,9 @@ def normalize_settings(settings):
         settings[k]=max(0.0,_finite(settings.get(k),0.0))
     for k in ("circuit_until","canary_until","wallet_sync_at"):
         settings[k]=max(0.0,_finite(settings.get(k),0.0))
+    # Timestamp rem masa depan jauh tidak boleh deadlock selamanya.
+    settings["circuit_until"]=min(settings["circuit_until"],time.time()+48*3600)
+    settings["canary_until"]=min(settings["canary_until"],time.time()+48*3600)
     if settings["wallet_sync_at"]>time.time()+300: settings["wallet_sync_at"]=0  # sync masa depan tidak dipercaya
     if not isinstance(settings.get("steel_budget_reserved"),dict): settings["steel_budget_reserved"]={}
     settings["steel_budget_reserved"]={str(k)[:40]:{"amount":max(0.0,_finite((v or {}).get("amount") if isinstance(v,dict) else v)),"time":_finite((v or {}).get("time") if isinstance(v,dict) else 0)} for k,v in settings["steel_budget_reserved"].items()}
@@ -223,9 +270,11 @@ def normalize_settings(settings):
     except Exception: settings["canary_attempts"]=0
     settings["canary_failed"]=bool(settings.get("canary_failed")); settings["canary_reserved"]=bool(settings.get("canary_reserved"))
     settings["canary_nama"]=canon_name(settings.get("canary_nama"))[:30]
-    for k in ("canary_reserved_at","canary_released_at","fleet_stopped_at","fleet_started_at"):
-        settings[k]=max(0.0,_finite(settings.get(k),0.0))
-    settings["fleet_external_history"]=sorted({_finite(x) for x in settings.get("fleet_external_history") or [] if isinstance(x,(int,float)) and _finite(x)>0})[-1000:]
+    for k in ("canary_reserved_at","canary_released_at","canary_updated_at","fleet_stopped_at","fleet_started_at"):
+        settings[k]=_ts_ok(settings.get(k))
+    settings["fleet_external_history"]=_hist_bersih(settings.get("fleet_external_history"))
+    if not isinstance(settings.get("steel_budget_released"),dict): settings["steel_budget_released"]={}
+    settings["steel_budget_released"]={str(k)[:40]:_ts_ok(v) for k,v in settings["steel_budget_released"].items() if _ts_ok(v)}
     try: settings["stagger_detik"]=max(20,min(300,int(settings.get("stagger_detik") or 20)))
     except Exception: settings["stagger_detik"]=20
     normalize_proxy_settings(settings); normalize_user_agent(settings)
@@ -233,7 +282,7 @@ def normalize_settings(settings):
 
 def valid_pending(p):
     if not isinstance(p,dict): return None
-    if p.get("state") not in ("claimed","action_started","api_check","uncertain"): return None
+    if p.get("state") not in ("claiming","claimed","action_started","api_check","uncertain"): return None
     if p.get("action") not in ("follow","like"): return None
     try: pid=int(p.get("id"))
     except Exception: return None
@@ -244,7 +293,9 @@ def valid_pending(p):
     tgt=p["target"].strip()
     if p["action"]=="follow" and not re.fullmatch(r"[A-Za-z0-9._]{1,30}",tgt): return None
     if p["action"]=="like" and not re.fullmatch(r"https://www\.instagram\.com/(?:p|reel|reels|tv)/[A-Za-z0-9_-]+/?",tgt): return None
-    return {"id":pid,"action":p["action"],"target":tgt[:200],"claimed_at":ca,"state":p["state"],"click_attempted":bool(p.get("click_attempted"))}
+    # claim_confirmed = bukti POST start dibalas ok server. State
+    # claimed lama tanpa bukti ini TIDAK boleh langsung klik.
+    return {"id":pid,"action":p["action"],"target":tgt[:200],"claimed_at":ca,"state":p["state"],"click_attempted":bool(p.get("click_attempted")),"claim_confirmed":bool(p.get("claim_confirmed"))}
 
 def _proxy_host_port(settings):
     """(host, port) efektif sesudah normalisasi, tanpa mengubah dict.
@@ -400,7 +451,9 @@ def _key_row(key, label=""):
     return {"id": key_id_for(key), "label": str(label or "")[:40],
             "key": str(key).strip(), "enabled": True, "status": "sehat",
             "cooldown_until": 0, "usage_usd": 0.0, "sessions": 0,
-            "errors": 0, "last_used": 0, "last_error": "", "in_use": 0}
+            "errors": 0, "last_used": 0, "last_error": "", "in_use": 0,
+            "status_at": 0, "enabled_at": 0, "in_use_leases": {},
+            "in_use_released": {}}
 
 
 def ensure_key_pool(settings):
@@ -421,6 +474,8 @@ def ensure_key_pool(settings):
         for f,v in _key_row(k, row.get("label")).items():
             r.setdefault(f,v)
         r["key"]=k; r["id"] = key_id_for(k)
+        if not isinstance(r.get("in_use_leases"),dict): r["in_use_leases"]={}
+        if not isinstance(r.get("in_use_released"),dict): r["in_use_released"]={}
         pool.append(r)
     legacy = str(settings.get("steel_api_key") or "").strip()
     if legacy and legacy not in seen:
@@ -444,8 +499,10 @@ def pick_key(settings, now=None, exclude=(), _pool=None):
             continue
         if float(r.get("cooldown_until") or 0) > now:
             continue
-        if int(_finite(r.get("in_use")))>=PARALEL_HARD_CAP:
-            continue  # concurrency per key dibatasi
+        _leases={k:v for k,v in (r.get("in_use_leases") or {}).items()
+                 if _finite(v)>now} if isinstance(r.get("in_use_leases"),dict) else {}
+        if len(_leases)>=PARALEL_HARD_CAP:
+            continue  # concurrency per key dibatasi (lease, bukan counter)
         return r
     return None
 
@@ -497,6 +554,7 @@ def mark_key_error(settings, key_id, kind, info="", now=None):
         if r["id"] != key_id:
             continue
         r["errors"] = int(r.get("errors") or 0) + 1
+        r["status_at"] = now
         r["last_error"] = str(info or "")[:160]
         if kind == "habis":
             r["status"] = "habis"; r["cooldown_until"] = 0
@@ -826,6 +884,8 @@ def steel_payload(account, settings):
     if pid:
         body["profileId"] = pid
     snap=account.get("_proxy_snapshot") if isinstance(account.get("_proxy_snapshot"),dict) else settings
+    if isinstance(account.get("_proxy_snapshot"),dict) and not all(k in snap for k in ("proxy_on","proxy_host","proxy_port","proxy_user","proxy_pass")):
+        raise ProxyError("snapshot proxy tidak lengkap, session tidak dibuat")
     url = proxy_url(snap, account.get("nama"),
                     account.get("_proxy_salt_snapshot", account.get("proxy_salt") or 0))
     if not url:
@@ -931,7 +991,7 @@ def biaya_summary(store, now=None):
     estimasi_total=round(sum(_finite(u.get("cost_usd")) for u in usage if u.get("cost_estimasi")),4)
     if sisa is not None: sisa=round(sisa-reserved,4)
     budget_stop=bool(not sync_at or (sisa is not None and sisa<=0) or (budget>0 and hari_ini+reserved>=budget))
-    release_unknown=sum(1 for u in usage if u.get("release_unknown"))
+    release_unknown=sum(1 for u in usage if u.get("release_unknown") and not u.get("orphan_resolved"))
     return {"hari_ini": hari_ini, "bulan_ini": bulan_ini, "total": total_all,
             "sessions_estimasi": estimasi, "sessions_credits": len(usage)-estimasi, "credits_total":credits_total,"estimasi_total":estimasi_total,"reserved_usd":round(reserved,4),
             "budget_usd": budget, "budget_stop": budget_stop, "release_unknown":release_unknown,
@@ -953,8 +1013,11 @@ def merge_restrictive(dst, src):
     """Gabung identitas sama: yang paling ketat menang (parkir/budget/
     enabled/WD/pending tidak bisa direset lewat kapitalisasi/dobel)."""
     if not isinstance(dst,dict) or not isinstance(src,dict): return dst
+    _rel=set(_hist_bersih((dst.get("attempt_released") or [])+(src.get("attempt_released") or [])))
+    dst["attempt_released"]=sorted(_rel)[-1000:]
     for k in ("attempt_history","history","proxy_rotations"):
-        dst[k]=sorted(set([_finite(x) for x in (dst.get(k) or [])+(src.get(k) or []) if isinstance(x,(int,float)) and _finite(x)>0]))[-1000:]
+        dst[k]=[x for x in _hist_bersih((dst.get(k) or [])+(src.get(k) or []))
+                if k=="proxy_rotations" or x not in _rel]
     for k in ("feedback_until","suspend_recheck_at","rest_until","last_action","last_submit","wd_error_time"):
         dst[k]=max(_finite(dst.get(k)),_finite(src.get(k)))
     dst["feedback_count"]=max(int(_finite(dst.get("feedback_count"))),int(_finite(src.get("feedback_count"))))
@@ -965,14 +1028,16 @@ def merge_restrictive(dst, src):
     dst["stopped"]=bool(dst.get("stopped") or src.get("stopped"))
     dst["sesi_mati"]=bool(dst.get("sesi_mati") or src.get("sesi_mati"))
     dst["feedback_probe"]=bool(dst.get("feedback_probe") or src.get("feedback_probe"))
+    _sanitize_probe(dst)  # probe tidak bypass cooldown hasil merge
     if src.get("wd_intent") and not dst.get("wd_intent") and _finite(src.get("wd_intent_at"))>=_finite(dst.get("wd_intent_cleared_at")):
         dst["wd_intent"]=copy.deepcopy(src["wd_intent"]); dst["wd_armed"]=False
-    _sev={"claimed":1,"api_check":2,"action_started":3,"uncertain":4}
+    _sev={"claiming":1,"claimed":2,"api_check":3,"action_started":4,"uncertain":5}
     _pd,_ps=valid_pending(dst.get("pending_task")),valid_pending(src.get("pending_task"))
     if _ps and _pd and _ps["id"]==_pd["id"]:
         _keep=_ps if _sev.get(_ps["state"],0)>=_sev.get(_pd["state"],0) else _pd
         _keep=dict(_keep); _keep["claimed_at"]=min(_ps["claimed_at"],_pd["claimed_at"])
         _keep["click_attempted"]=bool(_ps.get("click_attempted") or _pd.get("click_attempted"))
+        _keep["claim_confirmed"]=bool(_ps.get("claim_confirmed") and _pd.get("claim_confirmed"))
         dst["pending_task"]=_keep
     elif _ps and (not _pd or _sev.get(_ps["state"],0)>_sev.get(_pd["state"],0)):
         dst["pending_task"]=_ps
@@ -986,6 +1051,7 @@ def merge_restrictive(dst, src):
         m.update(dst.get(k) or {} if isinstance(dst.get(k),dict) else {}); dst[k]=m
     if not dst.get("user_agent") and src.get("user_agent"): dst["user_agent"]=src["user_agent"]
     dst["proxy_salt"]=max(int(_finite(dst.get("proxy_salt"))),int(_finite(src.get("proxy_salt"))))
+    dst["restored_at"]=max(_finite(dst.get("restored_at")),_finite(src.get("restored_at")))
     for k in ("steel_profile_id","steel_profile_key_id"):
         if not dst.get(k) and src.get(k): dst[k]=src[k]
     return dst
@@ -1038,20 +1104,51 @@ class Store:
     def _valid_state(self,data):
         if not isinstance(data,dict): return False
         if not isinstance(data.get("accounts"),list) or not isinstance(data.get("settings"),dict): return False
+        if len(data["accounts"])>5000: return False
         if any(not isinstance(a,dict) or not re.fullmatch(r"[a-z0-9._]{1,30}",canon_name(a.get("nama"))) for a in data["accounts"]): return False
         if len({canon_name(a.get("nama")) for a in data["accounts"]})!=len(data["accounts"]): return False
-        if any(k in data["settings"] and not isinstance(data["settings"][k],(str,int,float,bool,list,dict,type(None))) for k in data["settings"]): return False
         if "version" in data and data["version"] not in (1,2,3): return False
         for k in ("wd_log","events","steel_usage","incidents"):
             if k in data and not isinstance(data[k],list): return False
         if "deleted" in data and not isinstance(data["deleted"],dict): return False
-        # State valid-kosong ({}-ish) tidak boleh mengabaikan backup berisi akun.
+        # Schema ketat: tipe field dikenal + timestamp kejadian tidak
+        # boleh masa depan (cooldown/recheck memang masa depan, sah).
+        _now=time.time()
+        _str_f=("sessionid","cookie_door","cookie_token","cookie_kd","user_agent","feedback_info","suspend_info","rest_info","steel_profile_id","steel_profile_key_id","proxy_ip","proxy_country")
+        _num_f=("balance","feedback_until","feedback_count","suspend_recheck_at","rest_until","last_action","last_submit","proxy_salt","please_wait_count","wd_error_time","balance_time","account_id","proxy_ip_time","proxy_ip_salt","stopped_at","enabled_at","wd_intent_at","wd_intent_cleared_at","restored_at")
+        _past_f=("last_action","last_submit","balance_time","proxy_ip_time","wd_error_time","stopped_at","enabled_at","wd_intent_at","wd_intent_cleared_at","restored_at")
+        for a in data["accounts"]:
+            for k in _str_f:
+                if k in a and (not isinstance(a[k],str) or len(a[k])>4000): return False
+            for k in _num_f:
+                if k in a and (isinstance(a[k],bool) or not isinstance(a[k],(int,float)) or not math.isfinite(float(a[k]))): return False
+            for k in _past_f:
+                if _finite(a.get(k))>_now+300: return False
+            for k in ("history","attempt_history","proxy_rotations","attempt_released"):
+                if k in a and (not isinstance(a[k],list) or len(a[k])>2000 or any(isinstance(x,bool) or not isinstance(x,(int,float)) or not math.isfinite(float(x)) or x>_now+300 for x in a[k])): return False
+            for k in ("steel_profiles","ua_profiles","blocked_tasks","claimed_at","queue_at"):
+                if k in a and not isinstance(a[k],dict): return False
+            if a.get("pending_task") is not None and not isinstance(a.get("pending_task"),dict): return False
+            if a.get("wd_intent") is not None and not isinstance(a.get("wd_intent"),dict): return False
+        st=data["settings"]
+        for k in ("steel_api_key","proxy_host","proxy_user","proxy_pass","user_agent","canary_nama"):
+            if k in st and not isinstance(st[k],str): return False
+        for k in ("max_jam","max_hari","jeda_menit","paralel","proxy_port","fleet_attempt_jam","fleet_attempt_hari","stagger_detik","canary_attempts"):
+            if k in st and (isinstance(st[k],bool) or not isinstance(st[k],(int,float))): return False
+        for k in ("canary_reserved_at","canary_released_at","canary_updated_at","fleet_stopped_at","fleet_started_at","wallet_sync_at"):
+            if _finite(st.get(k))>_now+300: return False
+        # State kosong SAH (version+saved_at, mis. semua akun dihapus
+        # sah) tidak boleh menghidupkan backup / deadlock. Kosong
+        # tanpa penanda itu tetap dicurigai korup.
         if not data["accounts"]:
-            bak=None
-            try:
-                with open(self.path+".bak",encoding="utf-8") as f: bak=json.load(f)
-            except Exception: bak=None
-            if isinstance(bak,dict) and bak.get("accounts"): return False
+            _sah=(data.get("version") in (2,3)
+                  and 0<_finite(data.get("saved_at"))<=_now+300)
+            if not _sah:
+                bak=None
+                try:
+                    with open(self.path+".bak",encoding="utf-8") as f: bak=json.load(f)
+                except Exception: bak=None
+                if isinstance(bak,dict) and bak.get("accounts"): return False
         return True
     def _baca_backup(self):
         try:
@@ -1091,7 +1188,10 @@ class Store:
         self.steel_usage=self.steel_usage[-5000:]
         self.incidents=[i for i in data.get("incidents") or [] if isinstance(i,dict)][-500:]
         normalize_settings(self.settings)
-        for _r in ensure_key_pool(self.settings): _r["in_use"]=0  # proses baru: in_use lama basi
+        for _r in ensure_key_pool(self.settings):
+            _r["in_use"]=0  # proses baru: counter lama basi, lease kedaluwarsa dibuang
+            _r["in_use_leases"]={k:v for k,v in (_r.get("in_use_leases") or {}).items() if _finite(v)>time.time()} if isinstance(_r.get("in_use_leases"),dict) else {}
+            _r["in_use"]=len(_r["in_use_leases"])
         self.deleted={str(k)[:80]:v for k,v in self.deleted.items() if isinstance(v,dict)}
         akun=[]
         for raw in data.get("accounts") or []:
@@ -1106,12 +1206,20 @@ class Store:
             for k in ("steel_profiles","ua_profiles","blocked_tasks","claimed_at","queue_at"):
                 if not isinstance(a.get(k),dict): a[k]={}
             a["ua_profiles"]={str(k)[:20]:clean_user_agent(v) for k,v in a["ua_profiles"].items()}
-            for k in ("history","attempt_history","proxy_rotations"):
-                a[k]=sorted({_finite(x) for x in a.get(k) or [] if isinstance(x,(int,float)) and _finite(x)>0})[-1000:]
+            for k in ("history","attempt_history","proxy_rotations","attempt_released"):
+                a[k]=_hist_bersih(a.get(k))
+            _rel=set(a.get("attempt_released") or [])
+            a["attempt_history"]=[x for x in a["attempt_history"] if x not in _rel]
+            a["history"]=[x for x in a["history"] if x not in _rel]
+            _sanitize_probe(a)
             for k in ("queue","claimed"):
                 a[k]=[x for x in a.get(k) or [] if isinstance(x,(int,str))][-200:]
             for k in ("balance","feedback_until","feedback_count","suspend_recheck_at","rest_until","last_action","last_submit","proxy_salt","please_wait_count"):
                 a[k]=_finite(a.get(k),-1 if k=="balance" else 0)
+            for k in ("last_action","last_submit","balance_time","proxy_ip_time","wd_error_time","stopped_at","enabled_at","wd_intent_at","wd_intent_cleared_at","restored_at"):
+                a[k]=_ts_ok(a.get(k))
+            for k in ("feedback_until","suspend_recheck_at","rest_until"):
+                a[k]=min(_finite(a.get(k)),time.time()+7*86400)
             a["account_id"]=int(_finite(a.get("account_id")))
             lama=next((x for x in akun if x["nama"]==nama),None)
             if lama: merge_restrictive(lama,a)
@@ -1127,11 +1235,40 @@ class Store:
                     merge_restrictive(dup,a); akun.remove(a); berubah=True
                 else:
                     for k in keys: seen[k]=a
+        # Profile sama diklaim 2 akun: cabut dari keduanya +
+        # karantina, jangan sampai session memakai profile akun lain.
+        _pemilik={}
+        for a in akun:
+            for _pid in _profile_ids(a): _pemilik.setdefault(_pid,[]).append(a)
+        for _pid,_owners in _pemilik.items():
+            if len(_owners)>1:
+                for a in _owners:
+                    a["steel_profiles"]={k:v for k,v in (a.get("steel_profiles") or {}).items() if v!=_pid}
+                    if a.get("steel_profile_id")==_pid: a["steel_profile_id"]=""; a["steel_profile_key_id"]=""
+                    a["rest_until"]=max(_finite(a.get("rest_until")),time.time()+QUARANTINE_REST)
+                    a["rest_info"]="karantina: profile Steel sama dengan akun lain"
         self.accounts=akun
         self._snapshot_settings=copy.deepcopy(self.settings)
         self._snapshot_accounts={a["nama"]:copy.deepcopy({k:v for k,v in a.items() if not k.startswith("_")}) for a in akun}
 
     def save(self):
+        ok=self._save_impl()
+        if not ok:
+            # Save gagal: settings memory kembali ke snapshot persisten
+            # terakhir, supaya save berikutnya tidak mempersistensikan
+            # mutasi setting/start/canary yang gagal (dashboard mutasi
+            # settings sebelum memanggil save). Akun permisif
+            # (reset/resolve/start) rollback di pemanggilnya; mutasi
+            # restriktif akun (parkir) sengaja dipertahankan.
+            _snap=getattr(self,"_snapshot_settings",None)
+            if isinstance(_snap,dict) and _snap:
+                _keep={k:self.settings.get(k) for k in ("fleet_external_history",)}
+                self.settings.clear(); self.settings.update(copy.deepcopy(_snap))
+                # Debit fleet yang sudah terhitung tidak boleh hilang.
+                _hist=_hist_bersih((self.settings.get("fleet_external_history") or [])+(_keep.get("fleet_external_history") or []))
+                self.settings["fleet_external_history"]=_hist
+        return ok
+    def _save_impl(self):
         with self.lock:
             if getattr(self,"state_corrupt_no_backup",False):
                 return False  # fail-closed, jangan timpa state korup
@@ -1160,24 +1297,36 @@ class Store:
                         for k,v in ds.items():
                             if k in DEFAULT_SETTINGS and self.settings.get(k)==_snap.get(k):
                                 self.settings[k]=copy.deepcopy(v)
-                        for k in ("circuit_until","canary_until"):
-                            self.settings[k]=max(_finite(self.settings.get(k)),_finite(ds.get(k)))
-                        if ds.get("canary_nama") and _finite(ds.get("canary_until"))>=_finite(self.settings.get("canary_until")):
-                            self.settings["canary_nama"]=canon_name(ds.get("canary_nama"))
-                        self.settings["canary_attempts"]=max(int(self.settings.get("canary_attempts") or 0),int(ds.get("canary_attempts") or 0))
-                        self.settings["canary_failed"]=bool(self.settings.get("canary_failed") or ds.get("canary_failed"))
-                        if _finite(ds.get("canary_reserved_at"))>_finite(self.settings.get("canary_released_at")) and _finite(ds.get("canary_reserved_at"))>=_finite(self.settings.get("canary_reserved_at")):
-                            self.settings["canary_reserved"]=bool(ds.get("canary_reserved")); self.settings["canary_reserved_at"]=_finite(ds.get("canary_reserved_at"))
-                        if _finite(ds.get("canary_released_at"))>_finite(self.settings.get("canary_reserved_at")):
-                            self.settings["canary_reserved"]=False; self.settings["canary_released_at"]=_finite(ds.get("canary_released_at"))
+                        self.settings["circuit_until"]=max(_finite(self.settings.get("circuit_until")),_finite(ds.get("circuit_until")))
+                        _cu_l,_cu_d=_finite(self.settings.get("canary_updated_at")),_finite(ds.get("canary_updated_at"))
+                        _canary_keys=("canary_nama","canary_until","canary_attempts","canary_failed","canary_reserved","canary_reserved_at","canary_released_at","canary_updated_at")
+                        if _cu_d>_cu_l:
+                            for k in _canary_keys: self.settings[k]=copy.deepcopy(ds.get(k))
+                        elif _cu_d==_cu_l:
+                            # Seri: yang restriktif menang, reservasi
+                            # berbasis timestamp (release tidak hidup lagi).
+                            if _finite(ds.get("canary_until"))>_finite(self.settings.get("canary_until")):
+                                self.settings["canary_nama"]=canon_name(ds.get("canary_nama")); self.settings["canary_until"]=_finite(ds.get("canary_until"))
+                            if canon_name(ds.get("canary_nama"))==canon_name(self.settings.get("canary_nama")):
+                                self.settings["canary_attempts"]=max(int(self.settings.get("canary_attempts") or 0),int(ds.get("canary_attempts") or 0))
+                                self.settings["canary_failed"]=bool(self.settings.get("canary_failed") or ds.get("canary_failed"))
+                            _res=max(_finite(self.settings.get("canary_reserved_at")),_finite(ds.get("canary_reserved_at")))
+                            _rel=max(_finite(self.settings.get("canary_released_at")),_finite(ds.get("canary_released_at")))
+                            self.settings["canary_reserved_at"],self.settings["canary_released_at"]=_res,_rel
+                            self.settings["canary_reserved"]=bool(_res>_rel and (self.settings.get("canary_reserved") or ds.get("canary_reserved")))
                         _fs=max(_finite(self.settings.get("fleet_stopped_at")),_finite(ds.get("fleet_stopped_at")))
                         _ft=max(_finite(self.settings.get("fleet_started_at")),_finite(ds.get("fleet_started_at")))
                         self.settings["fleet_stopped_at"]=_fs; self.settings["fleet_started_at"]=_ft
                         if _fs or _ft: self.settings["fleet_stopped"]=_fs>=_ft
                         else: self.settings["fleet_stopped"]=bool(self.settings.get("fleet_stopped") or ds.get("fleet_stopped"))
                         self.settings["fleet_external_history"]=sorted(set((self.settings.get("fleet_external_history") or [])+(ds.get("fleet_external_history") or [])))[-1000:]
+                        _brel=dict(ds.get("steel_budget_released") or {})
+                        for _k,_v in (self.settings.get("steel_budget_released") or {}).items():
+                            _brel[_k]=max(_finite(_brel.get(_k)),_finite(_v))
+                        self.settings["steel_budget_released"]={k:v for k,v in _brel.items() if time.time()-_finite(v)<86400}
                         _res=dict(ds.get("steel_budget_reserved") or {}); _res.update(self.settings.get("steel_budget_reserved") or {})
-                        self.settings["steel_budget_reserved"]=_res
+                        self.settings["steel_budget_reserved"]={k:v for k,v in _res.items()
+                            if _finite(self.settings["steel_budget_released"].get(k))<_finite((v or {}).get("time") if isinstance(v,dict) else 0)}
                         _snap_a=getattr(self,"_snapshot_accounts",{}) or {}
                         for row in disk.get("accounts") or []:
                             if not isinstance(row,dict): continue
@@ -1188,7 +1337,7 @@ class Store:
                                     if k in a and not k.startswith("_") and a.get(k)==_sa.get(k):
                                         a[k]=copy.deepcopy(v)
                                 merge_restrictive(a,row)
-                            elif canon_name(row.get("nama")) not in _snap_a and canon_name(row.get("nama")) not in self.deleted:
+                            elif canon_name(row.get("nama")) not in _snap_a and canon_name(row.get("nama")) not in self.deleted and not (set(identity_keys(row)) & set(self.deleted)):
                                 _keys=identity_keys(row)
                                 _dup=next((x for x in self.accounts if _keys and set(identity_keys(x)) & set(_keys)),None)
                                 if _dup is not None: merge_restrictive(_dup,row)
@@ -1198,18 +1347,48 @@ class Store:
                                     _na["nama"]=canon_name(row.get("nama")); _na["stopped"]=True
                                     self.accounts.append(_na)
                         for k,v in (disk.get("deleted") or {}).items():
-                            if isinstance(v,dict): merge_restrictive(self.deleted.setdefault(k,copy.deepcopy(v)),v) if k in self.deleted else None
+                            if not isinstance(v,dict): continue
+                            if k in self.deleted:
+                                _da=max(_finite(self.deleted[k].get("deleted_at")),_finite(v.get("deleted_at")))
+                                merge_restrictive(self.deleted[k],v); self.deleted[k]["deleted_at"]=_da
+                            else:
+                                self.deleted[k]=copy.deepcopy(v)
+                        # Tombstone proses lain menghapus akun lokal,
+                        # kecuali akun di-restore eksplisit sesudahnya.
+                        _tetap=[]
+                        for _a in self.accounts:
+                            _tomb=(self.deleted or {}).get(_a["nama"]) or next(((self.deleted or {}).get(k) for k in identity_keys(_a) if (self.deleted or {}).get(k)),None)
+                            if isinstance(_tomb,dict) and _finite(_tomb.get("deleted_at"))>_finite(_a.get("restored_at")) and _finite(_tomb.get("deleted_at"))>0:
+                                continue  # terhapus: tidak hidup lagi
+                            _tetap.append(_a)
+                        self.accounts=_tetap
                         # Key pool CAS: status ketat proses lain tidak ditimpa sehat lokal.
                         _dk={r.get("id"):r for r in ds.get("steel_api_keys") or [] if isinstance(r,dict)}
                         for _r in ensure_key_pool(self.settings):
                             _o=_dk.get(_r.get("id"))
                             if _o:
-                                if _o.get("status") in ("habis","invalid"): _r["status"]=_o["status"]
-                                _r["cooldown_until"]=max(_finite(_r.get("cooldown_until")),_finite(_o.get("cooldown_until")))
-                                _r["in_use"]=max(int(_finite(_r.get("in_use"))),int(_finite(_o.get("in_use"))))
+                                # Reset/decrement efektif: timestamp
+                                # lebih baru menang; seri = restriktif.
+                                if _finite(_o.get("status_at"))>_finite(_r.get("status_at")):
+                                    _r["status"]=_o.get("status") or "sehat"; _r["cooldown_until"]=_finite(_o.get("cooldown_until")); _r["status_at"]=_finite(_o.get("status_at")); _r["last_error"]=_o.get("last_error") or ""
+                                elif _finite(_o.get("status_at"))==_finite(_r.get("status_at")):
+                                    if _o.get("status") in ("habis","invalid"): _r["status"]=_o["status"]
+                                    _r["cooldown_until"]=max(_finite(_r.get("cooldown_until")),_finite(_o.get("cooldown_until")))
+                                _leases=dict(_o.get("in_use_leases") or {}) if isinstance(_o.get("in_use_leases"),dict) else {}
+                                _leases.update(_r.get("in_use_leases") or {} if isinstance(_r.get("in_use_leases"),dict) else {})
+                                _lrel=dict(_o.get("in_use_released") or {}) if isinstance(_o.get("in_use_released"),dict) else {}
+                                for _k,_v in (_r.get("in_use_released") or {}).items() if isinstance(_r.get("in_use_released"),dict) else []:
+                                    _lrel[_k]=max(_finite(_lrel.get(_k)),_finite(_v))
+                                _r["in_use_released"]={k:v for k,v in _lrel.items() if time.time()-_finite(v)<86400}
+                                _r["in_use_leases"]={k:v for k,v in _leases.items() if _finite(v)>time.time() and k not in _r["in_use_released"]}
+                                _r["in_use"]=len(_r["in_use_leases"])
                                 _r["usage_usd"]=max(_finite(_r.get("usage_usd")),_finite(_o.get("usage_usd")))
                                 _r["sessions"]=max(int(_finite(_r.get("sessions"))),int(_finite(_o.get("sessions"))))
-                                _r["enabled"]=bool(_r.get("enabled",True) and _o.get("enabled",True))
+                                _r["errors"]=max(int(_finite(_r.get("errors"))),int(_finite(_o.get("errors"))))
+                                if _finite(_o.get("enabled_at"))>_finite(_r.get("enabled_at")):
+                                    _r["enabled"]=bool(_o.get("enabled",True)); _r["enabled_at"]=_finite(_o.get("enabled_at"))
+                                elif _finite(_o.get("enabled_at"))==_finite(_r.get("enabled_at")):
+                                    _r["enabled"]=bool(_r.get("enabled",True) and _o.get("enabled",True))
                         seen={(i.get("time"),canon_name(i.get("account")),i.get("kind")) for i in self.incidents if isinstance(i,dict)}
                         for i in disk.get("incidents") or []:
                             if isinstance(i,dict) and (i.get("time"),canon_name(i.get("account")),i.get("kind")) not in seen: self.incidents.append(i)
@@ -1292,7 +1471,8 @@ def new_account(nama):
     return {"nama": canon_name(nama), "sessionid": "", "cookie_door": "new",
             "cookie_token": "", "cookie_kd": "", "account_id": 0,
             "user_agent": "", "ua_profiles": {}, "stopped": False, "stopped_at":0, "enabled_at":0,
-            "wd_intent_at":0, "wd_intent_cleared_at":0,
+            "wd_intent_at":0, "wd_intent_cleared_at":0, "restored_at":0,
+            "attempt_released": [],
             "feedback_probe": False, "please_wait_count": 0,
             "proxy_rotations": [], "queue_at": {},
             "blocked_tasks": {}, "claimed_at": {}, "steel_profile_id": "", "steel_profiles": {}, "steel_profile_key_id": "", "enabled": True, "attempt_history": [], "pending_task": None, "proxy_salt": 0, "proxy_ip": "", "proxy_ip_time": 0, "proxy_ip_salt": 0, "proxy_country": "",
@@ -1315,6 +1495,10 @@ def new_account(nama):
 class PrClient:
     def __init__(self, store):
         self.store = store
+        self.debit_hook=None  # engine: debit fleet per request nyata
+    def _debit(self,a,path):
+        if self.debit_hook is not None and not self.debit_hook(a,"pr:"+path.split("?")[0]):
+            raise DebitError("attempt budget fleet habis, request tidak dikirim")
 
     def _headers(self, a, referer="/tasks"):
         return {"accept": "*/*", "content-type": "application/json",
@@ -1325,6 +1509,7 @@ class PrClient:
                           f"kd={a.get('cookie_kd', '')}"}
 
     def _get(self, a, path, referer="/tasks"):
+        self._debit(a,path)
         r = requests.get(BASE + path, headers=self._headers(a, referer),
                          timeout=30)
         try:
@@ -1333,6 +1518,7 @@ class PrClient:
             raise Exception(f"pr.social HTTP {r.status_code} bukan JSON")
 
     def _post(self, a, path, body=None, referer="/tasks"):
+        self._debit(a,path)
         r = requests.post(BASE + path, headers=self._headers(a, referer),
                           json=body or {}, timeout=30)
         try:
@@ -1363,9 +1549,14 @@ class PrClient:
                     rows = ((r.get("list") or {}).get("rows")) or []
                     baru += len(rows)
                     acc.extend(rows)
+                except DebitError as e:
+                    gagal = gagal or e
+                    follow.append({"_debit_habis":True}); break
                 except Exception as e:
                     gagal = gagal or e
             bersih = []
+            _debit_habis=any(isinstance(x,dict) and x.get("_debit_habis") for x in follow)
+            follow=[x for x in follow if not (isinstance(x,dict) and x.get("_debit_habis"))]
             for t in merge_tasks(follow, like):
                 row = t["row"]
                 if row.get("id") in terlarang or not left_ok(row):
@@ -1375,7 +1566,7 @@ class PrClient:
                 if t["action"] == "follow" and not follow_target(row):
                     continue
                 bersih.append(t)
-            if len(bersih) >= 5 or baru == 0:
+            if len(bersih) >= 5 or baru == 0 or _debit_habis:
                 if not bersih and gagal and not (follow or like):
                     raise gagal
                 return bersih
@@ -1406,6 +1597,11 @@ class Engine:
         self.generation={}; self.threads={}; self.last_steel_start=0
         self.attempt_lock=threading.Lock()
         self.wd_lock = threading.Lock()  # anti dobel submit WD
+        self._mutation_lock=threading.RLock()
+        self._quiesce_depth=0
+        self._manual_override={}  # nama -> expiry (bukan selamanya)
+        self._wd_sweep_lock=threading.Lock()
+        self.pr.debit_hook=lambda a,kind: self._debit_external(a,kind)
         threading.Thread(target=self._wd_loop, daemon=True).start()
 
     # ----- kontrol -----
@@ -1414,6 +1610,14 @@ class Engine:
         self.store.evaluasi_circuit(now)
         return float(self.store.settings.get("circuit_until") or 0) > now
     def _ensure_runtime(self):
+        if not hasattr(self,"_mutation_lock"): self._mutation_lock=threading.RLock()
+        if not hasattr(self,"_quiesce_depth"): self._quiesce_depth=0
+        if not hasattr(self,"_manual_override") or isinstance(getattr(self,"_manual_override",None),set):
+            _old=getattr(self,"_manual_override",set()) or set()
+            self._manual_override={n:time.time()+MANUAL_OVERRIDE_TTL for n in _old}
+        if not hasattr(self,"_wd_sweep_lock"): self._wd_sweep_lock=threading.Lock()
+        if hasattr(self,"pr") and getattr(self.pr,"debit_hook",None) is None:
+            self.pr.debit_hook=lambda a,kind: self._debit_external(a,kind)
         if not hasattr(self,"lock"): self.lock=threading.Lock()
         if not hasattr(self,"attempt_lock"): self.attempt_lock=threading.Lock()
         if not hasattr(self,"running"): self.running={}
@@ -1426,34 +1630,71 @@ class Engine:
         if stop is not None and stop.is_set(): return False
         if gen is not None and getattr(self,'generation',{}).get(nama)!=gen: return False
         return True
-    def _gate(self,nama,manual=False):
-        """Circuit/canary terus. Canary: observasi 24j, maks 1 session,
-        gagal/kedaluwarsa/sakit tidak exempt. Reservasi attempt sendiri
-        (canary_reserved) boleh lanjut ke session pertamanya."""
+    def _override_aktif(self,nama,now=None):
+        self._ensure_runtime(); now=time.time() if now is None else now
+        exp=_finite(self._manual_override.get(canon_name(nama)))
+        if exp<=now:
+            self._manual_override.pop(canon_name(nama),None); return False
+        return True
+    def _is_canary(self,a,now=None):
+        now=time.time() if now is None else now
+        return (canon_name(self.store.settings.get("canary_nama"))==canon_name((a or {}).get("nama"))
+                and _finite(self.store.settings.get("canary_until"))>now)
+    def _gate(self,nama,manual=False,safe_resolve=False):
+        """Fail-closed: resolve pending TIDAK bypass STOP/disabled/
+        fleet/circuit/canary. Satu-satunya pengecualian penyelesaian
+        aman terbukti: pending state api_check (klik sudah selesai,
+        tinggal POST api-check pr.social) untuk akun canary itu
+        sendiri sesudah 1 session-nya / saat circuit — tetap tidak
+        bypass STOP/disabled/fleet/canary akun lain."""
+        self._ensure_runtime()
         now=time.time(); nama=canon_name(nama)
-        # Gate reload lintas proses (throttle 1 detik): STOP/circuit proses lain terlihat.
+        if self._quiesce_depth>0: return False
         if now-getattr(self,"_gate_reload_at",0)>1:
             self._gate_reload_at=now; self._reload_attempts()
         a=self.store.find(nama)
+        if a is None: return False  # terhapus/tidak ada: jangan jalan
         if getattr(self.store,"state_corrupt_no_backup",False): return False
-        _pp=valid_pending(a.get("pending_task")) if a else None
-        _resolve=bool(_pp and _pp["state"] in ("api_check","uncertain","action_started"))
-        if _resolve: return True  # selesaikan pending: bukan aksi IG baru
-        if a and a.get("enabled") is False: return False
-        if a and a.get("stopped") and not _resolve: return False
-        if self.store.settings.get("fleet_stopped") and not _resolve and nama not in getattr(self,"_manual_override",set()): return False
+        if a.get("enabled") is False: return False
+        if a.get("stopped"): return False
+        if self.store.settings.get("fleet_stopped") and not self._override_aktif(nama,now): return False
+        _pp=valid_pending(a.get("pending_task"))
+        _aman=bool(safe_resolve and _pp and _pp["state"]=="api_check" and _pp.get("claim_confirmed"))
         with self.store.lock:
             circuit=self._circuit_aktif(now); canary=canon_name(self.store.settings.get("canary_nama")); until=float(self.store.settings.get("canary_until") or 0)
             if canary and until>now:
                 if canary!=nama: return False
-                if self.store.settings.get("canary_failed") and not _resolve: return False
-                if a and not self._sehat_canary(a,now) and not a.get("feedback_probe") and not _resolve: return False
-                if int(self.store.settings.get("canary_attempts") or 0)>=1 and not (a and a.get("_canary_active")):
-                    pp=valid_pending(a.get("pending_task")) if a else None
-                    if not (pp and pp["state"] in ("api_check","uncertain","action_started")): return False
+                if self.store.settings.get("canary_failed") and not _aman: return False
+                if not self._sehat_canary(a,now) and not a.get("feedback_probe") and not _aman: return False
+                if int(self.store.settings.get("canary_attempts") or 0)>=1 and not (a.get("_canary_active") or _aman):
+                    return False
                 return True
-            if circuit: return False
+            if circuit and not _aman: return False
             return True
+    def _quiesce(self,nama=None):
+        """Context manager mutasi atomik: cegah start baru, bump
+        generation semua/target worker, stop-and-wait. Worker lama
+        tidak bisa resurrect (generation berubah + gate quiesce)."""
+        import contextlib
+        self._ensure_runtime()
+        @contextlib.contextmanager
+        def cm():
+            if not self._mutation_lock.acquire(timeout=180):
+                raise ValueError("mutasi lain lagi jalan, coba lagi")
+            self._quiesce_depth+=1
+            try:
+                targets=([canon_name(nama)] if nama else
+                         list(getattr(self,"running",{}))+
+                         [n for n,t in getattr(self,"threads",{}).items()
+                          if t is not None and t.is_alive()])
+                for _n in dict.fromkeys(targets):
+                    if not self._stop_and_wait(_n):
+                        raise ValueError(f"worker {_n} belum mati, mutasi dibatalkan")
+                yield
+            finally:
+                self._quiesce_depth-=1
+                self._mutation_lock.release()
+        return cm()
     def _sehat_canary(self,a,now=None):
         now=time.time() if now is None else now
         return (a.get("enabled") is not False and not a.get("stopped") and not a.get("sesi_mati")
@@ -1489,6 +1730,10 @@ class Engine:
                 if akun is not None and akun.get("_attempt_token") is None:
                     if len([t for t in akun.get("attempt_history") or [] if now-t<3600])>=ATTEMPT_PER_AKUN_JAM: return False
                     if len([t for t in akun.get("attempt_history") or [] if now-t<86400])>=ATTEMPT_PER_AKUN_HARI: return False
+                if akun is not None and akun.get("_attempt_token") is not None:
+                    _cnt=int(_finite(akun.get("_debit_count")))
+                    if _cnt>=DEBIT_PER_ATTEMPT_MAX: return False
+                    akun["_debit_count"]=_cnt+1
                 tok=now
                 while tok in fleet: tok+=0.000001
                 _fleet_lama=list(s.get("fleet_external_history") or [])
@@ -1497,9 +1742,9 @@ class Engine:
                 if akun is not None and akun.get("_attempt_token") is None:
                     akun.setdefault("attempt_history",[]).append(tok)
                 if not self.store.save():
-                    s["fleet_external_history"]=_fleet_lama
                     if akun is not None and _att_lama is not None: akun["attempt_history"]=_att_lama
-                    return False
+                    if akun is not None and akun.get("_debit_count"): akun["_debit_count"]-=1
+                    return False  # settings rollback snapshot di save()
                 return True
         except Exception:
             return False  # flock gagal = fail-closed
@@ -1513,6 +1758,7 @@ class Engine:
                 self.store.settings["canary_attempts"]=0; a.pop("_canary_active",None)
             self.store.settings["canary_reserved"]=False
             self.store.settings["canary_released_at"]=time.time()
+            self.store.settings["canary_updated_at"]=time.time()
             a.pop("_canary_reserved_token",None); self.store.save()
     def _canary_consume(self,a):
         """Session canary pertama benar-benar mulai: attempts=1."""
@@ -1521,10 +1767,11 @@ class Engine:
         with self.store.lock:
             if int(self.store.settings.get("canary_attempts") or 0)>=1 and not a.get("_canary_active"): return False
             self.store.settings["canary_attempts"]=1; self.store.settings["canary_reserved"]=False
-            self.store.settings["canary_reserved_at"]=time.time()
+            self.store.settings["canary_released_at"]=time.time()
+            self.store.settings["canary_updated_at"]=time.time()
             a["_canary_active"]=True
             if not self.store.save():
-                self.store.settings["canary_attempts"]=0; a.pop("_canary_active",None); return False
+                a.pop("_canary_active",None); return False  # settings sudah rollback snapshot
             return True
     def _stop_generation(self,nama,wait=False):
         if not hasattr(self,"generation"): self.generation={}
@@ -1544,6 +1791,8 @@ class Engine:
         r=self._stop_generation(nama,wait=True)
         return r is not False
     def start(self, nama, manual=True, delay=0, reauth=False):
+        self._ensure_runtime()
+        if self._quiesce_depth>0: return "Panel lagi mutasi/import, start ditahan sebentar."
         nama=canon_name(nama)
         if getattr(self.store,"state_corrupt_no_backup",False): return "State korup tanpa backup valid: panel fail-closed, pulihkan state.json dulu."
         a = self.store.find(nama)
@@ -1554,6 +1803,8 @@ class Engine:
         kurang = proxy_missing(self.store.settings)
         if kurang: return "Proxy WAJIB, akun tidak jalan tanpa proxy: "+", ".join(kurang)+". Isi di Setting > Proxy sticky per akun."
         now=time.time()
+        _snap_set=copy.deepcopy(self.store.settings)
+        _snap_a=(a.get("stopped"),a.get("stopped_at"))
         with self.store.lock:
             circuit=self._circuit_aktif(now)
             canary=self.store.settings.get("canary_nama") or ""
@@ -1561,7 +1812,7 @@ class Engine:
             canary=canon_name(canary)
             if canary and canary_until<=now:
                 # Kedaluwarsa tidak memblokir canary baru selamanya.
-                self.store.settings.update(canary_nama="",canary_until=0,canary_attempts=0,canary_failed=False,canary_reserved=False); canary=""
+                self.store.settings.update(canary_nama="",canary_until=0,canary_attempts=0,canary_failed=False,canary_reserved=False,canary_updated_at=now); canary=""
             if canary and canary_until>now and canary!=nama:
                 return f"Observasi canary {canary} masih jalan: akun lain ditolak."
             if circuit and not manual:
@@ -1575,7 +1826,11 @@ class Engine:
                 else:
                     if not self._sehat_canary(a,now):
                         return f"[{nama}] bukan akun sehat, tidak boleh jadi canary."
-                    self.store.settings.update(canary_nama=nama,canary_until=now+CANARY_OBS,canary_attempts=0,canary_failed=False,canary_reserved=False); self.store.save()
+                    # Canary BARU: attempts/failed/reservasi tidak warisi canary lama.
+                    self.store.settings.update(canary_nama=nama,canary_until=now+CANARY_OBS,canary_attempts=0,canary_failed=False,canary_reserved=False,canary_reserved_at=0,canary_released_at=now,canary_updated_at=now)
+                    if not self.store.save():
+                        self.store.settings.clear(); self.store.settings.update(_snap_set)
+                        return "State gagal disimpan (fail-closed), canary tidak dibuat."
             elif canary==nama and canary_until>now and (int(self.store.settings.get("canary_attempts") or 0)>=1 or self.store.settings.get("canary_failed")):
                 return "Canary sudah 1 attempt/gagal: observasi 24 jam, tidak jalan lagi."
             if (self.store.settings.get("fleet_stopped") or a.get("stopped")) and manual and not reauth:
@@ -1587,19 +1842,26 @@ class Engine:
             if not manual:
                 self.store.settings["fleet_stopped"]=False; self.store.settings["fleet_started_at"]=time.time()
             else:
-                if not hasattr(self,"_manual_override"): self._manual_override=set()
-                self._manual_override.add(nama)
+                self._manual_override[nama]=time.time()+MANUAL_OVERRIDE_TTL
             a["stopped"]=False; a["stopped_at"]=time.time()
-            if not self.store.save(): return "State gagal disimpan (fail-closed), akun tidak dijalankan."
+            if not self.store.save():
+                a["stopped"],a["stopped_at"]=_snap_a
+                self._manual_override.pop(nama,None)
+                return "State gagal disimpan (fail-closed), akun tidak dijalankan."
             if not delay:
                 delay=self._reserve_stagger()
-                if delay is None: return "Stagger lock gagal (fail-closed), akun tidak dijalankan."
-        with self.lock:
+                if delay is None:
+                    a["stopped"],a["stopped_at"]=True,time.time()
+                    self._manual_override.pop(nama,None); self.store.save()
+                    return "Stagger lock gagal (fail-closed), akun tidak dijalankan."
+        with self._mutation_lock:
+         if self._quiesce_depth>0: return "Panel lagi mutasi/import, start ditahan sebentar."
+         with self.lock:
             _th=getattr(self,"threads",{}).get(nama)
             if nama in self.running or (_th is not None and _th.is_alive()): return f"[{nama}] sudah jalan."
             stop = threading.Event(); self.running[nama] = stop
             gen=getattr(self,'generation',{}).get(nama,0)+1; self.generation=getattr(self,'generation',{}); self.generation[nama]=gen
-        def run():
+         def run():
             if delay and stop.wait(delay):
                 with self.lock: self.running.pop(nama,None)
                 return
@@ -1609,8 +1871,9 @@ class Engine:
         th=threading.Thread(target=run, daemon=True); self.threads=getattr(self,'threads',{}); self.threads[nama]=th; th.start()
         return f"[{nama}] JALAN." + (f" (stagger {int(delay)} detik)" if delay else "")
     def stop(self, nama):
+        self._ensure_runtime()
         nama=canon_name(nama); a=self.store.find(nama)
-        getattr(self,"_manual_override",set()).discard(nama)
+        self._manual_override.pop(nama,None)
         if a:
             a["stopped"]=True; a["stopped_at"]=time.time()
             if not self.store.save(): self._stop_generation(nama); return f"[{nama}] STOP runtime, tapi state gagal disimpan (fail-closed)."
@@ -1622,6 +1885,8 @@ class Engine:
         return f"[{nama}] memang tidak jalan."
 
     def start_all(self, reauth=False):
+        self._ensure_runtime()
+        if self._quiesce_depth>0: return "Panel lagi mutasi/import, start ditahan sebentar."
         if self.store.settings.get("fleet_stopped") and not reauth:
             return "STOP SEMUA persisten: Jalankan Semua butuh password dashboard (reauth)."
         if self._circuit_aktif(): return "Circuit breaker AKTIF: fleet ditahan, coba 1 akun manual sebagai canary."
@@ -1633,7 +1898,7 @@ class Engine:
         return " | ".join(hasil) or "Tidak ada akun di tab Akun."
 
     def stop_all(self):
-        if hasattr(self,"_manual_override"): self._manual_override.clear()
+        self._ensure_runtime(); self._manual_override.clear()
         self.store.settings["fleet_stopped"]=True; self.store.settings["fleet_stopped_at"]=time.time()
         for a in self.store.accounts: a["stopped"]=True; a["stopped_at"]=time.time()
         _ok=self.store.save()
@@ -1645,14 +1910,26 @@ class Engine:
         nama=canon_name(nama); a=self.store.find(nama)
         if not a: return "Akun tidak ketemu."
         _lama=(a.get("enabled"),a.get("enabled_at"))
-        a["enabled"]=a.get("enabled") is False; a["enabled_at"]=time.time()
+        _baru=a.get("enabled") is False
+        if not _baru:
+            try:
+                with self._quiesce(nama), self.store.lock:
+                    a=self.store.find(nama) or a
+                    _lama=(a.get("enabled"),a.get("enabled_at"))
+                    a["enabled"]=False; a["enabled_at"]=time.time()
+                    if not self.store.save():
+                        a["enabled"],a["enabled_at"]=_lama; return "State gagal disimpan (fail-closed)."
+                    return f"[{nama}] DINONAKTIFKAN."
+            except ValueError as e: return str(e)
+        a["enabled"]=_baru; a["enabled_at"]=time.time()
         if not self.store.save():
             a["enabled"],a["enabled_at"]=_lama; return "State gagal disimpan (fail-closed)."
-        if not a["enabled"]: self._stop_generation(nama)
         return f"[{nama}] {'DIAKTIFKAN' if a['enabled'] else 'DINONAKTIFKAN'}."
 
     def start_ulang(self, reauth=False):
         """JALANKAN ULANG: hanya akun tab Akun yang belum jalan."""
+        self._ensure_runtime()
+        if self._quiesce_depth>0: return "Panel lagi mutasi/import, start ditahan sebentar."
         if self._circuit_aktif(): return "Circuit breaker AKTIF: fleet ditahan, coba 1 akun manual sebagai canary."
         belum=[a for a in list(self.store.accounts)
                if account_tab(a)=="akun" and a["nama"] not in self.running and a.get("enabled") is not False]
@@ -1668,6 +1945,14 @@ class Engine:
         nama=canon_name(nama); a=self.store.find(nama)
         if not a: return "Akun tidak ketemu."
         if nama in self.running: return f"[{nama}] lagi jalan, STOP dulu sebelum GANTI IP."
+        try:
+            with self._quiesce(nama):
+                return self._ganti_ip_locked(nama)
+        except ValueError as e:
+            return str(e)
+    def _ganti_ip_locked(self,nama):
+        a=self.store.find(nama)
+        if not a: return "Akun tidak ketemu."
         now=time.time(); rot=[t for t in a.get("proxy_rotations") or [] if now-t<86400]
         if len(rot)>=3: return f"[{nama}] GANTI IP maks 3x/24 jam."
         _snap=(list(a.get("proxy_rotations") or []),a.get("proxy_salt"),a.get("proxy_ip"),a.get("proxy_ip_time"))
@@ -1700,9 +1985,18 @@ class Engine:
             if ok and len(str(info or ""))!=2:
                 ok=False; info="negara egress proxy tidak terbukti"
             if ok:
+                _lain=next((x for x in self.store.accounts
+                            if x["nama"]!=a["nama"] and proxy_ip_cache(x)==ip),None)
+                if _lain is not None:
+                    ok=False; info=f"IP egress sama dengan akun {_lain['nama']}, ditahan/ganti IP"
+            if ok:
                 a["proxy_ip"] = ip; a["proxy_ip_time"] = time.time()
                 a["proxy_ip_salt"] = int(salt or 0)
                 a["proxy_country"] = info if len(info)==2 else ""
+                # Bukti egress terikat snapshot+salt yang akan dipakai Steel.
+                a["_egress_proof"]={"ip":ip,"country":info,"salt":int(salt or 0),
+                    "host":_proxy_host_port(snap)[0],"port":_proxy_host_port(snap)[1],
+                    "user":_clean(snap.get("proxy_user")),"time":time.time()}
                 self.store.save()
                 return True, ip, ""
             if "407" in info:
@@ -1733,7 +2027,7 @@ class Engine:
             raise ValueError("export ditahan: state lock gagal (fail-closed)")
         try:
          with self.store.lock:
-             s={k:copy.deepcopy(v) for k,v in self.store.settings.items() if k not in ("steel_api_key","steel_api_keys","proxy_pass","circuit_until","canary_nama","canary_until","canary_attempts","canary_failed","canary_reserved","fleet_stopped","fleet_stopped_at","fleet_started_at","fleet_external_history","canary_reserved_at","canary_released_at","steel_budget_reserved","wallet_balance_usd","wallet_sync_at")}
+             s={k:copy.deepcopy(v) for k,v in self.store.settings.items() if k not in ("steel_api_key","steel_api_keys","proxy_pass","circuit_until","canary_nama","canary_until","canary_attempts","canary_failed","canary_reserved","fleet_stopped","fleet_stopped_at","fleet_started_at","fleet_external_history","canary_reserved_at","canary_released_at","canary_updated_at","steel_budget_reserved","steel_budget_released","wallet_balance_usd","wallet_sync_at")}
              normalize_proxy_settings(s)
              akun=[{k:copy.deepcopy(v) for k,v in a.items() if not k.startswith("_")} for a in self.store.accounts]
              return {"app":"panel-steel","version":3,"settings":s,
@@ -1794,9 +2088,16 @@ class Engine:
             nama=canon_name(row.get("nama"))
             if not re.fullmatch(r"[a-z0-9._]{1,30}",nama): invalid+=1; continue
             if any(k in row and not isinstance(row[k],(str,int,float,bool,list,dict,type(None))) for k in row): invalid+=1; continue
+            # Schema ketat: tipe field dikenal, timestamp masa depan ditolak.
+            if any(k in row and not isinstance(row[k],(str,type(None))) for k in ("sessionid","cookie_door","cookie_token","cookie_kd","user_agent","steel_profile_id","steel_profile_key_id")): invalid+=1; continue
+            if any(k in row and (isinstance(row[k],bool) or not isinstance(row[k],(int,float))) for k in ("balance","feedback_until","feedback_count","suspend_recheck_at","rest_until","last_action","last_submit","proxy_salt","please_wait_count","wd_error_time","restored_at")): invalid+=1; continue
+            if any(_finite(row.get(k))>time.time()+300 for k in ("last_action","last_submit","wd_error_time","restored_at")): invalid+=1; continue
+            if any(isinstance(row.get(k),list) and any(isinstance(x,bool) or not isinstance(x,(int,float)) or x>time.time()+300 for x in row[k]) for k in ("history","attempt_history","proxy_rotations")): invalid+=1; continue
             a=new_account(nama); a.update({k:copy.deepcopy(v) for k,v in row.items() if k in a}); a["nama"]=nama
-            for k in ("history","attempt_history","proxy_rotations"):
-                a[k]=sorted({_finite(x) for x in a.get(k) or [] if isinstance(x,(int,float)) and _finite(x)>0})[-1000:]
+            for k in ("history","attempt_history","proxy_rotations","attempt_released"):
+                a[k]=_hist_bersih(a.get(k))
+            a["claimed_at"]={str(k):_ts_ok(v) for k,v in (a.get("claimed_at") or {}).items() if _ts_ok(v)} if isinstance(a.get("claimed_at"),dict) else {}
+            a["queue_at"]={str(k):_ts_ok(v) for k,v in (a.get("queue_at") or {}).items() if _ts_ok(v)} if isinstance(a.get("queue_at"),dict) else {}
             for k in ("queue","claimed"):
                 a[k]=[x for x in a.get(k) or [] if isinstance(x,(int,str))][-200:]
             for k in ("steel_profiles","ua_profiles","blocked_tasks","claimed_at","queue_at"):
@@ -1820,10 +2121,9 @@ class Engine:
             # Schema credential/intent: tipe & ukuran ketat, account_id import tidak dipercaya.
             if any(not isinstance(row.get(k),(str,type(None))) or len(str(row.get(k) or ""))>2000 for k in ("sessionid","cookie_token","cookie_kd","cookie_door")): invalid+=1; continue
             a["account_id"]=0
-            if a.get("wd_intent") is not None and not (isinstance(a["wd_intent"],dict) and _finite(a["wd_intent"].get("amount"))>0 and _finite(a["wd_intent"].get("created_at"))>0):
+            if a.get("wd_intent") is not None and not (isinstance(a["wd_intent"],dict) and _finite(a["wd_intent"].get("amount"))>0 and 0<_finite(a["wd_intent"].get("created_at"))<=time.time()+300):
                 a["wd_intent"]=None; a["rest_until"]=max(_finite(a.get("rest_until")),time.time()+3600); a["rest_info"]="wd_intent import rusak dikarantina"
-            if a.get("feedback_probe") and not (a.get("feedback_count") and _finite(a.get("feedback_until"))<=time.time()):
-                a["feedback_probe"]=False  # probe tidak bypass cooldown import/tombstone
+            _sanitize_probe(a)  # probe tidak bypass cooldown import/tombstone
             keys=identity_keys(a)
             dup=seen_nama.get(nama) or next((seen_sess[k] for k in keys if k in seen_sess),None)
             if dup is not None:
@@ -1833,16 +2133,13 @@ class Engine:
             seen_nama[nama]=a
             for k in keys: seen_sess[k]=a
             siap.append(a)
-        # Quiesce SEMUA worker sebelum import (bukan hanya akun di file).
-        for _nama in list(getattr(self,"running",{}))+[n for n,t in getattr(self,"threads",{}).items() if t is not None and t.is_alive()]:
-            if not self._stop_and_wait(_nama):
-                raise ValueError(f"worker {_nama} belum mati, import dibatalkan")
+        # Quiesce atomik SEMUA worker + cegah start baru selama import.
         baru=ganti=0
-        with self._wd_mutation_lock(), self.store.lock:
+        with self._quiesce(), self._wd_mutation_lock(), self.store.lock:
             _snap=(copy.deepcopy(self.store.accounts),copy.deepcopy(self.store.settings),copy.deepcopy(self.store.wd_log),copy.deepcopy(self.store.deleted))
             akun_baru=copy.deepcopy(self.store.accounts)
             settings_baru=copy.deepcopy(self.store.settings)
-            sensitif=("steel_api_key","steel_api_keys","proxy_pass","proxy_on","proxy_host","proxy_port","proxy_user","circuit_until","canary_nama","canary_until","canary_attempts","canary_failed","canary_reserved","canary_reserved_at","canary_released_at","fleet_stopped","fleet_stopped_at","fleet_started_at","fleet_external_history","wd_auto","wallet_balance_usd","wallet_sync_at","steel_budget_usd","steel_budget_reserved","cost_alert_usd")
+            sensitif=("steel_api_key","steel_api_keys","proxy_pass","proxy_on","proxy_host","proxy_port","proxy_user","circuit_until","canary_nama","canary_until","canary_attempts","canary_failed","canary_reserved","canary_reserved_at","canary_released_at","canary_updated_at","fleet_stopped","fleet_stopped_at","fleet_started_at","fleet_external_history","wd_auto","wallet_balance_usd","wallet_sync_at","steel_budget_usd","steel_budget_reserved","steel_budget_released","cost_alert_usd","stagger_detik","user_agent")
             for k,v in (data.get("settings") or {}).items():
                 if k in DEFAULT_SETTINGS and k not in sensitif: settings_baru[k]=copy.deepcopy(v)
             normalize_settings(settings_baru)
@@ -1850,8 +2147,10 @@ class Engine:
             for k in ("max_jam","max_hari","fleet_attempt_jam","fleet_attempt_hari","paralel"):
                 settings_baru[k]=min(int(settings_baru.get(k) or 0),int(_lama.get(k) or settings_baru.get(k) or 0)) or settings_baru[k]
             settings_baru["jeda_menit"]=max(int(settings_baru.get("jeda_menit") or 0),int(_lama.get("jeda_menit") or 0))
+            settings_baru["stagger_detik"]=max(20,int(_lama.get("stagger_detik") or 20))  # stagger tidak dilemahkan import
+            settings_baru["user_agent"]=user_agent_setting(_lama)  # UA tidak dilemahkan import
             _rem=data.get("rem") if isinstance(data.get("rem"),dict) else {}
-            settings_baru["circuit_until"]=max(_finite(settings_baru.get("circuit_until")),_finite(_rem.get("circuit_until")))
+            settings_baru["circuit_until"]=min(time.time()+48*3600,max(_finite(settings_baru.get("circuit_until")),_finite(_rem.get("circuit_until"))))
             if _finite(_rem.get("canary_until"))>_finite(settings_baru.get("canary_until")):
                 settings_baru["canary_nama"]=canon_name(_rem.get("canary_nama")); settings_baru["canary_until"]=_finite(_rem.get("canary_until"))
                 settings_baru["canary_attempts"]=max(int(settings_baru.get("canary_attempts") or 0),int(_finite(_rem.get("canary_attempts"))))
@@ -1860,6 +2159,24 @@ class Engine:
             normalize_settings(settings_baru)
             def find_in(lst,nama):
                 return next((x for x in lst if canon_name(x.get("nama"))==nama),None)
+            deleted_baru=copy.deepcopy(self.store.deleted or {})
+            _del_imp={}
+            if isinstance(data.get("deleted"),dict):
+                for _k,_v in data["deleted"].items():
+                    if isinstance(_v,dict) and _finite(_v.get("deleted_at"))<=time.time()+300:
+                        _del_imp[str(_k)[:80]]=copy.deepcopy(_v)
+            for _k,_v in _del_imp.items():
+                if _k in deleted_baru:
+                    _da=max(_finite(deleted_baru[_k].get("deleted_at")),_finite(_v.get("deleted_at")))
+                    merge_restrictive(deleted_baru[_k],copy.deepcopy(_v)); deleted_baru[_k]["deleted_at"]=_da
+                else: deleted_baru[_k]=copy.deepcopy(_v)
+            # Deleted import MENGHAPUS akun existing (kecuali restore
+            # eksplisit sesudah deleted_at).
+            akun_baru=[x for x in akun_baru if not (
+                isinstance(_del_imp.get(x["nama"]) or next((_del_imp.get(k) for k in identity_keys(x) if _del_imp.get(k)),None),dict)
+                and _finite((_del_imp.get(x["nama"]) or next((_del_imp.get(k) for k in identity_keys(x) if _del_imp.get(k)),{})).get("deleted_at"))>_finite(x.get("restored_at")))]
+            siap=[a for a in siap if a["nama"] not in _del_imp
+                  and not (set(identity_keys(a)) & set(_del_imp))]
             for a in siap:
                 old=find_in(akun_baru,a["nama"])
                 keys=identity_keys(a)
@@ -1868,7 +2185,7 @@ class Engine:
                     if old: a["nama"]=old["nama"]
                 tomb=(self.store.deleted or {}).get(a["nama"]) or next(((self.store.deleted or {}).get(k) for k in keys if (self.store.deleted or {}).get(k)),None)
                 if old:
-                    keep=("feedback_until","feedback_count","feedback_info","feedback_probe","suspend_recheck_at","suspend_info","rest_until","rest_info","sesi_mati","enabled","enabled_at","stopped","stopped_at","steel_profile_id","steel_profiles","steel_profile_key_id","pending_task","user_agent","ua_profiles","blocked_tasks","claimed_at","attempt_history","history","last_action","last_submit","queue","queue_at","claimed","wd_intent","wd_intent_at","wd_intent_cleared_at","wd_armed","wd_error_time","proxy_salt","proxy_rotations","please_wait_count")
+                    keep=("feedback_until","feedback_count","feedback_info","feedback_probe","suspend_recheck_at","suspend_info","rest_until","rest_info","sesi_mati","enabled","enabled_at","stopped","stopped_at","restored_at","steel_profile_id","steel_profiles","steel_profile_key_id","pending_task","user_agent","ua_profiles","blocked_tasks","claimed_at","attempt_history","attempt_released","history","last_action","last_submit","queue","queue_at","claimed","wd_intent","wd_intent_at","wd_intent_cleared_at","wd_armed","wd_error_time","proxy_salt","proxy_rotations","please_wait_count")
                     for k in keep: a[k]=copy.deepcopy(old.get(k))
                     if a.get("sessionid")!=old.get("sessionid") or a.get("cookie_token")!=old.get("cookie_token"):
                         a["account_id"]=0  # account_id lama stale
@@ -1878,18 +2195,16 @@ class Engine:
                     a["user_agent"]=""  # UA import akun baru tidak terverifikasi pemiliknya
                     a["account_id"]=0; a["stopped"]=True; a["stopped_at"]=time.time()  # restore: tidak langsung jalan
                     if isinstance(tomb,dict): merge_restrictive(a,copy.deepcopy(tomb))
+                    a["restored_at"]=time.time(); _sanitize_probe(a)
                     if not a.get("user_agent"): a["user_agent"]=user_agent_setting(settings_baru)
                     akun_baru.append(a); baru+=1
-            if isinstance(data.get("deleted"),dict):
-                for _k,_v in data["deleted"].items():
-                    if isinstance(_v,dict): self.store.deleted.setdefault(str(_k)[:80],copy.deepcopy(_v))
             wd_baru=list(self.store.wd_log)
             if isinstance(data.get("wd_log"),list):
                 _seen={(w.get("time"),w.get("account"),w.get("amount"),w.get("status")) for w in wd_baru}
                 for w in sanitize_wd_log(data.get("wd_log")):
                     if (w.get("time"),w.get("account"),w.get("amount"),w.get("status")) not in _seen: wd_baru.append(w)
             # Commit sekali; save gagal = rollback memory.
-            self.store.accounts=akun_baru; self.store.settings=settings_baru; self.store.wd_log=wd_baru[-2000:]
+            self.store.accounts=akun_baru; self.store.settings=settings_baru; self.store.wd_log=wd_baru[-2000:]; self.store.deleted=deleted_baru
             ensure_key_pool(self.store.settings)
             if not self.store.save():
                 self.store.accounts,self.store.settings,self.store.wd_log,self.store.deleted=_snap
@@ -1926,9 +2241,7 @@ class Engine:
             if lain: raise ValueError(f"identitas (sessionid/ds_user_id/cookie) sama dengan akun {lain['nama']}, dobel ditolak")
         if lama and str(sessionid or "").strip() and not reauth:
             raise ValueError("perbaiki sessionid butuh password dashboard (reauth)")
-        if not self._stop_and_wait(nama):
-            raise ValueError("worker belum mati, coba lagi sebentar")
-        with self._wd_mutation_lock(), self.store.lock:
+        with self._quiesce(nama), self._wd_mutation_lock(), self.store.lock:
             # Cek ulang di dalam lock (add konkuren tidak lolos).
             if _keys:
                 lain=next((x for x in self.store.accounts if x["nama"]!=nama and set(identity_keys(x)) & set(_keys)),None)
@@ -1940,6 +2253,7 @@ class Engine:
                 a = new_account(nama)
                 tomb=(self.store.deleted or {}).get(nama) or next(((self.store.deleted or {}).get(k) for k in _keys if (self.store.deleted or {}).get(k)),None)
                 if isinstance(tomb,dict): merge_restrictive(a,copy.deepcopy(tomb))
+                a["restored_at"]=time.time(); _sanitize_probe(a)
                 self.store.accounts.append(a)
             if _cookie:
                 a.update(_cookie)
@@ -1962,43 +2276,44 @@ class Engine:
     def delete_account(self, nama, reauth=False):
         nama=canon_name(nama)
         if not reauth: return "Hapus akun butuh password dashboard (reauth)."
-        if not self._stop_and_wait(nama): return "Worker belum mati, hapus dibatalkan."
-        try: _wdctx=self._wd_mutation_lock(); _wdctx.__enter__()
-        except ValueError as e: return str(e)
         try:
-         with self.store.lock:
-            a=self.store.find(nama)
-            if a:
-                snap={k:copy.deepcopy(a.get(k)) for k in ("feedback_until","feedback_count","feedback_info","feedback_probe","suspend_recheck_at","suspend_info","rest_until","rest_info","sesi_mati","enabled","enabled_at","stopped","stopped_at","pending_task","attempt_history","history","last_action","last_submit","wd_intent","wd_intent_at","wd_intent_cleared_at","wd_armed","wd_error_time","proxy_rotations","proxy_salt","please_wait_count","blocked_tasks","claimed_at","queue_at","queue","claimed","steel_profiles","steel_profile_id","steel_profile_key_id","ua_profiles","user_agent")}
-                self.store.deleted[nama]=snap
-                for k in identity_keys(a): self.store.deleted[k]=snap
-            _snap=copy.deepcopy(self.store.accounts); _snapd=copy.deepcopy(self.store.deleted)
-            self.store.accounts=[x for x in self.store.accounts if x["nama"]!=nama]
-            if not self.store.save():
-                self.store.accounts=_snap; self.store.deleted=_snapd
-                return "State gagal disimpan (fail-closed), akun tidak dihapus."
-        finally: _wdctx.__exit__(None,None,None)
+            with self._quiesce(nama), self._wd_mutation_lock(), self.store.lock:
+                _snap=copy.deepcopy(self.store.accounts); _snapd=copy.deepcopy(self.store.deleted)
+                a=self.store.find(nama)
+                if a:
+                    snap={k:copy.deepcopy(a.get(k)) for k in ("feedback_until","feedback_count","feedback_info","feedback_probe","suspend_recheck_at","suspend_info","rest_until","rest_info","sesi_mati","enabled","enabled_at","stopped","stopped_at","pending_task","attempt_history","attempt_released","history","last_action","last_submit","wd_intent","wd_intent_at","wd_intent_cleared_at","wd_armed","wd_error_time","proxy_rotations","proxy_salt","please_wait_count","blocked_tasks","claimed_at","queue_at","queue","claimed","steel_profiles","steel_profile_id","steel_profile_key_id","ua_profiles","user_agent")}
+                    snap["deleted_at"]=time.time()
+                    self.store.deleted[nama]=snap
+                    for k in identity_keys(a): self.store.deleted[k]=snap
+                self.store.accounts=[x for x in self.store.accounts if x["nama"]!=nama]
+                self._manual_override.pop(nama,None) if hasattr(self,"_manual_override") and isinstance(self._manual_override,dict) else None
+                if not self.store.save():
+                    self.store.accounts=_snap; self.store.deleted=_snapd
+                    return "State gagal disimpan (fail-closed), akun tidak dihapus."
+        except ValueError as e:
+            return str(e)
         return f"[{nama}] dihapus dari panel (profile Steel tidak dihapus)."
 
     def reset_parkir(self, nama, reauth=False):
         nama=canon_name(nama)
         if not reauth: return "Reset parkir butuh password dashboard (reauth)."
-        if not self._stop_and_wait(nama): return "Worker belum mati, reset dibatalkan."
-        try: _wdctx=self._wd_mutation_lock(); _wdctx.__enter__()
-        except ValueError as e: return str(e)
-        a = self.store.find(nama)
-        if not a:
-            _wdctx.__exit__(None,None,None); return "Akun tidak ketemu."
         try:
-            a.update(feedback_until=0, feedback_count=0, feedback_info="", feedback_probe=False,
-                     suspend_recheck_at=0, suspend_info="", rest_until=0,
-                     rest_info="", sesi_mati=False)
-            if not self.store.save(): return "State gagal disimpan (fail-closed)."
-        finally: _wdctx.__exit__(None,None,None)
+            with self._quiesce(nama), self._wd_mutation_lock(), self.store.lock:
+                a=self.store.find(nama)
+                if not a: return "Akun tidak ketemu."
+                _snap={k:copy.deepcopy(a.get(k)) for k in ("feedback_until","feedback_count","feedback_info","feedback_probe","suspend_recheck_at","suspend_info","rest_until","rest_info","sesi_mati")}
+                a.update(feedback_until=0, feedback_count=0, feedback_info="", feedback_probe=False,
+                         suspend_recheck_at=0, suspend_info="", rest_until=0,
+                         rest_info="", sesi_mati=False)
+                if not self.store.save():
+                    a.update(_snap)  # rollback: save berikut tidak persist reset gagal
+                    return "State gagal disimpan (fail-closed), parkir tidak direset."
+        except ValueError as e:
+            return str(e)
         return f"[{nama}] parkir Feedback/Suspend dibersihkan manual."
 
     # ----- auto WD -----
-    def maybe_auto_wd(self, a):
+    def maybe_auto_wd(self, a, info_fresh=None):
         if not self.store.settings.get("wd_auto"):
             return None
         if wd_amount(a.get("balance")) is None and not a.get("wd_intent"):
@@ -2006,26 +2321,33 @@ class Engine:
                 a["wd_armed"] = True
                 self.store.save()
             return None
-        return self._withdraw(a)
+        return self._withdraw(a, info_fresh=info_fresh)
 
     def wd_sweep(self):
         """Satu putaran cek Auto WD semua akun lengkap. Saldo fresh
         dicek ke pr.social sebelum submit (di _withdraw), jadi saldo
         lokal basi tidak bikin WD dobel/salah jumlah."""
-        if getattr(self.store,"state_corrupt_no_backup",False): return
-        if not self.store.settings.get("wd_auto") or self.store.settings.get("fleet_stopped"):
-            return
-        for a in list(self.store.accounts):
-            if account_state(a) != "LENGKAP" or a.get("enabled") is False or a.get("stopped"):
-                continue
-            if wd_amount(a.get("balance")) or a.get("wd_intent"):
-                self._withdraw(a)
-            elif time.time() - (a.get("balance_time") or 0) > 900:
-                try:
-                    if self._debit_external(a,"fetch_wallet"):
-                        self.pr.fetch_wallet(a); self.store.save(); self.maybe_auto_wd(a)
-                except Exception:
-                    pass
+        self._ensure_runtime()
+        if not self._wd_sweep_lock.acquire(blocking=False):
+            return  # sweep lain jalan: fetch tidak dobel
+        try:
+            if getattr(self.store,"state_corrupt_no_backup",False): return
+            if self._quiesce_depth>0: return
+            if not self.store.settings.get("wd_auto") or self.store.settings.get("fleet_stopped"):
+                return
+            for a in list(self.store.accounts):
+                if account_state(a) != "LENGKAP" or a.get("enabled") is False or a.get("stopped"):
+                    continue
+                if wd_amount(a.get("balance")) or a.get("wd_intent"):
+                    self._withdraw(a)
+                elif time.time() - (a.get("balance_time") or 0) > 900:
+                    try:
+                        _info=self.pr.fetch_wallet(a); self.store.save()
+                        self.maybe_auto_wd(a, info_fresh=_info)  # fetch sekali
+                    except Exception:
+                        pass
+        finally:
+            self._wd_sweep_lock.release()
 
     def wd_sweep_async(self):
         threading.Thread(target=self._wd_sweep_aman, daemon=True).start()
@@ -2055,7 +2377,7 @@ class Engine:
             self.store.save()
         self.store.log(message)
 
-    def _withdraw(self, a):
+    def _withdraw(self, a, info_fresh=None):
         # Satu WD dalam satu waktu di seluruh panel: worker + wd_loop +
         # sweep sesudah import tidak bisa submit barengan (anti dobel).
         lock = getattr(self, "wd_lock", None)
@@ -2071,14 +2393,17 @@ class Engine:
                     try: os.close(fd)
                     except Exception: pass
                 return {"status":"skip","message":f"[{a['nama']}] WD ditahan: lock gagal (fail-closed)."}
-            try: return self._withdraw_locked(a)
+            try: return self._withdraw_locked(a, info_fresh=info_fresh)
             finally:
                 if fd is not None:
                     try: fcntl.flock(fd,fcntl.LOCK_UN); os.close(fd)
                     except Exception: pass
 
-    def _withdraw_locked(self, a):
+    def _withdraw_locked(self, a, info_fresh=None):
+        self._ensure_runtime()
         nama = a["nama"]
+        if self._quiesce_depth>0:
+            return {"status":"skip","message":f"[{nama}] WD ditahan mutasi/import."}
         if getattr(self.store,"state_corrupt_no_backup",False):
             return {"status":"skip","message":f"[{nama}] WD ditahan state korup (fail-closed)."}
         # Reload intent/settings dari disk di dalam lock (anti dobel lintas proses).
@@ -2097,10 +2422,13 @@ class Engine:
             return {"status": "skip", "message": f"[{nama}] Auto WD mati."}
         if time.time() - (a.get("wd_error_time") or 0) < 3600:
             return {"status": "skip", "message": f"[{nama}] WD cooldown error."}
-        if not self._debit_external(a,"wd_fetch"):
-            return {"status":"skip","message":f"[{nama}] WD ditahan attempt budget."}
         try:
-            info = self.pr.fetch_wallet(a)
+            # info_fresh dari sweep/fetch barusan (<60 dtk) dipakai
+            # ulang; selain itu fetch baru (debit per request di PrClient).
+            info = info_fresh if (isinstance(info_fresh,dict)
+                    and time.time()-_finite(a.get("balance_time"))<60) else self.pr.fetch_wallet(a)
+        except DebitError:
+            return {"status":"skip","message":f"[{nama}] WD ditahan attempt budget."}
         except Exception as e:
             a["wd_error_time"] = time.time()
             self.store.save()
@@ -2143,8 +2471,6 @@ class Engine:
         _can=canon_name(self.store.settings.get("canary_nama"))
         if a.get("enabled") is False or a.get("stopped") or self.store.settings.get("fleet_stopped") or not self.store.settings.get("wd_auto") or (self._circuit_aktif() and _can!=nama) or (_can and _can!=nama and float(self.store.settings.get("canary_until") or 0)>time.time()):
             return {"status":"skip","message":f"[{nama}] WD dibatalkan sebelum POST (gate)."}
-        if not self._debit_external(a,"wd_post"):
-            return {"status":"skip","message":f"[{nama}] WD ditahan attempt budget sebelum POST."}
         self._reload_attempts(); a=self.store.find(nama) or a
         _can2=canon_name(self.store.settings.get("canary_nama"))
         if a.get("wd_intent") or a.get("enabled") is False or a.get("stopped") or self.store.settings.get("fleet_stopped") or not self.store.settings.get("wd_auto") or not a.get("wd_armed",True) or not (a.get("cookie_token") and a.get("cookie_kd")) or not wallet_valid(info["wallet"]) or info["blocked"] or wd_amount(bal)!=amount or (self._circuit_aktif() and _can2!=nama) or (_can2 and _can2!=nama and float(self.store.settings.get("canary_until") or 0)>time.time()) or self.store.settings.get("canary_failed") and _can2==nama:
@@ -2153,13 +2479,23 @@ class Engine:
                   "created_at": time.time(), "balance_before": bal}
         a["wd_intent"], a["wd_armed"] = intent, False; a["wd_intent_at"]=time.time()
         if not self.store.save():  # intent WAJIB tersimpan SEBELUM POST
-            a["wd_intent"]=None; a["wd_armed"]=True
+            a["wd_intent"]=None; a["wd_armed"]=True; a["wd_intent_cleared_at"]=time.time()
             return {"status":"skip","message":f"[{nama}] WD dibatalkan: intent gagal disimpan (fail-closed)." }
+        # Gate tepat sebelum POST: reload STOP/fleet/canary terbaru.
+        self._reload_attempts(); _a2=self.store.find(nama) or a
+        _can3=canon_name(self.store.settings.get("canary_nama"))
+        if _a2.get("enabled") is False or _a2.get("stopped") or self.store.settings.get("fleet_stopped") or not self.store.settings.get("wd_auto") or (self._circuit_aktif() and _can3!=nama) or (_can3 and _can3!=nama and _finite(self.store.settings.get("canary_until"))>time.time()) or (self.store.settings.get("canary_failed") and _can3==nama):
+            a["wd_intent"]=None; a["wd_armed"]=True; a["wd_intent_cleared_at"]=time.time(); self.store.save()
+            return {"status":"skip","message":f"[{nama}] WD dibatalkan tepat sebelum POST (gate berubah, intent dibersihkan: POST belum dikirim)."}
         try:
             r = self.pr._post(a, "/api/wallet/withdraw", {
                 "amount": amount, "method": "usdt_bep20",
                 "wallet_address": info["wallet"], "key": intent["key"]},
                 referer="/wallet")
+        except DebitError:
+            # Debit gagal = POST terbukti belum dikirim: intent aman dibersihkan.
+            a["wd_intent"]=None; a["wd_armed"]=True; a["wd_intent_cleared_at"]=time.time(); self.store.save()
+            return {"status":"skip","message":f"[{nama}] WD ditahan attempt budget sebelum POST (intent dibersihkan)."}
         except Exception as e:
             a["wd_error_time"] = time.time()
             self.store.save()
@@ -2172,8 +2508,7 @@ class Engine:
             a["wd_intent"] = None; a["wd_intent_cleared_at"]=time.time()
             wid = r.get("withdrawalId") or ""
             try:
-                if self._debit_external(a,"wd_fetch_after"): self.pr.fetch_wallet(a)
-                else: a["balance"] = max(0.0, bal - amount)
+                self.pr.fetch_wallet(a)
             except Exception:
                 a["balance"] = max(0.0, bal - amount)
             if wd_amount(a.get("balance")) is None:
@@ -2235,7 +2570,7 @@ class Engine:
         with self.store.lock:
             pool = ensure_key_pool(self.store.settings)
             _row=next((r for r in pool if r["id"]==key_id),None)
-            if _row and int(_finite(_row.get("in_use")))>0: return "API key lagi dipakai session, hapus ditolak."
+            if _row and any(_finite(v)>time.time() for v in (_row.get("in_use_leases") or {}).values()): return "API key lagi dipakai session, hapus ditolak."
             _snap=(copy.deepcopy(pool),self.store.settings.get("steel_api_key"))
             sisa = [r for r in pool if r["id"] != key_id]
             self.store.settings["steel_api_keys"] = sisa
@@ -2257,9 +2592,9 @@ class Engine:
             _snap=copy.deepcopy(self.store.settings.get("steel_api_keys"))
             for r in ensure_key_pool(self.store.settings):
                 if r["id"] == key_id:
-                    if int(_finite(r.get("in_use")))>0: return "API key lagi dipakai session, reset ditolak."
+                    if any(_finite(v)>time.time() for v in (r.get("in_use_leases") or {}).values()): return "API key lagi dipakai session, reset ditolak."
                     r.update(status="sehat", cooldown_until=0, enabled=True,
-                             last_error="")
+                             last_error="", status_at=time.time(), enabled_at=time.time())
             ensure_key_pool(self.store.settings)
             if not self.store.save():
                 self.store.settings["steel_api_keys"]=_snap; return "State gagal disimpan, key tidak direset."
@@ -2302,48 +2637,80 @@ class Engine:
             ensure_key_pool(self.store.settings)
             self.store.save()
 
+    def _ambil_file_lock(self,path):
+        """O_EXCL lock + stale takeover terverifikasi: file yang
+        di-rename dicek inode/isi/mtime-nya masih basi; kalau ternyata
+        heartbeat pemilik hidup, file dikembalikan (link) dan
+        takeover batal. Return token atau ''."""
+        for _ in range(2):
+            try:
+                fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
+                token=uuid.uuid4().hex
+                os.write(fd,f"{os.getpid()} {int(time.time())} panel-steel {token}".encode()); os.close(fd)
+                return token
+            except FileExistsError:
+                try:
+                    st=os.stat(path)
+                    if time.time()-st.st_mtime<1200: return ""
+                    isi=open(path).read()
+                    stale=path+f".stale{os.getpid()}.{uuid.uuid4().hex[:6]}"
+                    os.rename(path,stale)  # atomik: satu penakeover menang
+                    st2=os.stat(stale)
+                    if st2.st_ino!=st.st_ino or open(stale).read()!=isi or time.time()-st2.st_mtime<1200:
+                        # Pemilik ternyata hidup/berubah: kembalikan.
+                        try: os.link(stale,path)
+                        except Exception: pass
+                        os.remove(stale); return ""
+                    os.remove(stale)
+                except Exception:
+                    return ""
+        return ""
     def _ambil_lock_akun(self, nama):
         folder = os.environ.get("PANEL_LOCK_DIR") or os.path.join(self.store.dir,"account-locks")
         try:
             os.makedirs(folder, exist_ok=True)
             try: os.chmod(folder,0o700)
             except Exception: pass
-            if os.stat(folder).st_uid!=os.getuid(): return ""  # folder bukan milik kita: fail-closed
-            _a=self.store.find(nama); _id="|".join(identity_keys(_a)) if _a else ""
-            path = os.path.join(folder, hashlib.sha256((nama.lower()+"|"+_id).encode()).hexdigest()[:24] + ".lock")
-            for _ in range(2):
-                try:
-                    fd=os.open(path, os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
-                    token=uuid.uuid4().hex
-                    os.write(fd,f"{os.getpid()} {int(time.time())} panel-steel {token}".encode()); os.close(fd)
-                    berhenti=threading.Event()
-                    def _hb():
-                        while not berhenti.wait(60):
-                            try:
-                                if token in open(path).read(): os.utime(path,None)
-                            except Exception: break
-                    threading.Thread(target=_hb,daemon=True).start()
-                    return (path,token,berhenti)
-                except FileExistsError:
-                    if time.time()-os.path.getmtime(path) < 1200: return ""
-                    # Heartbeat 60 detik: mtime >20 menit = pemilik mati/
-                    # namespace lain, takeover walau PID terlihat hidup.
-                    pass
-                    try:
-                        stale=path+f".stale{os.getpid()}.{uuid.uuid4().hex[:6]}"
-                        os.rename(path,stale); os.remove(stale)  # takeover atomik
-                    except Exception: return ""
-            return ""
+            if os.stat(folder).st_uid!=os.getuid(): return ""
+            _a=self.store.find(nama)
+            # Lock nama DAN identitas: ganti sessionid tidak membuka
+            # lock kedua untuk akun yang sama, identitas sama beda
+            # nama juga terkunci.
+            kunci=[canon_name(nama)]+identity_keys(_a or {})
+            paths=[os.path.join(folder,hashlib.sha256(k.encode()).hexdigest()[:24]+".lock") for k in dict.fromkeys(kunci)]
+            tokens=[]
+            for path in paths:
+                tok=self._ambil_file_lock(path)
+                if not tok:
+                    for _p,_t in zip(paths,tokens):
+                        try:
+                            if _t in open(_p).read(): os.remove(_p)
+                        except Exception: pass
+                    return ""
+                tokens.append(tok)
+            berhenti=threading.Event()
+            def _hb():
+                while not berhenti.wait(60):
+                    for _p,_t in zip(paths,tokens):
+                        try:
+                            if _t in open(_p).read(): os.utime(_p,None)
+                        except Exception: return
+            threading.Thread(target=_hb,daemon=True).start()
+            return (paths,tokens,berhenti)
         except Exception:
-            return ""  # fail-closed
+            return ""
     def _lepas_lock_akun(self, lock):
         if not lock: return
-        path,token=(lock[0],lock[1]) if isinstance(lock,tuple) else (lock,"")
         if isinstance(lock,tuple) and len(lock)>2: lock[2].set()
-        try:
-            if token and token not in open(path).read(): return
-            os.remove(path)
-        except Exception: pass
+        paths=lock[0] if isinstance(lock,tuple) else lock
+        tokens=lock[1] if isinstance(lock,tuple) else ""
+        if isinstance(paths,str): paths=[paths]
+        if isinstance(tokens,str): tokens=[tokens]
+        for path,token in zip(paths,tokens):
+            try:
+                if token and token not in open(path).read(): continue
+                os.remove(path)
+            except Exception: pass
     def _ambil_slot_steel(self,a,timeout=180):
         folder=os.path.join(self.store.dir,"steel_slots"); os.makedirs(folder,exist_ok=True)
         batas=time.time()+timeout
@@ -2351,10 +2718,8 @@ class Engine:
             if a.get("_stop_check") and not a["_stop_check"](): return None
             for i in range(paralel_setting(self.store.settings)):
                 path=os.path.join(folder,f"slot{i}.lock")
-                try:
-                    fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600)
-                    slot_tok=uuid.uuid4().hex
-                    os.write(fd,f"{os.getpid()} {int(time.time())} {slot_tok}".encode()); os.close(fd)
+                slot_tok=self._ambil_file_lock(path)
+                if slot_tok:
                     with self.lock: self.active_actions=getattr(self,"active_actions",0)+1
                     berhenti=threading.Event()
                     def _hb(pth=path,tok=slot_tok,ev=berhenti):
@@ -2365,12 +2730,6 @@ class Engine:
                             except Exception: break
                     threading.Thread(target=_hb,daemon=True).start()
                     return (path,slot_tok,berhenti)
-                except FileExistsError:
-                    try:
-                        if time.time()-os.path.getmtime(path)>1200:
-                            stale=path+f".stale{os.getpid()}.{uuid.uuid4().hex[:6]}"
-                            os.rename(path,stale); os.remove(stale)
-                    except Exception: pass
             time.sleep(0.05)
         return None
     def _lepas_slot_steel(self,slot):
@@ -2382,122 +2741,185 @@ class Engine:
             with open(path) as _f:
                 if token in _f.read(): os.remove(path)
         except Exception: pass
+    def _lepas_lease_key(self,row,lease):
+        if not lease: return
+        with self.store.lock:
+            if isinstance(row.get("in_use_leases"),dict): row["in_use_leases"].pop(lease,None)
+            row.setdefault("in_use_released",{})[lease]=time.time()
+            row["in_use"]=len(row.get("in_use_leases") or {})
+            self.store.save()
+    def _lepas_budget_reservasi(self,btok):
+        with self.store.lock:
+            self.store.settings.get("steel_budget_reserved",{}).pop(btok,None)
+            self.store.settings.setdefault("steel_budget_released",{})[btok]=time.time()
+            self.store.save()
     def _steel_rotasi(self, a, action, fn):
-        """Jalankan fn(api_key). Kalau buat session Steel gagal karena
-        kredit habis/insufficient/rate-limit/key invalid (aksi IG belum
-        terjadi), tandai key itu lalu otomatis coba key berikutnya di
-        stok, sampai habis stoknya."""
-        self._ensure_runtime(); dicoba = set()
+        """Jalankan fn(api_key). Rotasi key HANYA kalau create session
+        terbukti gagal tanpa session (402/401/429 create): session
+        yang sudah terbuat / release_unknown / 403 tidak dirotasi
+        (canary tepat 1 session, orphan tidak dobel). Maks
+        STEEL_ROTASI_MAX key, deadline + plafon biaya per panggilan."""
+        self._ensure_runtime(); dicoba=set()
+        _mulai=time.time(); _biaya=0.0
         while True:
+            if len(dicoba)>=STEEL_ROTASI_MAX or time.time()-_mulai>STEEL_ROTASI_DEADLINE or _biaya>=STEEL_CALL_BUDGET_USD:
+                return {"status":"macet","profile_id":"",
+                        "user_agent":account_user_agent(a,self.store.settings),
+                        "info":"rotasi Steel mencapai batas maksimum key/deadline/budget per panggilan"}
+            lease=uuid.uuid4().hex[:16]
             with self.store.lock:
-                row = pick_key(self.store.settings, exclude=dicoba)
-                if row: row["in_use"]=int(row.get("in_use") or 0)+1
+                row=pick_key(self.store.settings, exclude=dicoba)
+                if row:
+                    row.setdefault("in_use_leases",{})[lease]=time.time()+KEY_LEASE_TTL
+                    row["in_use"]=len(row["in_use_leases"])
+                    if not self.store.save():
+                        row["in_use_leases"].pop(lease,None); row=None
             if not row:
                 return {"status": "macet", "profile_id": "",
+                        "user_agent":account_user_agent(a,self.store.settings),
                         "info": "Semua API key Steel di stok habis/cooldown. "
                                 "Tambah key baru di Setting > Stok API Key Steel."}
             dicoba.add(row["id"])
-            # Legacy tanpa ikatan key tidak diasumsikan milik key mana pun.
+            # Legacy terikat key dimigrasi; legacy tanpa ikatan tidak dipakai.
             if a.get("steel_profile_id") and a.get("steel_profile_key_id") and not (a.get("steel_profiles") or {}).get(a["steel_profile_key_id"]):
                 a.setdefault("steel_profiles",{})[a["steel_profile_key_id"]]=a["steel_profile_id"]
             a["_steel_key_id"]=row["id"]
-            # Session tambahan rotasi key = attempt baru.
-            if dicoba and len(dicoba)>1:
+            def _batal(info):
+                self._lepas_lease_key(row,lease); a.pop("_steel_key_id",None)
+                return {"status":"macet","info":info,"profile_id":"",
+                        "user_agent":account_user_agent(a,self.store.settings)}
+            # Profile uniqueness SEBELUM session: profile akun ini
+            # tidak boleh diklaim akun lain (key mana pun/legacy).
+            _mine=_profile_ids(a)
+            _dup_awal=next((x for x in self.store.accounts if x is not a and _mine & _profile_ids(x)),None)
+            if _dup_awal is not None:
+                h=_batal(f"karantina: profile Steel sama dengan akun {_dup_awal['nama']}, session tidak dibuat")
+                h["quarantine"]="profile_mismatch"; return h
+            # Bukti egress wajib: IP+negara dari tes proxy snapshot+salt ini.
+            _proof=a.get("_egress_proof") if isinstance(a.get("_egress_proof"),dict) else {}
+            _snap=a.get("_proxy_snapshot") if isinstance(a.get("_proxy_snapshot"),dict) else self.store.settings
+            if not (valid_ip(_proof.get("ip")) and len(str(_proof.get("country") or ""))==2
+                    and int(_finite(_proof.get("salt")))==int(a.get("_proxy_salt_snapshot",a.get("proxy_salt") or 0))
+                    and _proof.get("host")==_proxy_host_port(_snap)[0]
+                    and int(_finite(_proof.get("port")))==_proxy_host_port(_snap)[1]
+                    and _proof.get("user")==_clean(_snap.get("proxy_user"))
+                    and time.time()-_finite(_proof.get("time"))<900):
+                return _batal("bukti egress proxy (IP/negara snapshot) tidak ada/basi, session tidak dibuat")
+            _lain_ip=next((x for x in self.store.accounts if x["nama"]!=a["nama"] and proxy_ip_cache(x)==_proof["ip"]),None)
+            if _lain_ip is not None:
+                return _batal(f"IP egress sama dengan akun {_lain_ip['nama']}, session ditahan")
+            if len(dicoba)>1:
                 if self._reserve_attempt(a,bypass_jeda=True) is None:
-                    with self.store.lock: row["in_use"]=max(0,int(row.get("in_use") or 1)-1)
-                    a.pop("_steel_key_id",None)
-                    return {"status":"macet","info":"attempt budget penuh sebelum rotasi key","profile_id":""}
-            # Semaphore global lintas proses: slot file O_EXCL maks 3.
+                    return _batal("attempt budget penuh sebelum rotasi key")
             slot=self._ambil_slot_steel(a)
             if not slot:
-                with self.store.lock: row["in_use"]=max(0,int(row.get("in_use") or 1)-1)
-                a.pop("_steel_key_id",None)
-                return {"status":"macet","info":"semaphore Steel penuh/dihentikan sebelum session","profile_id":""}
-            # Budget reservasi per session (anti overshoot paralel).
+                return _batal("semaphore Steel penuh/dihentikan sebelum session")
             btok=uuid.uuid4().hex[:12]
-            with self.store.lock:
-                # Reservasi maksimum wajar 1 session (browser+proxy+captcha),
-                # bukan 0.03 yang under-estimate.
-                self.store.settings.setdefault("steel_budget_reserved",{})[btok]={"amount":0.15,"time":time.time()}
-                _bok=self.store.save()
-            if not _bok:
-                with self.store.lock:
-                    self.store.settings.get("steel_budget_reserved",{}).pop(btok,None)
-                    row["in_use"]=max(0,int(row.get("in_use") or 1)-1)
-                self._lepas_slot_steel(slot); a.pop("_steel_key_id",None)
-                return {"status":"macet","info":"reservasi budget gagal disimpan (fail-closed)","profile_id":""}
-            if biaya_summary(self.store).get("budget_stop"):
-                with self.store.lock:
-                    self.store.settings.get("steel_budget_reserved",{}).pop(btok,None); self.store.save()
-                self._lepas_slot_steel(slot)
-                with self.store.lock: row["in_use"]=max(0,int(row.get("in_use") or 1)-1)
-                a.pop("_steel_key_id",None)
-                return {"status":"macet","info":"budget Steel habis sebelum session","profile_id":""}
-            if not self._canary_consume(a):
-                with self.store.lock:
-                    self.store.settings.get("steel_budget_reserved",{}).pop(btok,None); self.store.save()
-                self._lepas_slot_steel(slot)
-                with self.store.lock: row["in_use"]=max(0,int(row.get("in_use") or 1)-1)
-                a.pop("_steel_key_id",None)
-                return {"status":"macet","info":"canary sudah 1 session","profile_id":""}
-            if a.get("_stop_check") and not a["_stop_check"]():
-                with self.store.lock:
-                    self.store.settings.get("steel_budget_reserved",{}).pop(btok,None)
-                    row["in_use"]=max(0,int(row.get("in_use") or 1)-1); self.store.save()
-                self._lepas_slot_steel(slot); a.pop("_steel_key_id",None)
-                return {"status":"macet","info":"dihentikan sebelum buat session Steel","profile_id":""}
             try:
-                hasil = fn(row["key"]); hasil["user_agent"]=account_user_agent(a,self.store.settings)
+                with self.store.lock:
+                    self.store.settings.setdefault("steel_budget_reserved",{})[btok]={"amount":0.15,"time":time.time()}
+                    _bok=self.store.save()
+                if not _bok:
+                    return _batal("reservasi budget gagal disimpan (fail-closed)")
+                if biaya_summary(self.store).get("budget_stop"):
+                    return _batal("budget Steel habis sebelum session")
+                if not self._canary_consume(a):
+                    return _batal("canary sudah 1 session")
+                # Gate tepat sebelum buat session.
+                if a.get("_stop_check") and not a["_stop_check"]():
+                    return _batal("dihentikan sebelum buat session Steel")
+                try:
+                    hasil=fn(row["key"])
+                    if not isinstance(hasil,dict): hasil={"status":"macet","info":"hasil Steel bukan objek"}
+                except Exception as e:
+                    hasil={"status":"macet","info":f"exception Steel {type(e).__name__}",
+                           "release_unknown":True,"clicked":bool(a.get("_click_attempted"))}
+                hasil["user_agent"]=account_user_agent(a,self.store.settings)
+                _biaya+=_finite(hasil.get("cost_usd"))
+                # 403/profile/UA mismatch = karantina, bukan rotasi/retry.
+                # Info 403 saat create gagal juga karantina walau field
+                # status hilang (fail-closed, tidak rotasi key).
+                if int(_finite(hasil.get("steel_http_status")))==403 or int(_finite(hasil.get("release_http_status")))==403 or (
+                        hasil.get("steel_create_failed") and re.search(
+                            r"\b403\b|forbidden",str(hasil.get("info") or ""),re.I)):
+                    hasil["quarantine"]="steel_403"
+                if hasil.get("profile_mismatch") or hasil.get("profile_missing"):
+                    hasil["quarantine"]="profile_mismatch"
+                if hasil.get("ua_match") is False and hasil.get("session_id"):
+                    hasil["quarantine"]=hasil.get("quarantine") or "ua_mismatch"
+                if hasil.get("release_unknown"):
+                    hasil["quarantine"]=hasil.get("quarantine") or "release_unknown"
+                _pid=str(hasil.get("profile_id") or "")
+                _expected=(a.get("steel_profiles") or {}).get(row["id"]) or (
+                    a.get("steel_profile_id") if a.get("steel_profile_key_id")==row["id"] else "")
+                _dup_profile=bool(_pid) and any(x is not a and _pid in _profile_ids(x) for x in self.store.accounts)
+                if _dup_profile or (_expected and _pid and _pid!=_expected):
+                    hasil["quarantine"]="profile_mismatch"
+                    self.store.log(f"[{a['nama']}] profile Steel returned milik akun lain/beda dari yang diminta, ditolak+karantina.","error",account=a["nama"])
+                    _pid=""
+                if _pid and not hasil.get("quarantine") and not hasil.get("steel_create_failed") and re.fullmatch(r"[A-Za-z0-9_-]{4,80}",_pid):
+                    a.setdefault("steel_profiles",{})[row["id"]]=_pid
+                    a["steel_profile_id"]=_pid; a["steel_profile_key_id"]=row["id"]
+                    a.setdefault("ua_profiles",{}).setdefault(row["id"],hasil.get("user_agent") or account_user_agent(a,self.store.settings))
+                try:
+                    self._record_usage(row, a, hasil, action)
+                except Exception:
+                    pass  # usage gagal tidak boleh bocorkan reservasi (finally)
+                kind=hasil.get("key_error") or (
+                    classify_key_error(hasil.get("info"))
+                    if hasil.get("steel_create_failed") else "")
+                # Rotasi hanya create gagal terbukti tanpa session/orphan/403.
+                _boleh_rotasi=bool(kind and hasil.get("steel_create_failed")
+                    and not hasil.get("session_id") and not hasil.get("release_unknown")
+                    and not hasil.get("quarantine") and not hasil.get("clicked"))
+                if kind:
+                    mark_key_error(self.store.settings, row["id"], kind, hasil.get("info") or "")
+                    self.store.save()
+                if not _boleh_rotasi:
+                    return hasil
+                sisa=sum(1 for k in public_keys(self.store.settings)
+                         if k["enabled"] and k["status"]=="sehat")
+                self.store.log(
+                    f"API key Steel {row.get('label') or ''} {mask_key(row['key'])} "
+                    f"{'HABIS' if kind!='cooldown' else 'rate-limit, cooldown 15 menit'}; "
+                    f"rotasi ke key berikutnya (stok sehat tersisa {sisa}).","biaya")
             finally:
                 self._lepas_slot_steel(slot)
-                with self.store.lock:
-                    # Reservasi budget dilepas SESUDAH usage tercatat (di bawah).
-                    row["in_use"]=max(0,int(row.get("in_use") or 1)-1); self.store.save()
+                self._lepas_budget_reservasi(btok)
+                self._lepas_lease_key(row,lease)
                 a.pop("_steel_key_id",None)
-            _pid=str(hasil.get("profile_id") or "")
-            _dup_profile=bool(_pid) and any(x is not a and (x.get("steel_profiles") or {}).get(row["id"])==_pid for x in self.store.accounts)
-            if _dup_profile:
-                self.store.log(f"[{a['nama']}] profile Steel sama dengan akun lain di key sama, tidak disimpan (fork ditolak).","error",account=a["nama"])
-            if _pid and not _dup_profile and not hasil.get("release_unknown") and not hasil.get("steel_create_failed") and re.fullmatch(r"[A-Za-z0-9_-]{4,80}",_pid) and hasil.get("ua_match") is not False:
-                a.setdefault("steel_profiles",{})[row["id"]]=_pid
-                a["steel_profile_id"]=_pid; a["steel_profile_key_id"]=row["id"]
-                a.setdefault("ua_profiles",{}).setdefault(row["id"],hasil.get("user_agent") or account_user_agent(a,self.store.settings))
-            self._record_usage(row, a, hasil, action)
-            with self.store.lock:
-                self.store.settings.get("steel_budget_reserved",{}).pop(btok,None); self.store.save()
-            kind = hasil.get("key_error") or (
-                classify_key_error(hasil.get("info"))
-                if hasil.get("steel_create_failed") else "")
-            if not kind:
-                return hasil
-            mark_key_error(self.store.settings, row["id"], kind,
-                           hasil.get("info") or "")
-            self.store.save()
-            sisa = sum(1 for k in public_keys(self.store.settings)
-                       if k["enabled"] and k["status"] == "sehat")
-            self.store.log(
-                f"API key Steel {row.get('label') or ''} {mask_key(row['key'])} "
-                f"{'HABIS' if kind != 'cooldown' else 'rate-limit, cooldown 15 menit'}; "
-                f"rotasi ke key berikutnya (stok sehat tersisa {sisa}).", "biaya")
 
     def _jalankan_steel(self, a, action, fn, proxy_sudah_dites=False, stop=None, gen=None, attempt_token=None, stagger=False):
-        """Tes proxy -> session Steel. Kalau di dalam session proxy
-        failed (halaman chrome-error/ERR_PROXY sebelum aksi IG),
-        ganti IP (salt baru), tes proxy lagi, lalu ulangi aksi yang
-        sama maks 3 session. Proxy tidak lolos tes = session TIDAK
-        dibuat, hasil macet proxy_failed."""
-        hasil = None
+        """Tes proxy -> session Steel. Retry ganti IP maks 1x, hanya
+        proxy_failed/blank tanpa klik, bukan canary/probe/karantina/
+        release_unknown (session orphan tidak didobel). Snapshot
+        proxy immutable: snapshot tugas yang sudah ada tidak ditimpa
+        settings live; proxy berubah di tengah tugas = batal
+        (password lama tidak dikirim ke host/port/user baru)."""
+        hasil=None
         if biaya_summary(self.store).get("budget_stop"):
             return {"status":"macet","info":"budget/sisa kredit Steel habis, session ditahan","profile_id":""}
-        a["_proxy_salt_snapshot"]=int(a.get("proxy_salt") or 0)
-        # Snapshot proxy utuh (host/user/pass/salt) + UA pin saat tugas mulai.
-        a["_proxy_snapshot"]={k:self.store.settings.get(k) for k in ("proxy_on","proxy_host","proxy_port","proxy_user","proxy_pass")}
+        with self.store.lock:
+            if not isinstance(a.get("_proxy_snapshot"),dict):
+                a["_proxy_snapshot"]={k:self.store.settings.get(k) for k in ("proxy_on","proxy_host","proxy_port","proxy_user","proxy_pass")}
+                a["_proxy_salt_snapshot"]=int(a.get("proxy_salt") or 0)
+            _snap=a["_proxy_snapshot"]
+            _live={k:self.store.settings.get(k) for k in ("proxy_host","proxy_port","proxy_user")}
+            if (_proxy_host_port(_snap)!=_proxy_host_port(_live)
+                    or _clean(_snap.get("proxy_user"))!=_clean(_live.get("proxy_user"))):
+                a.pop("_proxy_snapshot",None); a.pop("_proxy_salt_snapshot",None)
+                self._release_canary_reservation(a)
+                return {"status":"macet","profile_id":"","proxy_failed":True,
+                        "info":"proxy host/port/user berubah di tengah tugas, session dibatalkan (password lama tidak dikirim ke tujuan baru)"}
         a["_ua_snapshot"]=account_user_agent(a,self.store.settings)
         a.pop("_click_attempted",None)
         if not a.get("user_agent"): a["user_agent"]=a["_ua_snapshot"]
         a["_stop_check"]=lambda: self._alive(a["nama"],stop,gen) and self._gate(a["nama"])
+        _mulai=time.time()
         try:
          for percobaan in range(2):
+            if time.time()-_mulai>STEEL_ROTASI_DEADLINE:
+                return {"status":"macet","info":"deadline total Steel per panggilan habis","profile_id":""}
             if not a["_stop_check"]():
                 self._release_canary_reservation(a)
                 return {"status":"macet","info":"dihentikan circuit/stop sebelum session","profile_id":"","user_agent":a["_ua_snapshot"]}
@@ -2512,55 +2934,60 @@ class Engine:
             if percobaan>0 or attempt_token is None:
                 tok=self._reserve_attempt(a,bypass_jeda=True)
                 if tok is None:
-                    if percobaan==0 and attempt_token is not None: pass
                     return {"status":"macet","info":"attempt budget penuh sebelum session Steel","profile_id":"","user_agent":a["_ua_snapshot"]}
             else: tok=attempt_token
             a["_attempt_token"]=tok
-            if not (proxy_sudah_dites and percobaan == 0):
-                ok, _ip, info = self.test_proxy(a)
+            if percobaan>0 or attempt_token is None: a["_debit_count"]=0
+            if not (proxy_sudah_dites and percobaan==0 and a.get("_egress_proof")):
+                ok,_ip,info=self.test_proxy(a)
                 if not ok:
                     self._release_canary_reservation(a)
-                    return {"status": "macet", "profile_id": "",
-                            "proxy_failed": True,
-                            "info": f"proxy gagal sebelum session: {info}"}
-            hasil = self._steel_rotasi(a, action, fn)
-            if not hasil.get("session_id") and (hasil.get("steel_create_failed") or "budget" in str(hasil.get("info") or "") or "semaphore" in str(hasil.get("info") or "") or "dihentikan" in str(hasil.get("info") or "")):
-                self._release_canary_reservation(a)  # session tidak dibuat: canary tidak habis
-            retryable = (hasil.get("proxy_failed") or hasil.get("status")=="blank_render") and not hasil.get("clicked") and not hasil.get("uncertain") and not a.get("feedback_probe")  # probe tepat 1 session
+                    return {"status":"macet","profile_id":"","proxy_failed":True,
+                            "info":f"proxy gagal sebelum session: {info}"}
+            hasil=self._steel_rotasi(a,action,fn)
+            if not hasil.get("session_id") and not hasil.get("release_unknown") and (hasil.get("steel_create_failed") or "budget" in str(hasil.get("info") or "") or "semaphore" in str(hasil.get("info") or "") or "dihentikan" in str(hasil.get("info") or "") or "bukti egress" in str(hasil.get("info") or "") or "IP egress sama" in str(hasil.get("info") or "")):
+                self._release_canary_reservation(a)
+            retryable=((hasil.get("proxy_failed") or hasil.get("status")=="blank_render")
+                and not hasil.get("clicked") and not hasil.get("uncertain")
+                and not hasil.get("release_unknown") and not hasil.get("quarantine")
+                and not a.get("feedback_probe") and not self._is_canary(a))
             if not retryable:
                 return hasil
-            if percobaan < 1:
+            if percobaan<1:
                 now=time.time(); rot=[t for t in a.get("proxy_rotations") or [] if now-t<86400]
                 if len(rot)>=3: return hasil
                 rot.append(now); a["proxy_rotations"]=rot
                 self._bump_proxy_salt(a); a["_proxy_salt_snapshot"]=int(a.get("proxy_salt") or 0)
+                a.pop("_egress_proof",None)
                 self.store.save()
                 self.store.log(
                     f"[{a['nama']}] proxy failed di session Steel "
-                    f"({str(hasil.get('info') or '')[:100]}), ganti IP "
-                    "lalu ulangi.", "error",
-                    steel_session_id=hasil.get("session_id") or "",
-                    account=a["nama"])
+                    f"({str(hasil.get('info') or '')[:100]}), ganti IP lalu ulangi.",
+                    "error",steel_session_id=hasil.get("session_id") or "",account=a["nama"])
          if hasil is not None: hasil["user_agent"]=a.get("_ua_snapshot")
          return hasil
+        except Exception as e:
+            self._release_canary_reservation(a)
+            return {"status":"macet","info":f"exception jalankan Steel {type(e).__name__}","profile_id":"","release_unknown":True,"quarantine":"release_unknown"}
         finally:
-            a.pop("_ua_snapshot",None); a.pop("_stop_check",None); a.pop("_attempt_token",None); a.pop("_proxy_salt_snapshot",None); a.pop("_proxy_snapshot",None); a.pop("_canary_active",None); a.pop("_canary_reserved_token",None)
+            a.pop("_ua_snapshot",None); a.pop("_stop_check",None); a.pop("_attempt_token",None); a.pop("_proxy_salt_snapshot",None); a.pop("_proxy_snapshot",None); a.pop("_canary_active",None); a.pop("_canary_reserved_token",None); a.pop("_egress_proof",None); a.pop("_debit_count",None)
 
     def _catat_incident(self, a, hasil):
-        if hasil not in ("suspend", "feedback", "rate_limit", "please_wait"):
+        if hasil not in ("suspend","feedback","rate_limit","please_wait",
+                         "steel_403","profile_mismatch","ua_mismatch","release_unknown"):
             return
         now = time.time()
         with self.store.lock:
             if any(i.get("account")==a["nama"] and i.get("kind")==hasil and now-float(i.get("time") or 0)<60 for i in self.store.incidents if isinstance(i,dict)):
                 if self.store.settings.get("canary_nama")==a["nama"]:
-                    self.store.settings["canary_failed"]=True; self.store.save()
+                    self.store.settings["canary_failed"]=True; self.store.settings["canary_updated_at"]=time.time(); self.store.save()
                 return  # incident dobel tidak dihitung, canary_failed tetap
             self.store.incidents.append(
                 {"time": int(now), "kind": hasil, "account": a["nama"]})
             self.store.incidents = [i for i in self.store.incidents
                                     if now - i["time"] < 86400]
             if self.store.settings.get("canary_nama")==a["nama"]:
-                self.store.settings["canary_failed"]=True
+                self.store.settings["canary_failed"]=True; self.store.settings["canary_updated_at"]=time.time()
             cluster = [i for i in self.store.incidents if now - i["time"] < 3600]
             if len({i.get("account") for i in cluster}) >= 3:
                 self.store.settings["circuit_until"]=now+CIRCUIT_REST
@@ -2603,6 +3030,12 @@ class Engine:
                            f"{str(info)[:120]}",
                            steel_session_id=steel_session_id,
                            account=a["nama"])
+        elif hasil in ("steel_403","profile_mismatch","ua_mismatch","release_unknown"):
+            a["rest_until"]=now+QUARANTINE_REST
+            a["rest_info"]=f"karantina {hasil}: cek manual, tidak claim ulang otomatis"
+            a["feedback_probe"]=False
+            self.store.log(f"[{a['nama']}] KARANTINA {hasil} 24 jam, incident tercatat, tidak claim ulang. {str(info)[:120]}",
+                           steel_session_id=steel_session_id,account=a["nama"])
         elif hasil in ("blank_render","uncertain"):
             a["rest_until"]=now+3600; a["rest_info"]=hasil
             self.store.log(f"[{a['nama']}] {hasil.upper()}, istirahat 1 jam, tidak retry klik.",steel_session_id=steel_session_id,account=a["nama"])
@@ -2629,7 +3062,8 @@ class Engine:
                         break
                     if not self._recheck_suspend(a, stop, gen): break
                     manual=False
-                if ((a.get("feedback_until") or 0) > now or a.get("feedback_count")) and not a.get("feedback_probe"):
+                _sanitize_probe(a,now)
+                if (a.get("feedback_until") or 0) > now or (a.get("feedback_count") and not a.get("feedback_probe")):
                     if not manual or (a.get("feedback_until") or 0) > now:
                         self._set_status(nama, "FEEDBACK", a.get("feedback_info") or "manual recheck sesudah cooldown")
                         break
@@ -2692,8 +3126,9 @@ class Engine:
             hasil = self._jalankan_steel(a, "health", lambda k:
                 steel_browser.health_check(k, a, self.store.settings), stop=stop, gen=gen, stagger=True)
         finally: self._lepas_lock_akun(lock)
-        if hasil.get("profile_id"):
-            a["steel_profile_id"] = hasil["profile_id"]
+        if hasil.get("quarantine"):
+            self._parkir(a,hasil["quarantine"],hasil.get("info") or "",hasil.get("session_id") or "")
+            return False
         if hasil["status"] == "ok" and hasil.get("login_verified") is False:
             hasil={"status":"macet","info":"health tanpa verifikasi login kuat, parkir dipertahankan","session_id":hasil.get("session_id") or ""}
         if hasil["status"] == "ok":
@@ -2747,18 +3182,21 @@ class Engine:
             if not self.store._valid_state(data): return
             ds=data.get("settings") or {}; s=self.store.settings
             for k in ("circuit_until",): s[k]=max(_finite(s.get(k)),_finite(ds.get(k)))
-            # Canary: hanya versi until lebih baru yang mengganti identitas.
-            if _finite(ds.get("canary_until"))>_finite(s.get("canary_until")):
-                s["canary_nama"]=canon_name(ds.get("canary_nama")); s["canary_until"]=_finite(ds.get("canary_until"))
-                s["canary_attempts"]=int(_finite(ds.get("canary_attempts"))); s["canary_failed"]=bool(ds.get("canary_failed"))
-            elif canon_name(ds.get("canary_nama"))==canon_name(s.get("canary_nama")):
-                s["canary_attempts"]=max(int(_finite(s.get("canary_attempts"))),int(_finite(ds.get("canary_attempts"))))
-                s["canary_failed"]=bool(s.get("canary_failed") or ds.get("canary_failed"))
-            # Reserved/released berbasis timestamp, bukan OR (release tidak hidup lagi).
-            _res=max(_finite(s.get("canary_reserved_at")),_finite(ds.get("canary_reserved_at")))
-            _rel=max(_finite(s.get("canary_released_at")),_finite(ds.get("canary_released_at")))
-            s["canary_reserved_at"],s["canary_released_at"]=_res,_rel
-            s["canary_reserved"]=bool(_res>_rel and (s.get("canary_reserved") or ds.get("canary_reserved")))
+            # Canary CAS canary_updated_at: canary baru tidak warisi
+            # attempts/failed lama, decrement/release efektif.
+            if _finite(ds.get("canary_updated_at"))>_finite(s.get("canary_updated_at")):
+                for k in ("canary_nama","canary_until","canary_attempts","canary_failed","canary_reserved","canary_reserved_at","canary_released_at","canary_updated_at"):
+                    s[k]=copy.deepcopy(ds.get(k))
+            elif _finite(ds.get("canary_updated_at"))==_finite(s.get("canary_updated_at")):
+                if _finite(ds.get("canary_until"))>_finite(s.get("canary_until")):
+                    s["canary_nama"]=canon_name(ds.get("canary_nama")); s["canary_until"]=_finite(ds.get("canary_until"))
+                elif canon_name(ds.get("canary_nama"))==canon_name(s.get("canary_nama")):
+                    s["canary_attempts"]=max(int(_finite(s.get("canary_attempts"))),int(_finite(ds.get("canary_attempts"))))
+                    s["canary_failed"]=bool(s.get("canary_failed") or ds.get("canary_failed"))
+                _res=max(_finite(s.get("canary_reserved_at")),_finite(ds.get("canary_reserved_at")))
+                _rel=max(_finite(s.get("canary_released_at")),_finite(ds.get("canary_released_at")))
+                s["canary_reserved_at"],s["canary_released_at"]=_res,_rel
+                s["canary_reserved"]=bool(_res>_rel and (s.get("canary_reserved") or ds.get("canary_reserved")))
             _fs=max(_finite(s.get("fleet_stopped_at")),_finite(ds.get("fleet_stopped_at")))
             _ft=max(_finite(s.get("fleet_started_at")),_finite(ds.get("fleet_started_at")))
             s["fleet_stopped_at"],s["fleet_started_at"]=_fs,_ft
@@ -2797,8 +3235,8 @@ class Engine:
             if canary and float(self.store.settings.get("canary_until") or 0)>now:
                 if canary!=canon_name(a["nama"]) or self.store.settings.get("canary_failed"): return None
                 if int(self.store.settings.get("canary_attempts") or 0)>=1: return None
-                if self.store.settings.get("canary_reserved") and now-_finite(self.store.settings.get("canary_reserved_at"))<600: return None
-                self.store.settings["canary_reserved"]=True; self.store.settings["canary_reserved_at"]=now; a["_canary_reserved_token"]=True
+                if self.store.settings.get("canary_reserved") and now-_finite(self.store.settings.get("canary_reserved_at"))<CANARY_RESERVE_TTL: return None
+                self.store.settings["canary_reserved"]=True; self.store.settings["canary_reserved_at"]=now; self.store.settings["canary_updated_at"]=now; a["_canary_reserved_token"]=True
             elif self._circuit_aktif(now):
                 return None
             token=now
@@ -2810,7 +3248,7 @@ class Engine:
                 if token in (a.get("attempt_history") or []): a["attempt_history"].remove(token)
                 if token in (a.get("history") or []): a["history"].remove(token)
                 if a.get("_canary_reserved_token"):
-                    self.store.settings["canary_reserved"]=False; a.pop("_canary_reserved_token",None)
+                    a.pop("_canary_reserved_token",None)  # settings rollback snapshot
                 return None
             return token
         except Exception:
@@ -2822,8 +3260,10 @@ class Engine:
             self._reload_attempts(); a=self.store.find(a["nama"]) or a
             for k in ("attempt_history","history"):
                 if token in (a.get(k) or []): a[k].remove(token)
+            # Tombstone release: merge union proses lain tidak menghidupkan lagi.
+            a["attempt_released"]=sorted(set((a.get("attempt_released") or [])+[token]))[-1000:]
             if canon_name(self.store.settings.get("canary_nama"))==canon_name(a["nama"]) and int(self.store.settings.get("canary_attempts") or 0)<1:
-                self.store.settings["canary_reserved"]=False; self.store.settings["canary_released_at"]=time.time(); a.pop("_canary_reserved_token",None)
+                self.store.settings["canary_reserved"]=False; self.store.settings["canary_released_at"]=time.time(); self.store.settings["canary_updated_at"]=time.time(); a.pop("_canary_reserved_token",None)
             self.store.save()
     def _prune_queue(self,a):
         now=time.time()
@@ -2856,6 +3296,14 @@ class Engine:
         import steel_browser
         nama=a["nama"]
         p=valid_pending(a.get("pending_task")); a["pending_task"]=p
+        if p and time.time()-p["claimed_at"]>PENDING_TERMINAL:
+            # Jalan keluar terminal: tugas lama diblokir, pending
+            # dibersihkan, tidak klik/claim ulang tugas itu.
+            a.setdefault("blocked_tasks",{})[str(p["id"])]=time.time()+7*86400
+            a["pending_task"]=None; a["rest_until"]=time.time()+3600
+            a["rest_info"]="pending >7 hari diselesaikan terminal, tugas diblokir"
+            self.store.save(); self.store.log(f"[{nama}] pending tugas {p['id']} >7 hari, terminal diblokir.","error",account=nama)
+            return True
         # action_started = klik mungkin sudah terjadi: JANGAN klik ulang,
         # hanya api-check (sama uncertain).
         if p and p["state"] in ("api_check","uncertain","action_started"):
@@ -2871,7 +3319,8 @@ class Engine:
                 a["pending_task"]=None
                 if p["state"]!="api_check": a["rest_until"]=time.time()+3600; a["rest_info"]="uncertain/action_started, tidak klik ulang"
             self.store.save(); return True
-        resume=p if p and p["state"]=="claimed" and time.time()-p["claimed_at"]<=PENDING_TTL else None
+        resume=p if p and p["state"] in ("claiming","claimed") and time.time()-p["claimed_at"]<=PENDING_TTL else None
+        resume_confirmed=bool(resume and resume.get("claim_confirmed"))
         if p and not resume:
             ok=self._api_check(a,p["id"],{},stop,gen)
             a["pending_task"]=None if ok else p
@@ -2881,7 +3330,9 @@ class Engine:
         a["_attempt_token"]=token
         if token is None:
             self._set_status(nama,"attempt budget","cap/jeda/fleet/per-akun penuh"); return False
-        a["_proxy_snapshot"]={k:self.store.settings.get(k) for k in ("proxy_on","proxy_host","proxy_port","proxy_user","proxy_pass")}
+        a["_debit_count"]=0
+        with self.store.lock:
+            a["_proxy_snapshot"]={k:self.store.settings.get(k) for k in ("proxy_on","proxy_host","proxy_port","proxy_user","proxy_pass")}
         a["_proxy_salt_snapshot"]=int(a.get("proxy_salt") or 0)
         ok, _ip, info = self.test_proxy(a)
         if not ok:
@@ -2898,23 +3349,15 @@ class Engine:
                 "error", account=nama)
             return True
         try:
-            if not self._debit_external(a,"fetch_tasks"):
-                self._release_canary_reservation(a); a.pop("_proxy_snapshot",None); return False
             if not a.get("account_id"):
-                if not self._debit_external(a,"fetch_profile"):
-                    self._release_canary_reservation(a); a.pop("_proxy_snapshot",None); return False
-                self.pr.fetch_profile(a)
+                self.pr.fetch_profile(a)  # debit per request di PrClient
                 if not self.store.save(): raise Exception("state gagal disimpan")
             if resume:
-                # Resume claimed wajib verifikasi tugas masih ada/terclaim
-                # di daftar pr.social, bukan langsung klik.
-                _cek=self.pr.fetch_tasks(a,set())
-                _row=next((t for t in _cek if str(t["row"].get("id"))==str(resume["id"])),None)
-                _tgt=(parse_like_target(_row["row"]) if _row and _row["action"]=="like" else follow_target(_row["row"]) if _row else "")
-                if not _row or _row["action"]!=resume["action"] or _tgt!=resume["target"]:
-                    a["pending_task"]["state"]="uncertain"; a["rest_until"]=time.time()+3600
-                    a["rest_info"]="resume claimed tidak terverifikasi, pending uncertain"
-                    self.store.save(); self._release_canary_reservation(a); a.pop("_proxy_snapshot",None); return True
+                # Bukti claim = claim_confirmed dari POST start ok.
+                # Fetch daftar tugas (subset) BUKAN bukti claim dan
+                # ketiadaannya bukan uncertain: tidak dipakai.
+                # Belum terkonfirmasi -> POST start ulang di bawah
+                # untuk bukti server, crash sebelum POST tidak klik.
                 tugas_list=[{"row":{"id":resume["id"]},"action":resume["action"]}]
             else:
                 tugas_list=self.pr.fetch_tasks(a, self._terlarang(a))
@@ -2934,7 +3377,7 @@ class Engine:
                     continue
                 self.inflight[tid] = nama
             try:
-                if resume:
+                if resume_confirmed:
                     r={}
                 else:
                     if not self._alive(nama,stop,gen) or not self._gate(nama): a.pop("_proxy_snapshot",None); return True
@@ -2942,27 +3385,34 @@ class Engine:
                         a.pop("_proxy_snapshot",None); return True
                     if not self._alive(nama,stop,gen) or not self._gate(nama):
                         a.pop("_proxy_snapshot",None); return True
-                    if not self._debit_external(a,"claim"):
-                        a.pop("_proxy_snapshot",None); return False
-                    a["pending_task"]={"id":tid,"action":tugas["action"],"target":target,"claimed_at":time.time(),"state":"claimed"}
+                    a["pending_task"]={"id":tid,"action":tugas["action"],"target":target,
+                        "claimed_at":resume["claimed_at"] if resume else time.time(),
+                        "state":"claiming","claim_confirmed":False,"click_attempted":False}
                     if not self.store.save():  # pending WAJIB persisten sebelum POST claim
-                        a["pending_task"]=None; self._release_canary_reservation(a)
+                        a["pending_task"]=resume; self._release_canary_reservation(a)
                         a.pop("_proxy_snapshot",None); return False
+                    if not self._alive(nama,stop,gen) or not self._gate(nama):
+                        a.pop("_proxy_snapshot",None); return True
                     try:
                         r = self.pr._post(a, f"/api/tasks/{tid}/start",
                                           {"social_account_id": int(a["account_id"])})
+                    except DebitError:
+                        a["pending_task"]=resume  # POST terbukti belum dikirim
+                        self.store.save(); a.pop("_proxy_snapshot",None); return False
                     except Exception:
                         a["pending_task"]["state"]="uncertain"; a["rest_until"]=time.time()+3600
                         a["rest_info"]="claim ambigu, tidak claim/klik ulang"; self.store.save()
                         a.pop("_proxy_snapshot",None); return True
-                if not resume and not r.get("ok"):
+                if not resume_confirmed and not r.get("ok"):
                     kode = r.get("code") or ""
                     if kode in ("SLOTS_TAKEN","ALREADY_CLAIMED"):
                         a["pending_task"]=None
                         a.setdefault("blocked_tasks",{})[str(tid)]=time.time()+3600; self.store.save(); continue
                     if kode=="TASK_IN_PROGRESS":
                         a["pending_task"]["state"]="uncertain"
-                        a.setdefault("blocked_tasks",{})[str(tid)]=time.time()+3600; self.store.save(); continue
+                        a.setdefault("blocked_tasks",{})[str(tid)]=time.time()+3600
+                        a["rest_until"]=time.time()+3600; a["rest_info"]="claim TASK_IN_PROGRESS, pending uncertain tidak klik"
+                        self.store.save(); a.pop("_proxy_snapshot",None); return True
                     if kode!="COOLDOWN":
                         a["pending_task"]["state"]="uncertain"; a["rest_until"]=time.time()+3600
                         a["rest_info"]=f"claim kode tidak dikenal {kode}, pending uncertain"; self.store.save()
@@ -2977,8 +3427,11 @@ class Engine:
                 if tid not in a.setdefault("claimed", []): a["claimed"].append(tid)
                 claimed_at=resume["claimed_at"] if resume else time.time()
                 a.setdefault("claimed_at",{})[str(tid)]=claimed_at
-                a["pending_task"]={"id":tid,"action":tugas["action"],"target":target,"claimed_at":claimed_at,"state":"claimed"}
-                self.store.save()
+                a["pending_task"]={"id":tid,"action":tugas["action"],"target":target,"claimed_at":claimed_at,"state":"claimed","claim_confirmed":True,"click_attempted":False}
+                if not self.store.save():
+                    a["pending_task"]["state"]="uncertain"; a["rest_until"]=time.time()+3600
+                    a["rest_info"]="bukti claim gagal disimpan, tidak klik"; self._release_canary_reservation(a)
+                    a.pop("_proxy_snapshot",None); return True
                 self._set_status(nama, tugas["action"], "", target)
                 if not self._alive(nama,stop,gen) or not self._gate(nama): return True
                 a["pending_task"]["state"]="action_started"; a["pending_task"]["click_attempted"]=True
@@ -2989,12 +3442,13 @@ class Engine:
                     steel_browser.do_action(k, a, self.store.settings,
                                             tugas["action"], target),
                     proxy_sudah_dites=True, stop=stop, gen=gen, attempt_token=token)
-                if hasil.get("profile_id"):
-                    a["steel_profile_id"] = hasil["profile_id"]
-                if hasil["status"] != "ok":
-                    if hasil.get("uncertain"): a["pending_task"]["state"]="uncertain"
-                    else: a["pending_task"]=None
-                    self.store.save(); self._parkir(a, hasil["status"], hasil.get("info") or "",
+                if hasil["status"] != "ok" or hasil.get("quarantine"):
+                    if hasil.get("uncertain") or hasil.get("clicked"): a["pending_task"]["state"]="uncertain"
+                    else:
+                        a["pending_task"]=None
+                        a.setdefault("blocked_tasks",{})[str(tid)]=time.time()+7*86400
+                    self.store.save()
+                    self._parkir(a, hasil.get("quarantine") or hasil["status"], hasil.get("info") or "",
                                  hasil.get("session_id") or "")
                     if a.get("feedback_probe") and hasil["status"] not in ("feedback","suspend","login"):
                         a["feedback_probe"]=False
@@ -3038,8 +3492,7 @@ class Engine:
                                steel_session_id=hasil.get("session_id") or "",
                                account=nama)
                 try:
-                    if self._debit_external(a,"fetch_wallet"):
-                        self.pr.fetch_wallet(a); self.store.save(); self.maybe_auto_wd(a)
+                    _info=self.pr.fetch_wallet(a); self.store.save(); self.maybe_auto_wd(a,info_fresh=_info)
                 except Exception:
                     pass
                 return True
@@ -3053,44 +3506,80 @@ class Engine:
         return False
 
     def resolve_pending(self, nama, reauth=False):
-        """Selesaikan pending uncertain manual (reauth): hanya sesudah
-        Egi cek pr.social sendiri. Tidak klik ulang."""
-        nama=canon_name(nama); a=self.store.find(nama)
+        """Selesaikan pending manual (reauth, semua state): hanya
+        sesudah Egi cek pr.social sendiri. Tidak klik ulang.
+        Quiesce + rollback save gagal."""
+        nama=canon_name(nama)
         if not reauth: return "Resolve pending butuh password dashboard (reauth)."
-        if not a or not valid_pending(a.get("pending_task")): return "Tidak ada pending."
-        if not self._stop_and_wait(nama): return "Worker belum mati, resolve dibatalkan."
-        p=valid_pending(a.get("pending_task"))
-        a["pending_task"]=None; a.setdefault("blocked_tasks",{})[str(p["id"])]=time.time()+7*86400
-        a["rest_until"]=time.time()+3600; a["rest_info"]="pending diselesaikan manual, tugas diblokir 7 hari"
-        if not self.store.save(): return "State gagal disimpan (fail-closed)."
+        try:
+            with self._quiesce(nama), self._wd_mutation_lock(), self.store.lock:
+                a=self.store.find(nama)
+                p=valid_pending(a.get("pending_task")) if a else None
+                if not a or not p: return "Tidak ada pending."
+                _snap=(copy.deepcopy(a.get("pending_task")),copy.deepcopy(a.get("blocked_tasks")),
+                       a.get("rest_until"),a.get("rest_info"))
+                a["pending_task"]=None; a.setdefault("blocked_tasks",{})[str(p["id"])]=time.time()+7*86400
+                a["rest_until"]=time.time()+3600; a["rest_info"]="pending diselesaikan manual, tugas diblokir 7 hari"
+                if not self.store.save():
+                    a["pending_task"],a["blocked_tasks"],a["rest_until"],a["rest_info"]=_snap
+                    return "State gagal disimpan (fail-closed), pending tidak diselesaikan."
+        except ValueError as e:
+            return str(e)
         self.store.log(f"[{nama}] pending tugas {p['id']} diselesaikan manual (reauth).","sistem",account=nama)
         return f"[{nama}] pending diselesaikan manual, tugas {p['id']} diblokir 7 hari."
     def resolve_wd_intent(self,nama,reauth=False):
-        nama=canon_name(nama); a=self.store.find(nama)
+        nama=canon_name(nama)
         if not reauth: return "Resolve WD butuh password dashboard (reauth)."
-        if not a or not a.get("wd_intent"): return "Tidak ada wd_intent."
-        if not self._stop_and_wait(nama): return "Worker belum mati, resolve WD dibatalkan."
-        with self._wd_mutation_lock(), self.store.lock:
-            a["wd_intent"]=None; a["wd_armed"]=False; a["wd_intent_cleared_at"]=time.time(); a["wd_error_time"]=time.time()
-            if not self.store.save(): return "State gagal disimpan (fail-closed)."
+        try:
+            with self._quiesce(nama), self._wd_mutation_lock(), self.store.lock:
+                a=self.store.find(nama)
+                if not a or not a.get("wd_intent"): return "Tidak ada wd_intent."
+                _snap=(copy.deepcopy(a.get("wd_intent")),a.get("wd_armed"),
+                       a.get("wd_intent_cleared_at"),a.get("wd_error_time"))
+                a["wd_intent"]=None; a["wd_armed"]=False; a["wd_intent_cleared_at"]=time.time(); a["wd_error_time"]=time.time()
+                if not self.store.save():
+                    a["wd_intent"],a["wd_armed"],a["wd_intent_cleared_at"],a["wd_error_time"]=_snap
+                    return "State gagal disimpan (fail-closed), wd_intent tidak diselesaikan."
+        except ValueError as e:
+            return str(e)
         return f"[{nama}] wd_intent diselesaikan manual; WD tidak armed sampai saldo turun."
     def orphan_sessions(self):
         return [{"session_id":clean_steel_session_id(u.get("session_id")),"account":u.get("account") or "",
-                 "time":u.get("time") or 0,"url":steel_session_url(u.get("session_id"))}
-                for u in self.store.steel_usage if isinstance(u,dict) and u.get("release_unknown") and clean_steel_session_id(u.get("session_id"))][-50:]
+                 "time":u.get("time") or 0,"url":steel_session_url(u.get("session_id")),
+                 "resolve_ready":True,"resolve_cmd":"resolve_orphan"}
+                for u in self.store.steel_usage if isinstance(u,dict) and u.get("release_unknown")
+                and not u.get("orphan_resolved") and clean_steel_session_id(u.get("session_id"))][-50:]
+    def resolve_orphan(self,session_id,reauth=False):
+        """Tandai orphan sudah dicek manual di dashboard Steel
+        (reauth). Backend siap UI: cmd resolve_orphan + session_id."""
+        if not reauth: return "Resolve orphan butuh password dashboard (reauth)."
+        sid=clean_steel_session_id(session_id)
+        if not sid: return "session_id orphan tidak valid."
+        with self.store.lock:
+            _snap=copy.deepcopy(self.store.steel_usage)
+            ketemu=False
+            for u in self.store.steel_usage:
+                if isinstance(u,dict) and clean_steel_session_id(u.get("session_id"))==sid and u.get("release_unknown"):
+                    u["orphan_resolved"]=True; u["orphan_resolved_at"]=time.time(); ketemu=True
+            if not ketemu: return "Orphan tidak ketemu."
+            if not self.store.save():
+                self.store.steel_usage=_snap
+                return "State gagal disimpan (fail-closed), orphan tidak diselesaikan."
+        return f"Orphan session {sid} ditandai sudah dicek manual."
     def _api_check(self, a, tid, start_resp, stop, gen=None):
-        """True hanya kalau pr.social mengakui/queue; gagal != OK."""
-        if not self._gate(a["nama"]): return False
+        """True hanya kalau pr.social mengakui/queue; gagal != OK.
+        Gate tepat sebelum tiap POST; safe_resolve hanya pending
+        api_check terkonfirmasi (lihat _gate)."""
+        if not self._gate(a["nama"],safe_resolve=True): return False
         try: attempts=max(1,min(5,int((start_resp or {}).get("attempts_max") or 5)))
         except Exception: attempts=5
         try: wait0=max(0,min(30,float((start_resp or {}).get("submit_after_sec") or 5)+2))
         except Exception: wait0=7
         self._sleep(wait0, stop)
         for _ in range(attempts):
-            if stop.is_set() or not self._alive(a["nama"],stop,gen) or not self._gate(a["nama"]) or not self._pace_submit(a, stop):
+            if stop.is_set() or not self._alive(a["nama"],stop,gen) or not self._gate(a["nama"],safe_resolve=True) or not self._pace_submit(a, stop):
                 return False
-            if not self._alive(a["nama"],stop,gen) or not self._gate(a["nama"]): return False
-            if not self._debit_external(a,"api_check"): return False
+            if not self._alive(a["nama"],stop,gen) or not self._gate(a["nama"],safe_resolve=True): return False
             try:
                 c = self.pr._post(a, f"/api/tasks/{tid}/api-check")
             except Exception:
@@ -3157,8 +3646,17 @@ class Engine:
                 "proxy_on": bool(self.store.settings.get("proxy_on")),
                 "feedback_count": a.get("feedback_count") or 0,
                 "pending_task": valid_pending(a.get("pending_task")),
-                "pending_manual": bool(valid_pending(a.get("pending_task")) and valid_pending(a.get("pending_task"))["state"] in ("uncertain","action_started") and now-valid_pending(a.get("pending_task"))["claimed_at"]>PENDING_TTL),
+                "pending_manual": bool(valid_pending(a.get("pending_task")) and now-valid_pending(a.get("pending_task"))["claimed_at"]>PENDING_TTL),
+                "pending_resolve_ready": bool(valid_pending(a.get("pending_task"))),
+                "pending_resolve_cmd": "resolve_pending" if valid_pending(a.get("pending_task")) else "",
+                "pending_age_sec": int(now-valid_pending(a.get("pending_task"))["claimed_at"]) if valid_pending(a.get("pending_task")) else 0,
+                "pending_ttl_sisa_sec": max(0,int(PENDING_TTL-(now-valid_pending(a.get("pending_task"))["claimed_at"]))) if valid_pending(a.get("pending_task")) else 0,
+                "pending_terminal_at": int(valid_pending(a.get("pending_task"))["claimed_at"]+PENDING_TERMINAL) if valid_pending(a.get("pending_task")) else 0,
                 "wd_unknown": bool(a.get("wd_intent")),
+                "wd_resolve_ready": bool(a.get("wd_intent")),
+                "wd_resolve_cmd": "resolve_wd_intent" if a.get("wd_intent") else "",
+                "wd_intent_amount": _finite((a.get("wd_intent") or {}).get("amount")) if isinstance(a.get("wd_intent"),dict) else 0,
+                "wd_intent_age_sec": int(now-_finite((a.get("wd_intent") or {}).get("created_at"))) if isinstance(a.get("wd_intent"),dict) and _finite((a.get("wd_intent") or {}).get("created_at")) else 0,
                 "rest_until": a.get("rest_until") or 0,
             })
         stats={"total":len(akun),"aktif":sum(1 for x in akun if x["running"]),
@@ -3195,6 +3693,8 @@ class Engine:
                 "circuit_until": self.store.settings.get("circuit_until") or 0, "canary_nama": self.store.settings.get("canary_nama") or "", "circuit_info_1jam": sum(
                     1 for i in self.store.incidents
                     if now - float(i.get("time") or 0) < 3600),
+                "orphan_sessions": self.orphan_sessions(),
+                "orphan_count": len(self.orphan_sessions()),
                 "wd_log": list(reversed(self.store.wd_log[-100:])),
                 "events": events, "steel_sessions": steel_sessions,
                 "now": now}

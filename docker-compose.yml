@@ -17,17 +17,23 @@ services:
     environment:
       DASHBOARD_BIND: "0.0.0.0"  # di dalam container saja; publish host di bawah
       PANEL_DATA_DIR: "/app/data"
+      # Lock akun di volume bersama, BUKAN tmpfs /tmp (terisolasi).
+      # Panel lama hanya ikut kalau PANEL_LOCK_DIR host sama persis
+      # + folder bisa ditulis user panel lama dan uid 10001.
+      PANEL_LOCK_DIR: "/app/account-locks"
     volumes:
       # Data dir host bisa dipindah: PANEL_DATA_DIR=/path/absolut di .env
       # (installer membuat + mengamankannya; uid 10001 harus bisa menulis).
       - "${PANEL_DATA_DIR:-./data}:/app/data"
+      - "${PANEL_LOCK_DIR:-./account-locks}:/app/account-locks"
     ports:
       # Host default localhost. DASHBOARD_BIND di .env TIDAK membuka host;
       # membuka publik harus eksplisit: PANEL_HOST_BIND=0.0.0.0 (HTTP polos!).
       - "${PANEL_HOST_BIND:-127.0.0.1}:${DASHBOARD_PORT:-18082}:${DASHBOARD_PORT:-18082}"
     healthcheck:
-      # Identitas: /healthz harus mengaku panel-steel.
-      test: ["CMD", "python3", "-c", "import json,os,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('DASHBOARD_PORT','18082')+'/healthz',timeout=4)); assert d.get('app')=='panel-steel' and d.get('ok')"]
+      # Identitas instance: /healthz harus mengaku panel-steel +
+      # instance hash dari PANEL_INSTANCE_ID .env ini.
+      test: ["CMD", "python3", "-c", "import hashlib,json,os,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('DASHBOARD_PORT','18082')+'/healthz',timeout=4)); assert d.get('app')=='panel-steel' and d.get('ok'); i=os.environ.get('PANEL_INSTANCE_ID',''); assert not i or d.get('instance')==hashlib.sha256(i.encode()).hexdigest()[:16]"]
       interval: 30s
       timeout: 5s
       start_period: 10s

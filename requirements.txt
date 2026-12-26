@@ -1,2 +1,7 @@
+# Versi langsung dipin. Dependency transitif BELUM ter-hash:
+# requirements.lock (pip --require-hashes) belum ada dan hash
+# tidak dikarang tanpa unduhan/verifikasi. Installer + Dockerfile
+# otomatis memakai requirements.lock dengan --require-hashes
+# kalau file itu ditambahkan.
 requests==2.32.3
 playwright==1.49.1

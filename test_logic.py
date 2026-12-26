@@ -13,6 +13,30 @@ eng.Engine._reserve_stagger=lambda self: 0
 NOW = 1_800_000_000.0
 
 
+def _bukti_egress(a, settings, ip="203.0.113.9", country="ID"):
+    """Bukti egress seperti yang ditulis test_proxy() asli sesudah
+    tes proxy lolos (audit 08:08: _steel_rotasi fail-closed tanpa
+    bukti ini). Mock test_proxy WAJIB memasangnya, bukan cuma
+    return True."""
+    host, port = eng._proxy_host_port(settings)
+    a["_egress_proof"] = {
+        "ip": ip, "country": country,
+        "salt": int(a.get("_proxy_salt_snapshot",
+                          a.get("proxy_salt") or 0)),
+        "host": host, "port": port,
+        "user": eng._clean(settings.get("proxy_user")),
+        "time": time.time()}
+    return a
+
+
+def _test_proxy_ok(e, ip="203.0.113.9"):
+    def _tp(akun, attempts=2):
+        _bukti_egress(akun, akun.get("_proxy_snapshot")
+                      or e.store.settings, ip)
+        return True, ip, ""
+    return _tp
+
+
 class TestCap(unittest.TestCase):
     def test_ok(self):
         self.assertEqual(eng.cap_wait([], NOW), ("ok", 0))
@@ -245,7 +269,7 @@ class TestProxyDanSteel(unittest.TestCase):
     def test_proxy_failed_di_session_ganti_ip_retry(self):
         with tempfile.TemporaryDirectory() as d:
             e, st, a = self._engine_proxy(d)
-            e.test_proxy = lambda akun, attempts=3: (True, "203.0.113.9", "")
+            e.test_proxy = _test_proxy_ok(e)
             panggilan = []
             def fn(key):
                 panggilan.append(key)
@@ -538,6 +562,14 @@ class TestBuktiVideoSteel(unittest.TestCase):
             a = eng.new_account("akun1"); st.accounts.append(a)
             err = "aaaaaaaa-1111-4111-8111-111111111111"
             ok = "bbbbbbbb-2222-4222-8222-222222222222"
+            # Audit 08:08: rotasi langsung tanpa bukti egress ditolak
+            # fail-closed, fn/session tidak pernah dibuat.
+            dipanggil = []
+            hasil = e._steel_rotasi(a, "follow",
+                                    lambda k: dipanggil.append(k))
+            self.assertEqual(dipanggil, [])
+            self.assertIn("bukti egress", hasil["info"])
+            _bukti_egress(a, st.settings)
             hasil = e._steel_rotasi(a, "follow", lambda k: {
                 "status": "suspend", "info": "challenge_required",
                 "profile_id": "p1", "cost_usd": 0.01, "session_id": err})
@@ -597,6 +629,7 @@ class TestRotasiApiKey(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             e, st = self._engine(d, 12)
             a = eng.new_account("akun1")
+            _bukti_egress(a, st.settings)
             dipakai = []
             def fn(key):
                 dipakai.append(key)
@@ -631,6 +664,7 @@ class TestRotasiApiKey(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             e, st = self._engine(d, 2)
             a = eng.new_account("akun1")
+            _bukti_egress(a, st.settings)
             hasil = e._steel_rotasi(a, "follow", lambda k: {
                 "status":"macet","info":"budget_exceeded","profile_id":"",
                 "steel_create_failed":True,"key_error":"habis","cost_usd":0})
@@ -703,7 +737,7 @@ class TestP0Yus(unittest.TestCase):
             e._release_attempt(a,tok); a["last_action"]=0; self.assertIsNotNone(e._reserve_attempt(b))
     def test_blank_retry_sekali_uncertain_nol(self):
         with tempfile.TemporaryDirectory() as d:
-            e,st,a=self._e(d); e.test_proxy=lambda akun,attempts=2:(True,"1.2.3.4","")
+            e,st,a=self._e(d); e.test_proxy=_test_proxy_ok(e,"1.2.3.4")
             n=[0]
             def fn(k):
                 n[0]+=1
@@ -719,6 +753,7 @@ class TestP0Yus(unittest.TestCase):
             e.import_data(json.dumps({"settings":{"paralel":100,"jeda_menit":0},"accounts":[{"nama":"akun1","sessionid":"s2"},{"nama":"bad name!","sessionid":"s"}]}))
             a=st.find("akun1"); self.assertEqual(a["feedback_count"],1); self.assertEqual(st.settings["paralel"],3); self.assertIsNone(st.find("bad name!"))
             # key1 habis -> key2 tidak menerima profile key1
+            _bukti_egress(a, st.settings)
             seen=[]
             def fn(k):
                 seen.append(eng.steel_payload(a,st.settings).get("profileId"))
@@ -752,7 +787,7 @@ class TestBlockerYus18(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d); a["user_agent"]="Mozilla/5.0 (Linux; Android 13; K) AppleWebKit/537.36 Chrome/137.0.0.0 Mobile Safari/537.36 Pin/1.0"; st.settings["user_agent"]="Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 Chrome/138.0.0.0 Mobile Safari/537.36 Baru/2.0"
             self.assertIn("Pin",eng.steel_payload(a,st.settings)["userAgent"])
-            e.test_proxy=lambda akun,attempts=2:(True,"1.2.3.4","")
+            e.test_proxy=_test_proxy_ok(e,"1.2.3.4")
             h=e._jalankan_steel(a,"follow",lambda k:{"status":"ok","info":"ok","profile_id":"p","cost_usd":0})
             self.assertIn("Pin",h["user_agent"]); self.assertIn("Pin",st.steel_usage[-1]["user_agent"])
     def test_circuit_gate_worker_lama_canary_tidak_perpanjang(self):
@@ -771,7 +806,7 @@ class TestBlockerYus18(unittest.TestCase):
             e,st,a=self._e(d); a["pending_task"]={"id":9,"action":"follow","target":"x","claimed_at":time.time(),"state":"uncertain"}
             called=[]; e._api_check=lambda *x,**k:called.append(1)
             self.assertTrue(e._satu_tugas(a,threading.Event())); self.assertEqual(called,[1]); self.assertIsNotNone(a["pending_task"])  # uncertain tidak hilang
-            a.update(feedback_count=2,feedback_until=time.time()-1); e.test_proxy=lambda akun,attempts=2:(True,"1.2.3.4","")
+            a.update(feedback_count=2,feedback_until=time.time()-1); e.test_proxy=_test_proxy_ok(e,"1.2.3.4")
             # health lewat jalankan palsu: monkeypatch modul tidak perlu, langsung jalur recheck dengan fn health diganti via _jalankan_steel
             orig=e._jalankan_steel; e._jalankan_steel=lambda *x,**k:{"status":"ok","info":"bersih","profile_id":"p"}
             self.assertTrue(e._recheck_suspend(a,threading.Event())); self.assertEqual(a["feedback_count"],2); self.assertTrue(a["feedback_probe"])
@@ -870,14 +905,20 @@ class TestAudit0439(unittest.TestCase):
             self.assertEqual(eng.public_keys(st.settings)[0]["status"],"invalid")
     def test_ua_readback_dan_klik_exception(self):
         import steel_browser as sb
+        # Audit 08:08: viewport/DPR wajib persis pin device akun
+        # (akun1 = 360x800 DPR 3.0), bukan sekadar rentang mobile.
+        pin=sb._device_pin({"nama":"akun1"})
         class Page:
             url="https://www.instagram.com/target/"
-            def evaluate(s,x): return {"ua":eng.DEFAULT_USER_AGENT,"platform":"Android","mobile":True,"w":412,"h":915,"touch":5,
+            def __init__(s,dpr=None): s.dpr=pin["dpr"] if dpr is None else dpr
+            def evaluate(s,x): return {"ua":eng.DEFAULT_USER_AGENT,"platform":"Android","mobile":True,"w":pin["width"],"h":pin["height"],"touch":5,
               "brands":[{"brand":"Chromium","version":"137"},{"brand":"Google Chrome","version":"137"}],
               "hi":{"platform":"Android","mobile":True,"architecture":"arm","bitness":"64","model":"Pixel","platformVersion":"13.0.0","uaFullVersion":"137.0.0.0","fullVersionList":[{"brand":"Chromium","version":"137.0.0.0"},{"brand":"Google Chrome","version":"137.0.0.0"}]},
-              "hi_err":"","nav_platform":"Linux armv8l","vendor":"Google Inc.","screen_w":412,"screen_h":915,"avail_w":412,"avail_h":915,"orientation":"portrait-primary","dpr":2.0,"coarse":True,"hover_none":True}
+              "hi_err":"","nav_platform":"Linux armv8l","vendor":"Google Inc.","screen_w":pin["width"],"screen_h":pin["height"],"avail_w":pin["width"],"avail_h":pin["height"],"orientation":"portrait-primary","dpr":s.dpr,"coarse":True,"hover_none":True}
         info=sb._ua_readback(Page(),{"nama":"akun1"},dict(eng.DEFAULT_SETTINGS))
-        self.assertTrue(info["ua_match"])
+        self.assertTrue(info["ua_match"], info["ua_mismatch"])
+        info=sb._ua_readback(Page(dpr=2.0),{"nama":"akun1"},dict(eng.DEFAULT_SETTINGS))
+        self.assertFalse(info["ua_match"])  # DPR beda pin = mismatch
         class Btn:
             first=None
             def __init__(s): s.first=s
@@ -890,7 +931,9 @@ class TestAudit0439(unittest.TestCase):
             def click(s,timeout=0): raise RuntimeError("klik gagal")
         class P2:
             url="https://www.instagram.com/target/"
-            def evaluate(s,x,*a): return 1
+            # Teks scope bersih ("") wajib: evaluate bukan teks =
+            # evaluate_error, klik ditahan fail-closed (audit 08:08).
+            def evaluate(s,x,*a): return "" if "role=dialog" in str(x) else 1
             def locator(s,x):
                 class Scope:
                     first=None
@@ -954,7 +997,7 @@ class TestAudit0714(unittest.TestCase):
     def test_canary_end2end_satu_session(self):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d); st.settings.update(circuit_until=time.time()+3600,canary_nama="akun1",canary_until=time.time()+3600)
-            e.test_proxy=lambda akun,attempts=2:(True,"1.2.3.4","")
+            e.test_proxy=_test_proxy_ok(e,"1.2.3.4")
             n=[0]
             def fn(k): n[0]+=1; return {"status":"ok","info":"klik follow","profile_id":"p","cost_usd":0}
             tok=e._reserve_attempt(a,bypass_jeda=True); self.assertIsNotNone(tok)
@@ -1013,10 +1056,16 @@ class TestAudit0725(unittest.TestCase):
             h=e._jalankan_steel(a,"follow",lambda k:{"status":"ok","profile_id":"p","cost_usd":0},attempt_token=tok)
             self.assertTrue(h["proxy_failed"]); self.assertFalse(st.settings["canary_reserved"])
             self.assertEqual(st.settings["canary_attempts"],0)
-            # sesudah 1 session, pending api_check tetap boleh gate
+            # Audit 08:08: sesudah 1 session, gate biasa TETAP tutup;
+            # hanya penyelesaian api_check terkonfirmasi (safe_resolve)
+            # untuk canary itu sendiri yang boleh lewat.
             st.settings["canary_attempts"]=1
             a["pending_task"]={"id":9,"action":"follow","target":"x","claimed_at":time.time(),"state":"api_check"}
-            self.assertTrue(e._gate("akun1"))
+            self.assertFalse(e._gate("akun1"))
+            self.assertFalse(e._gate("akun1",safe_resolve=True))  # tanpa claim_confirmed
+            a["pending_task"]["claim_confirmed"]=True
+            self.assertFalse(e._gate("akun1"))  # gate klik/claim tetap tutup
+            self.assertTrue(e._gate("akun1",safe_resolve=True))
     def test_budget_belum_sync_fail_closed_dan_debit_fleet(self):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d); st.settings.update(wallet_sync_at=0,wallet_balance_usd=0)
@@ -1091,7 +1140,11 @@ class TestAudit0735(unittest.TestCase):
             st.settings.update(circuit_until=time.time()+3600,canary_nama="akun1",canary_until=time.time()+3600,canary_attempts=1,canary_failed=True)
             a["feedback_count"]=1; a["stopped"]=True
             a["pending_task"]={"id":9,"action":"follow","target":"x","claimed_at":time.time(),"state":"uncertain","click_attempted":True}
-            self.assertTrue(e._gate("akun1"))  # penyelesaian pending tidak deadlock
+            # Audit 08:08: pending uncertain + STOP + canary gagal
+            # TIDAK bypass gate (juga bukan safe_resolve); jalan
+            # keluarnya resolve manual reauth di bawah, bukan klik.
+            self.assertFalse(e._gate("akun1"))
+            self.assertFalse(e._gate("akun1",safe_resolve=True))
             self.assertIn("reauth",e.resolve_pending("akun1"))
             self.assertIn("diselesaikan",e.resolve_pending("akun1",reauth=True))
             self.assertIsNone(a["pending_task"]); self.assertIn("9",a["blocked_tasks"])
@@ -1119,8 +1172,17 @@ class TestAudit0735(unittest.TestCase):
         self.assertEqual(s["wallet_sync_at"],0)
     def test_key_in_use_limit_dan_prune_rusak(self):
         s=dict(eng.DEFAULT_SETTINGS); eng.add_keys(s,"steel-key-zzzz")
-        eng.ensure_key_pool(s)[0]["in_use"]=99
-        self.assertIsNone(eng.pick_key(s))
+        row=eng.ensure_key_pool(s)[0]
+        # Audit 08:08: okupansi = lease aktif, bukan counter in_use
+        # (counter turunan len(leases), basi sesudah restart).
+        row["in_use"]=99
+        self.assertIsNotNone(eng.pick_key(s))  # counter basi tidak blokir
+        row["in_use_leases"]={f"lease{i}":time.time()+600
+                              for i in range(eng.PARALEL_HARD_CAP)}
+        row["in_use"]=len(row["in_use_leases"])
+        self.assertIsNone(eng.pick_key(s))  # concurrency per key penuh
+        row["in_use_leases"]={"lease-lama":time.time()-1}
+        self.assertIsNotNone(eng.pick_key(s))  # lease kedaluwarsa bebas
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d); a["blocked_tasks"]={"1":"rusak"}; a["claimed_at"]={"2":None}; a["queue_at"]={"3":"x"}
             e._prune_queue(a); self.assertEqual(a["blocked_tasks"],{})
@@ -1142,7 +1204,10 @@ class TestAudit0749(unittest.TestCase):
             e,st,a=self._e(d)
             st.settings.update(canary_nama="lain",canary_until=time.time()+3600,circuit_until=time.time()+3600,fleet_stopped=True)
             a.update(enabled=False,stopped=True,pending_task={"id":7,"action":"follow","target":"x","claimed_at":time.time()-99999,"state":"uncertain","click_attempted":True})
-            self.assertTrue(e._gate("akun1"))
+            # Audit 08:08: resolve TIDAK bypass canary akun lain /
+            # STOP / disabled / fleet; gate tutup di semua mode.
+            self.assertFalse(e._gate("akun1"))
+            self.assertFalse(e._gate("akun1",safe_resolve=True))
             self.assertTrue(e.public_status()["accounts"][0]["pending_manual"])
             orig=st.save; st.save=lambda:False
             try: self.assertFalse(e._debit_external(a,"claim"))
@@ -1171,8 +1236,15 @@ class TestAudit0749(unittest.TestCase):
     def test_key_in_use_tidak_dihapus_dan_reload_release(self):
         with tempfile.TemporaryDirectory() as d:
             e,st,a=self._e(d); kid=eng.public_keys(st.settings)[0]["id"]
-            eng.ensure_key_pool(st.settings)[0]["in_use"]=1
+            row=eng.ensure_key_pool(st.settings)[0]
+            # Key lagi dipakai = lease session aktif: hapus/reset ditolak.
+            row["in_use_leases"]={"lease-aktif":time.time()+600}; row["in_use"]=1
             self.assertIn("dipakai",e.hapus_key(kid,reauth=True))
+            self.assertIn("dipakai",e.reset_key(kid,reauth=True))
+            self.assertEqual(len(st.settings["steel_api_keys"]),2)
+            # Lease kedaluwarsa + counter basi tidak mengunci selamanya.
+            row["in_use_leases"]={"lease-aktif":time.time()-1}
+            self.assertIn("dihapus",e.hapus_key(kid,reauth=True))
             st.settings.update(canary_reserved=True,canary_reserved_at=time.time()-100,canary_released_at=time.time())
             st.save(); st.settings["canary_reserved"]=True; st.settings["canary_released_at"]=0
             e._reload_attempts(); self.assertFalse(st.settings["canary_reserved"])
@@ -1181,6 +1253,130 @@ class TestAudit0749(unittest.TestCase):
             e,st,a=self._e(d); st.save(); st.save()
             pathlib.Path(st.path).write_text(json.dumps({"accounts":[],"settings":{}}))
             st2=eng.Store(d); self.assertEqual(len(st2.accounts),1)
+class TestAudit0808(unittest.TestCase):
+    def _e(self,d):
+        st=eng.Store(d); e=eng.Engine.__new__(eng.Engine); e.store=st; e._ensure_runtime(); e.pr=eng.PrClient(st); e.wd_lock=threading.Lock()
+        e.tambah_keys("steel-key-g1\nsteel-key-g2")
+        st.settings.update(proxy_on=True,proxy_host="gw.dataimpulse.com",proxy_port=823,proxy_user="u",proxy_pass="p",jeda_menit=2,wallet_balance_usd=30,wallet_sync_at=time.time())
+        a=eng.new_account("akun1"); a.update(sessionid="111111%3Aabc",cookie_token="tok1",cookie_kd="kd1",account_id=123); st.accounts=[a]; st.save(); return e,st,a
+    def test_resume_claiming_tanpa_bukti_tidak_klik(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d)
+            e.test_proxy=_test_proxy_ok(e)
+            klik=[]; e._jalankan_steel=lambda *x,**k:klik.append(1)
+            # claiming tanpa claim_confirmed: POST start ulang buat
+            # bukti server; POST ambigu -> uncertain, TIDAK klik.
+            a["pending_task"]={"id":9,"action":"follow","target":"x","claimed_at":time.time(),"state":"claiming","claim_confirmed":False}
+            st.save()
+            post=[]
+            def post_ambigu(akun,path,body=None):
+                post.append(path); raise RuntimeError("jaringan putus")
+            e.pr._post=post_ambigu
+            self.assertTrue(e._satu_tugas(a,threading.Event()))
+            self.assertEqual(post,["/api/tasks/9/start"]); self.assertEqual(klik,[])
+            self.assertEqual(a["pending_task"]["state"],"uncertain")
+            self.assertFalse(a["pending_task"]["claim_confirmed"])
+            # claimed lama tanpa bukti + slot diambil orang: pending
+            # dibersihkan+blocked, tetap tidak klik. (Akun kedua:
+            # jeda akun pertama memang belum lewat.)
+            b=eng.new_account("akun2"); b.update(sessionid="222222%3Ax",cookie_token="tok2",cookie_kd="kd2",account_id=124)
+            b["pending_task"]={"id":10,"action":"follow","target":"x","claimed_at":time.time(),"state":"claimed","claim_confirmed":False}
+            st.accounts.append(b); st.save()
+            e.pr._post=lambda akun,path,body=None:{"ok":False,"code":"SLOTS_TAKEN"}
+            self.assertFalse(e._satu_tugas(b,threading.Event()))  # antrean habis: istirahat
+            self.assertEqual(klik,[]); self.assertIsNone(b["pending_task"])
+            self.assertIn("10",b["blocked_tasks"])
+    def test_tombstone_tidak_resurrect(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d)
+            a.update(feedback_count=2,feedback_until=time.time()+3600,enabled=False); st.save()
+            self.assertIn("dihapus",e.delete_account("akun1",reauth=True))
+            st2=eng.Store(d); self.assertIsNone(st2.find("akun1"))  # reload tidak hidup lagi
+            # Import file lama (tanpa deleted) = restore RESTRICTIVE:
+            # stopped + parkir tombstone dipertahankan, gate tutup.
+            e.import_data(json.dumps({"accounts":[{"nama":"akun1","sessionid":"111111%3Aabc","cookie_token":"tok1","cookie_kd":"kd1"}]}))
+            b=st.find("akun1"); self.assertIsNotNone(b)
+            self.assertTrue(b["stopped"]); self.assertEqual(b["feedback_count"],2)
+            self.assertFalse(b["enabled"]); self.assertFalse(e._gate("akun1"))
+            # Import membawa deleted lebih baru: akun existing terhapus.
+            e.import_data(json.dumps({"accounts":[],"deleted":{"akun1":{"deleted_at":time.time()+60,"feedback_count":2}}}))
+            self.assertIsNone(st.find("akun1"))
+    def test_override_manual_kedaluwarsa(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d)
+            st.settings["fleet_stopped"]=True; a["stopped"]=False; st.save()
+            self.assertFalse(e._gate("akun1"))  # STOP semua tanpa override
+            e._manual_override["akun1"]=time.time()+600
+            self.assertTrue(e._gate("akun1"))  # override 1 akun aktif
+            e._manual_override["akun1"]=time.time()-1
+            self.assertFalse(e._gate("akun1"))  # kedaluwarsa = tutup lagi
+            self.assertNotIn("akun1",e._manual_override)
+            # start manual memasang override ber-TTL, bukan selamanya.
+            e.stop_all(); e._worker=lambda *x,**k:None
+            self.assertIn("JALAN",e.start("akun1",manual=True,reauth=True))
+            sisa=e._manual_override["akun1"]-time.time()
+            self.assertTrue(0<sisa<=eng.MANUAL_OVERRIDE_TTL)
+    def test_403_karantina_tidak_rotasi(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d); _bukti_egress(a,st.settings)
+            n=[0]
+            def fn403(k):
+                n[0]+=1
+                return {"status":"macet","info":"403 Forbidden","steel_http_status":403,
+                        "session_id":"cccccccc-3333-4333-8333-333333333333",
+                        "profile_id":"prof403","cost_usd":0.01}
+            h=e._steel_rotasi(a,"follow",fn403)
+            self.assertEqual(n[0],1)  # tidak rotasi ke key berikutnya
+            self.assertEqual(h["quarantine"],"steel_403")
+            self.assertEqual(a["steel_profiles"],{})  # profile karantina tidak disimpan
+            self.assertNotEqual(eng.public_keys(st.settings)[0]["status"],"invalid")
+            e._parkir(a,h["quarantine"],h["info"],h["session_id"])
+            self.assertGreater(a["rest_until"],time.time()+23*3600)
+            # 403 saat create (tanpa session) juga karantina, bukan rotasi.
+            n[0]=0
+            def fn403create(k):
+                n[0]+=1
+                return {"status":"macet","info":"403 Forbidden","steel_create_failed":True,
+                        "key_error":"cooldown","profile_id":"","cost_usd":0}
+            h=e._steel_rotasi(a,"follow",fn403create)
+            self.assertEqual(n[0],1); self.assertEqual(h["quarantine"],"steel_403")
+    def test_profile_dobel_ditolak(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d)
+            b=eng.new_account("akun2"); b.update(sessionid="222222%3Ax",cookie_token="tok2",cookie_kd="kd2",
+                                                 steel_profiles={"k-lain":"prof-sama"})
+            st.accounts.append(b); st.save()
+            # Profile akun ini sudah diklaim akun lain: session tidak dibuat.
+            a["steel_profiles"]={"k-saya":"prof-sama"}; _bukti_egress(a,st.settings)
+            n=[0]
+            h=e._steel_rotasi(a,"follow",lambda k:(n.__setitem__(0,n[0]+1),
+                              {"status":"ok","profile_id":"prof-sama","cost_usd":0})[1])
+            self.assertEqual(n[0],0); self.assertEqual(h["quarantine"],"profile_mismatch")
+            # Profile hasil session milik akun lain: ditolak+karantina,
+            # tidak disimpan ke akun ini.
+            a["steel_profiles"]={}
+            h=e._steel_rotasi(a,"follow",lambda k:{"status":"ok","info":"klik follow",
+                              "profile_id":"prof-sama","cost_usd":0})
+            self.assertEqual(h["quarantine"],"profile_mismatch")
+            self.assertEqual(a["steel_profiles"],{})
+    def test_resolve_orphan_cmd_dashboard(self):
+        with tempfile.TemporaryDirectory() as d:
+            e,st,a=self._e(d)
+            sid="dddddddd-4444-4444-8444-444444444444"
+            st.steel_usage=[{"time":int(time.time()),"account":"akun1","session_id":sid,
+                             "release_unknown":True,"ok":False,"cost_usd":0.1}]
+            st.save()
+            self.assertEqual([o["session_id"] for o in e.orphan_sessions()],[sid])
+            self.assertIn("reauth",e.resolve_orphan(sid))
+            self.assertEqual(len(e.orphan_sessions()),1)  # tanpa reauth tidak berubah
+            self.assertIn("dicek manual",e.resolve_orphan(sid,reauth=True))
+            self.assertEqual(e.orphan_sessions(),[])
+            with open(os.path.join(os.path.dirname(__file__),"dashboard.py")) as f:
+                dash=f.read()
+            self.assertIn('"resolve_orphan"',dash)  # whitelist cmd
+            self.assertIn("ENGINE.resolve_orphan(body.get(\"session_id\")",dash)
+            self.assertIn('data-act="resolveOrphan"',dash)  # tombol UI
+            self.assertIn('cmd:"resolve_orphan"',dash)
 import pathlib
 
 if __name__=="__main__": unittest.main(verbosity=1)

@@ -1,6 +1,10 @@
 # Template saja — installer (install.sh) meng-generate unit asli dengan
 # path/user/data-dir nyata (tanpa sed) ke /etc/systemd/system/.
 # Jangan salin file ini apa adanya: placeholder __...__ tidak valid.
+# WorkingDirectory/EnvironmentFile tanpa quote (quote = fatal di
+# systemd); installer meng-escape spasi jadi \x20.
+# PrivateTmp=true mengisolasi /tmp: installer menambah BindPaths
+# kalau PANEL_LOCK_DIR di /tmp, supaya lock benar-benar bersama.
 [Unit]
 Description=Panel Steel
 After=network.target
@@ -8,10 +12,11 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 [Service]
 User=__PANEL_USER__
-WorkingDirectory="__PANEL_DIR__"
-EnvironmentFile="__PANEL_DIR__/.env"
+WorkingDirectory=__PANEL_DIR__
+EnvironmentFile=__PANEL_DIR__/.env
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment="PANEL_DATA_DIR=__PANEL_DATA_DIR__"
+Environment="PANEL_LOCK_DIR=__PANEL_LOCK_DIR__"
 ExecStart="__PANEL_DIR__/venv/bin/python" dashboard.py
 Restart=on-failure
 RestartSec=5
@@ -23,7 +28,7 @@ ProtectHome=read-only
 ProtectKernelTunables=true
 ProtectControlGroups=true
 LockPersonality=true
-ReadWritePaths="__PANEL_DATA_DIR__"
+ReadWritePaths="__PANEL_DATA_DIR__" "__PANEL_LOCK_DIR__"
 UMask=0077
 [Install]
 WantedBy=multi-user.target

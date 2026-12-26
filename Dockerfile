@@ -1,4 +1,8 @@
-FROM python:3.12.7-slim-bookworm
+# Base image dipin versi, BELUM digest (digest tidak dikarang tanpa
+# verifikasi registry). Pin digest yang sudah diverifikasi:
+#   docker build --build-arg BASE_IMAGE=python:3.12.7-slim-bookworm@sha256:<digest> .
+ARG BASE_IMAGE=python:3.12.7-slim-bookworm
+FROM ${BASE_IMAGE}
 WORKDIR /app
 COPY requirements.txt requirements.lock* ./
 # Playwright hanya dipakai connect_over_cdp ke Steel (browser di cloud),
@@ -13,11 +17,11 @@ RUN if [ -f requirements.lock ]; then pip install --no-cache-dir --only-binary=:
     pip install --no-cache-dir --only-binary=:all: -r requirements.txt; fi
 COPY engine.py steel_browser.py dashboard.py ./
 RUN python3 -c "compile(open('dashboard.py',encoding='utf-8').read(),'dashboard.py','exec'); compile(open('engine.py',encoding='utf-8').read(),'engine.py','exec'); compile(open('steel_browser.py',encoding='utf-8').read(),'steel_browser.py','exec')"
-RUN useradd -u 10001 panel && mkdir -p /app/data && chown -R panel /app && chmod 700 /app/data
+RUN useradd -u 10001 panel && mkdir -p /app/data /app/account-locks && chown -R panel /app && chmod 700 /app/data /app/account-locks
 USER panel
 ENV PANEL_DATA_DIR=/app/data
-# Healthcheck identitas: /healthz harus mengaku panel-steel, bukan
-# aplikasi lain yang kebetulan menjawab di port yang sama.
+# Healthcheck identitas instance: /healthz harus mengaku
+# panel-steel + instance hash PANEL_INSTANCE_ID (kalau diisi).
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD python3 -c "import json,os,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('DASHBOARD_PORT','18082')+'/healthz',timeout=4)); assert d.get('app')=='panel-steel' and d.get('ok')"
+  CMD python3 -c "import hashlib,json,os,urllib.request; d=json.load(urllib.request.urlopen('http://127.0.0.1:'+os.environ.get('DASHBOARD_PORT','18082')+'/healthz',timeout=4)); assert d.get('app')=='panel-steel' and d.get('ok'); i=os.environ.get('PANEL_INSTANCE_ID',''); assert not i or d.get('instance')==hashlib.sha256(i.encode()).hexdigest()[:16]"
 CMD ["python3", "dashboard.py"]

@@ -7,9 +7,12 @@
 # Aman dijalankan ulang / buat update: data/ dan .env (password lama)
 # TIDAK dihapus dan tidak ditimpa. File program diganti dari staging
 # yang sudah divalidasi (atomik per file), proses lama distop dulu.
-# Pin commit yang sudah diaudit (disarankan):
+# Pin commit yang sudah diaudit (WAJIB buat download dari GitHub):
 #   PANEL_STEEL_COMMIT=<sha-40-hex> bash install.sh
-# Tanpa itu installer mengambil branch main terbaru (TIDAK terpin).
+# Download tanpa pin ditolak, kecuali eksplisit sadar risiko:
+#   PANEL_STEEL_ALLOW_UNPINNED=1 bash install.sh   (branch main terbaru)
+# Install dari folder zip/git lokal tidak download, pin tidak wajib;
+# kalau PANEL_STEEL_COMMIT diisi di folder git, HEAD wajib sama.
 # Reset password dashboard:  RESET_PASSWORD=1 bash install.sh
 set -euo pipefail
 
@@ -18,7 +21,16 @@ COMMIT="${PANEL_STEEL_COMMIT:-}"
 if [ -n "$COMMIT" ] && ! printf '%s' "$COMMIT" | grep -Eq '^[0-9a-fA-F]{40}$'; then
   echo "ERROR: PANEL_STEEL_COMMIT harus SHA commit 40 hex." >&2; exit 1
 fi
-[ -n "$COMMIT" ] || echo "PERINGATAN: install dari branch main (tidak terpin). Pin: PANEL_STEEL_COMMIT=<sha>."
+ALLOW_UNPINNED="${PANEL_STEEL_ALLOW_UNPINNED:-0}"
+wajib_pin_download() {
+  if [ -z "$COMMIT" ] && [ "$ALLOW_UNPINNED" != "1" ]; then
+    echo "ERROR: download dari GitHub wajib pin commit yang sudah diaudit." >&2
+    echo "  PANEL_STEEL_COMMIT=<sha-40-hex> bash install.sh" >&2
+    echo "Atau sadar risiko branch main terbaru: PANEL_STEEL_ALLOW_UNPINNED=1" >&2
+    exit 1
+  fi
+  [ -n "$COMMIT" ] || echo "PERINGATAN: download branch main TIDAK terpin (PANEL_STEEL_ALLOW_UNPINNED=1)."
+}
 
 # User yang menjalankan service: penginstall, bukan root bila bisa.
 PANEL_USER="$(id -un)"
@@ -52,7 +64,31 @@ fi
 
 # Stop proses panel lama (systemd/docker/manual dari folder panel)
 # sebelum file diganti, supaya tidak jalan campur kode lama+baru.
+# Instance yang benar: unit/container panel-steel yang menunjuk
+# folder LAIN bukan milik install ini — jangan distop/ditimpa
+# diam-diam (bisa panel orang/instance kedua). Berhenti + jelaskan.
+cek_instance_lama() {
+  if command -v systemctl >/dev/null && systemctl cat panel-steel >/dev/null 2>&1; then
+    local wd
+    wd="$(systemctl show panel-steel -p WorkingDirectory --value 2>/dev/null || true)"
+    if [ -n "$wd" ] && [ "$wd" != "$TARGET" ] && [ "$wd" != "${SCRIPT_DIR:-}" ]; then
+      echo "ERROR: service panel-steel yang ada menunjuk $wd, bukan $TARGET." >&2
+      echo "Itu instance lain; installer tidak menstop/menimpa-nya. Stop manual dulu kalau memang mau pindah." >&2
+      exit 1
+    fi
+  fi
+  if command -v docker >/dev/null && docker inspect panel-steel >/dev/null 2>&1; then
+    local proj
+    proj="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' panel-steel 2>/dev/null || true)"
+    if [ -n "$proj" ] && [ "$proj" != "$TARGET" ] && [ "$proj" != "${SCRIPT_DIR:-}" ]; then
+      echo "ERROR: container panel-steel yang ada dari project $proj, bukan $TARGET." >&2
+      echo "Itu instance lain; installer tidak menstop/menimpa-nya." >&2
+      exit 1
+    fi
+  fi
+}
 stop_proses_lama() {
+  cek_instance_lama
   if command -v systemctl >/dev/null && systemctl is-active --quiet panel-steel 2>/dev/null; then
     echo "==> Stop service panel-steel lama"; sudo systemctl stop panel-steel || true
   fi
@@ -72,31 +108,86 @@ stop_proses_lama() {
   done
 }
 
-# Salin file program dari staging tervalidasi ke TARGET, atomik per
-# file (tmp di folder tujuan + mv). data/ dan .env tidak disentuh.
+# Salin file program ALL-OR-NOTHING: semua file disiapkan dulu di
+# staging di filesystem yang sama + divalidasi, file lama di-backup,
+# baru dipasang; gagal di tengah = rollback ke set lama utuh
+# (tidak campur kode lama+baru). File program yang tidak ada di
+# staging (mis. requirements.lock lama) ikut dibuang supaya set
+# konsisten. data/ dan .env tidak disentuh.
 salin_program() {
-  local src="$1" f tmp
+  local src="$1" f stage backup
   is_panel_dir "$src" || { echo "ERROR: staging tidak lengkap di $src" >&2; exit 1; }
-  for f in dashboard.py engine.py steel_browser.py; do
+  for f in $PROGRAM_FILES; do
     [ -L "$src/$f" ] && { echo "ERROR: $src/$f symlink, ditolak." >&2; exit 1; }
   done
   for f in dashboard.py engine.py steel_browser.py; do
     python3 -c 'import sys; compile(open(sys.argv[1],encoding="utf-8").read(), sys.argv[1], "exec")' "$src/$f" \
       || { echo "ERROR: $f staging gagal compile, update dibatalkan." >&2; exit 1; }
   done
+  bash -n "$src/install.sh" \
+    || { echo "ERROR: install.sh staging gagal bash -n, update dibatalkan." >&2; exit 1; }
   mkdir -p "$TARGET"
+  stage="$(mktemp -d "$TARGET/.staging.XXXXXX")"
+  backup="$(mktemp -d "$TARGET/.backup.XXXXXX")"
   for f in $PROGRAM_FILES; do
     [ -f "$src/$f" ] || continue
-    [ -L "$src/$f" ] && { echo "ERROR: $src/$f symlink, ditolak." >&2; exit 1; }
-    tmp="$(mktemp "$TARGET/.tmp-$f.XXXXXX")"
-    cp "$src/$f" "$tmp"; chmod 644 "$tmp"; mv -f "$tmp" "$TARGET/$f"
+    cp "$src/$f" "$stage/$f" || { rm -rf "$stage" "$backup";
+      echo "ERROR: salin $f ke staging gagal, update dibatalkan (file lama utuh)." >&2; exit 1; }
+    chmod 644 "$stage/$f"
   done
-  chmod 755 "$TARGET/install.sh" 2>/dev/null || true
+  chmod 755 "$stage/install.sh" 2>/dev/null || true
+  for f in $PROGRAM_FILES; do
+    [ -f "$TARGET/$f" ] && [ ! -L "$TARGET/$f" ] && cp -a "$TARGET/$f" "$backup/$f" || true
+  done
+  local gagal=0
+  for f in $PROGRAM_FILES; do
+    if [ -f "$stage/$f" ]; then
+      mv -f "$stage/$f" "$TARGET/$f" || gagal=1
+    elif [ -e "$TARGET/$f" ]; then
+      rm -f "$TARGET/$f" || gagal=1
+    fi
+    [ "$gagal" = 1 ] && break
+  done
+  if [ "$gagal" = 1 ]; then
+    echo "ERROR: pasang file program gagal di tengah, rollback set lama." >&2
+    for f in $PROGRAM_FILES; do
+      if [ -f "$backup/$f" ]; then mv -f "$backup/$f" "$TARGET/$f" || true
+      else rm -f "$TARGET/$f" || true; fi
+    done
+    rm -rf "$stage" "$backup"; exit 1
+  fi
+  rm -rf "$stage" "$backup"
+}
+
+# Adopsi .env/data lama yang aman: .env wajib password panel yang
+# masuk akal, data wajib state.json JSON panel + tanpa symlink di
+# dalamnya (cp -a symlink bisa menunjuk keluar folder). Yang tidak
+# lolos TIDAK diadopsi diam-diam: installer berhenti + jelaskan.
+env_panel_valid() {
+  [ -f "$1" ] && [ ! -L "$1" ] || return 1
+  local pw
+  pw="$(grep -E '^DASHBOARD_PASSWORD=' "$1" | tail -1 | cut -d= -f2- || true)"
+  [ "${#pw}" -ge 12 ] && [ "$pw" != "ISI_PASSWORD" ] || return 1
+  grep -Eq '^DASHBOARD_PORT=[0-9]+$' "$1" || return 1
+}
+data_panel_valid() {
+  [ -d "$1" ] && [ ! -L "$1" ] && [ -f "$1/state.json" ] && [ ! -L "$1/state.json" ] || return 1
+  [ -z "$(find "$1" -type l -print -quit 2>/dev/null)" ] || return 1
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert isinstance(d,dict) and isinstance(d.get("accounts"),list) and isinstance(d.get("settings",{}),dict)' "$1/state.json" 2>/dev/null
 }
 
 # --- Tentukan sumber file program ------------------------------------------
 if [ -n "$SCRIPT_DIR" ] && is_panel_dir "$SCRIPT_DIR" && { [ -d "$SCRIPT_DIR/.git" ] || [ "$SCRIPT_DIR" = "$TARGET" ]; }; then
   # Git clone / sudah di target: pakai folder ini apa adanya.
+  # Pin diisi = HEAD wajib sama persis (terverifikasi, bukan janji).
+  if [ -n "$COMMIT" ]; then
+    if [ -d "$SCRIPT_DIR/.git" ] && command -v git >/dev/null; then
+      [ "$(git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null)" = "$(printf '%s' "$COMMIT" | tr 'A-F' 'a-f')" ] \
+        || { echo "ERROR: HEAD folder ini tidak sama PANEL_STEEL_COMMIT terpin. Checkout commit itu dulu." >&2; exit 1; }
+    else
+      echo "ERROR: PANEL_STEEL_COMMIT diisi tapi folder ini bukan git clone, pin tidak bisa diverifikasi." >&2; exit 1
+    fi
+  fi
   TARGET="$SCRIPT_DIR"; cd "$TARGET"; stop_proses_lama
 elif [ -n "$SCRIPT_DIR" ] && is_panel_dir "$SCRIPT_DIR"; then
   # Hasil extract zip (termasuk zip yang extract rata di home):
@@ -105,22 +196,30 @@ elif [ -n "$SCRIPT_DIR" ] && is_panel_dir "$SCRIPT_DIR"; then
   echo "==> Migrasi dari $SCRIPT_DIR ke $TARGET"
   stop_proses_lama
   salin_program "$SCRIPT_DIR"
-  if [ ! -f "$TARGET/.env" ] && [ -f "$SCRIPT_DIR/.env" ] && [ ! -L "$SCRIPT_DIR/.env" ]; then
+  if [ ! -f "$TARGET/.env" ] && [ -e "$SCRIPT_DIR/.env" ]; then
+    env_panel_valid "$SCRIPT_DIR/.env" \
+      || { echo "ERROR: .env di $SCRIPT_DIR tidak valid sebagai .env panel (password/port), tidak diadopsi. Perbaiki/hapus manual." >&2; exit 1; }
     cp "$SCRIPT_DIR/.env" "$TARGET/.env"; chmod 600 "$TARGET/.env"
     echo "==> .env lama dimigrasi (password tetap)"
   fi
-  if [ ! -e "$TARGET/data/state.json" ] && [ -f "$SCRIPT_DIR/data/state.json" ] && [ ! -L "$SCRIPT_DIR/data" ]; then
+  if [ ! -e "$TARGET/data/state.json" ] && [ -e "$SCRIPT_DIR/data/state.json" ]; then
+    data_panel_valid "$SCRIPT_DIR/data" \
+      || { echo "ERROR: data/ di $SCRIPT_DIR tidak valid (state.json bukan JSON panel / ada symlink), tidak diadopsi." >&2; exit 1; }
     mkdir -p "$TARGET/data"; cp -a "$SCRIPT_DIR/data/." "$TARGET/data/"
+    chmod 700 "$TARGET/data"; find "$TARGET/data" -type f -exec chmod 600 {} + 2>/dev/null || true
     echo "==> data/ lama dimigrasi"
   fi
   cd "$TARGET"
 else
+  wajib_pin_download
   echo "==> Download Panel Steel ke $TARGET"
   stop_proses_lama
   if [ -d "$TARGET/.git" ] && command -v git >/dev/null; then
     if [ -n "$COMMIT" ]; then
       git -C "$TARGET" fetch --depth 1 origin "$COMMIT" && git -C "$TARGET" checkout -q FETCH_HEAD \
         || { echo "ERROR: checkout commit terpin gagal, update dibatalkan." >&2; exit 1; }
+      [ "$(git -C "$TARGET" rev-parse HEAD)" = "$(printf '%s' "$COMMIT" | tr 'A-F' 'a-f')" ] \
+        || { echo "ERROR: HEAD sesudah checkout tidak sama commit terpin, update dibatalkan." >&2; exit 1; }
     else
       git -C "$TARGET" pull --ff-only || { echo "ERROR: git pull gagal, update dibatalkan (file lama tidak dicampur)." >&2; exit 1; }
     fi
@@ -135,8 +234,11 @@ else
           || { echo "ERROR: HEAD clone tidak sama dengan commit terpin." >&2; exit 1; }
       fi
       salin_program "$STAGING/repo"
+    elif [ -n "$COMMIT" ]; then
+      # Tarball tidak bisa membuktikan commit-nya dari isi file.
+      echo "ERROR: pin commit butuh git buat verifikasi HEAD. Install git, atau pakai zip commit itu." >&2; exit 1
     else
-      curl -fsSL "https://codeload.github.com/$REPO/tar.gz/${COMMIT:-refs/heads/main}" \
+      curl -fsSL "https://codeload.github.com/$REPO/tar.gz/refs/heads/main" \
         | tar -xz --strip-components=1 -C "$STAGING"
       salin_program "$STAGING"
     fi
@@ -150,9 +252,9 @@ echo "==> Folder panel: $PWD"
 [ -L .env ] && { echo "ERROR: .env symlink, ditolak (data terlindungi)." >&2; exit 1; }
 
 # .env lama dari home (installer versi lama) dipindah kalau panel belum punya.
-if [ ! -f .env ] && [ "$PWD" != "$PANEL_HOME" ] && [ -f "$PANEL_HOME/.env" ] && [ ! -L "$PANEL_HOME/.env" ] \
-   && grep -q '^DASHBOARD_PORT=18082' "$PANEL_HOME/.env" \
-   && grep -q '^DASHBOARD_PASSWORD=' "$PANEL_HOME/.env"; then
+if [ ! -f .env ] && [ "$PWD" != "$PANEL_HOME" ] && [ -f "$PANEL_HOME/.env" ] \
+   && grep -q '^DASHBOARD_PORT=18082$' "$PANEL_HOME/.env" \
+   && env_panel_valid "$PANEL_HOME/.env"; then
   cp "$PANEL_HOME/.env" .env; chmod 600 .env
   echo "==> .env lama dari $PANEL_HOME dipindahkan ke folder panel"
 fi
@@ -203,6 +305,27 @@ if [ -f "$DATA_DIR/state.json" ] && [ ! -L "$DATA_DIR/state.json" ]; then
 fi
 
 env_get() { grep -E "^$1=" .env | tail -1 | cut -d= -f2- | tr -d ' \r' || true; }
+# Identitas instance: healthcheck wajib membuktikan instance INI
+# yang menjawab, bukan panel-steel lain di port yang sama.
+INSTANCE_ID="$(env_get PANEL_INSTANCE_ID)"
+if ! printf '%s' "$INSTANCE_ID" | grep -Eq '^[A-Za-z0-9_-]{16,64}$'; then
+  INSTANCE_ID="$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')"
+  printf 'PANEL_INSTANCE_ID=%s\n' "$INSTANCE_ID" >> .env; chmod 600 .env
+  echo "==> PANEL_INSTANCE_ID dibuat di .env (identitas healthcheck instance ini)"
+fi
+INSTANCE_HASH="$(printf '%s' "$INSTANCE_ID" | python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.stdin.read().encode()).hexdigest()[:16])')"
+# Folder lock akun bersama panel lama: default di dalam data dir
+# (PrivateTmp systemd / tmpfs Docker mengisolasi /tmp). Panel lama
+# hanya ikut kalau PANEL_LOCK_DIR sama persis + user sama.
+LOCK_DIR="${PANEL_LOCK_DIR:-$(env_get PANEL_LOCK_DIR)}"
+LOCK_DIR="${LOCK_DIR:-$DATA_DIR/account-locks}"
+case "$LOCK_DIR" in /*) ;; *) LOCK_DIR="$PWD/$LOCK_DIR";; esac
+case "$LOCK_DIR" in *'"'*|*'\'*|*$'\n'*) echo "ERROR: PANEL_LOCK_DIR mengandung karakter tidak aman." >&2; exit 1;; esac
+[ -L "$LOCK_DIR" ] && { echo "ERROR: lock dir symlink, ditolak: $LOCK_DIR" >&2; exit 1; }
+mkdir -p "$LOCK_DIR"; chmod 700 "$LOCK_DIR" 2>/dev/null || true
+if ! grep -q '^PANEL_LOCK_DIR=' .env; then
+  printf 'PANEL_LOCK_DIR=%s\n' "$LOCK_DIR" >> .env; chmod 600 .env
+fi
 PORT="$(env_get DASHBOARD_PORT)"; PORT="${PORT:-18082}"
 printf '%s' "$PORT" | grep -Eq '^[0-9]+$' && [ "$PORT" -ge 1 ] && [ "$PORT" -le 65535 ] \
   || { echo "ERROR: DASHBOARD_PORT tidak valid di .env: $PORT" >&2; exit 1; }
@@ -214,15 +337,31 @@ miliki_panel() {  # $1=skip-data: data Docker tetap milik uid 10001
   [ "$(id -un)" = "$PANEL_USER" ] && return 0
   sudo chown "$PANEL_USER" "$PWD" .env 2>/dev/null || true
   for f in $PROGRAM_FILES; do [ -f "$f" ] && sudo chown "$PANEL_USER" "$f" 2>/dev/null || true; done
-  [ "${1:-}" = "skip-data" ] || find "$DATA_DIR" ! -type l -exec sudo chown "$PANEL_USER" {} + 2>/dev/null || true
+  if [ "${1:-}" = "skip-data" ]; then
+    # Lock dir Docker harus bisa ditulis uid container 10001.
+    find "$LOCK_DIR" ! -type l -exec sudo chown 10001:10001 {} + 2>/dev/null || true
+  else
+    find "$DATA_DIR" ! -type l -exec sudo chown "$PANEL_USER" {} + 2>/dev/null || true
+    find "$LOCK_DIR" ! -type l -exec sudo chown "$PANEL_USER" {} + 2>/dev/null || true
+  fi
 }
+MODE="systemd"
+if command -v docker >/dev/null && docker compose version >/dev/null 2>&1; then MODE="docker"; fi
 
-if command -v docker >/dev/null && docker compose version >/dev/null 2>&1; then
+if [ "$MODE" = "docker" ]; then
   echo "==> Docker ketemu, build + jalan"
-  # Container jalan uid 10001; data di-chown ke uid itu (symlink ditolak di atas).
-  find "$DATA_DIR" ! -type l -exec sudo chown 10001:10001 {} + 2>/dev/null \
-    || find "$DATA_DIR" ! -type l -exec chown 10001:10001 {} + 2>/dev/null || true
-  PANEL_DATA_DIR="$DATA_DIR" docker compose up -d --build
+  # Publish host default localhost; PANEL_HOST_BIND eksplisit saja
+  # yang membuka publik (DASHBOARD_BIND di .env tidak membuka host).
+  HOST_BIND="${PANEL_HOST_BIND:-$(env_get PANEL_HOST_BIND)}"
+  HOST_BIND="${HOST_BIND:-127.0.0.1}"
+  printf '%s' "$HOST_BIND" | grep -Eq '^[0-9A-Za-z.:_-]+$' \
+    || { echo "ERROR: PANEL_HOST_BIND tidak valid: $HOST_BIND" >&2; exit 1; }
+  [ "$HOST_BIND" = "0.0.0.0" ] && echo "PERINGATAN: PANEL_HOST_BIND=0.0.0.0 membuka dashboard HTTP ke publik (tidak terenkripsi)."
+  # Container jalan uid 10001; data+lock di-chown ke uid itu.
+  find "$DATA_DIR" "$LOCK_DIR" ! -type l -exec sudo chown 10001:10001 {} + 2>/dev/null \
+    || find "$DATA_DIR" "$LOCK_DIR" ! -type l -exec chown 10001:10001 {} + 2>/dev/null || true
+  PANEL_DATA_DIR="$DATA_DIR" PANEL_LOCK_DIR="$LOCK_DIR" PANEL_HOST_BIND="$HOST_BIND" \
+    DASHBOARD_PORT="$PORT" docker compose up -d --build
   echo "==> Log: docker compose logs -f"
 else
   echo "==> Docker tidak ada, pakai venv + systemd"
@@ -244,6 +383,14 @@ else
   find venv ! -type l -exec sudo chown "$PANEL_USER" {} + 2>/dev/null || true
   # Unit digenerate langsung (tanpa sed rapuh), path di-quote, % di-escape.
   esc() { printf '%s' "$1" | sed 's/%/%%/g'; }
+  # WorkingDirectory/EnvironmentFile TIDAK boleh di-quote di systemd
+  # (path berquote = fatal "path is not absolute", terverifikasi
+  # systemd-analyze). Spasi di-escape \x20, % jadi %%.
+  esc_path() { printf '%s' "$1" | sed 's/%/%%/g; s/ /\\x20/g'; }
+  # PrivateTmp mengisolasi /tmp: lock dir di /tmp wajib BindPaths
+  # supaya benar-benar folder yang sama dengan panel lama.
+  BIND_PATHS=""
+  case "$LOCK_DIR" in /tmp/*) BIND_PATHS="BindPaths=\"$(esc "$LOCK_DIR")\"";; esac
   UNIT_TMP="$(mktemp)"
   cat > "$UNIT_TMP" <<EOF
 [Unit]
@@ -253,10 +400,12 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 [Service]
 User=$PANEL_USER
-WorkingDirectory="$(esc "$PWD")"
-EnvironmentFile="$(esc "$PWD/.env")"
+WorkingDirectory=$(esc_path "$PWD")
+EnvironmentFile=$(esc_path "$PWD/.env")
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment="PANEL_DATA_DIR=$(esc "$DATA_DIR")"
+Environment="PANEL_LOCK_DIR=$(esc "$LOCK_DIR")"
+$BIND_PATHS
 ExecStart="$(esc "$PWD/venv/bin/python")" dashboard.py
 Restart=on-failure
 RestartSec=5
@@ -268,7 +417,7 @@ ProtectHome=read-only
 ProtectKernelTunables=true
 ProtectControlGroups=true
 LockPersonality=true
-ReadWritePaths="$(esc "$DATA_DIR")"
+ReadWritePaths="$(esc "$DATA_DIR")" "$(esc "$LOCK_DIR")"
 UMask=0077
 [Install]
 WantedBy=multi-user.target
@@ -282,34 +431,49 @@ EOF
   sudo systemctl restart panel-steel
   echo "==> Log: journalctl -u panel-steel -f"
 fi
-if command -v docker >/dev/null && docker compose version >/dev/null 2>&1; then
+if [ "$MODE" = "docker" ]; then
   miliki_panel skip-data  # data tetap 10001 buat container
 else
   miliki_panel
 fi
 
-# Healthcheck identitas: harus Panel Steel ini (/healthz), bukan
-# aplikasi lain yang kebetulan menjawab di port yang sama.
-BIND_CHK="$BIND"
+# Healthcheck identitas instance: /healthz wajib mengaku
+# panel-steel + instance hash .env INI (panel lain di port yang
+# sama tidak diklaim berhasil), dan proses/container yang jalan
+# wajib yang baru distart installer ini.
+if [ "$MODE" = "docker" ]; then BIND_EFEKTIF="${HOST_BIND:-127.0.0.1}"; else BIND_EFEKTIF="$BIND"; fi
+BIND_CHK="$BIND_EFEKTIF"
 case "$BIND_CHK" in 0.0.0.0|::|"") BIND_CHK=127.0.0.1;; esac
 SEHAT=0
 for _ in $(seq 1 15); do
-  if curl -fsS --max-time 3 "http://$BIND_CHK:$PORT/healthz" 2>/dev/null | grep -q '"app": *"panel-steel"'; then SEHAT=1; break; fi
+  HZ="$(curl -fsS --max-time 3 "http://$BIND_CHK:$PORT/healthz" 2>/dev/null || true)"
+  if printf '%s' "$HZ" | grep -q '"app": *"panel-steel"' \
+     && printf '%s' "$HZ" | grep -q "\"instance\": *\"$INSTANCE_HASH\""; then SEHAT=1; break; fi
   sleep 2
 done
+if [ "$SEHAT" = 1 ] && [ "$MODE" = "docker" ]; then
+  [ "$(docker inspect -f '{{.State.Running}}' panel-steel 2>/dev/null || echo false)" = "true" ] || SEHAT=0
+fi
+if [ "$SEHAT" = 1 ] && [ "$MODE" = "systemd" ] && command -v systemctl >/dev/null; then
+  systemctl is-active --quiet panel-steel 2>/dev/null || SEHAT=0
+  MAIN_PID="$(systemctl show panel-steel -p MainPID --value 2>/dev/null || echo 0)"
+  if [ "${MAIN_PID:-0}" -gt 0 ] 2>/dev/null; then
+    [ "$(readlink "/proc/$MAIN_PID/cwd" 2>/dev/null || true)" = "$PWD" ] || SEHAT=0
+  fi
+fi
 if [ "$SEHAT" != 1 ]; then
-  echo "ERROR: Panel Steel tidak menjawab /healthz di http://$BIND_CHK:$PORT sesudah 30 detik." >&2
+  echo "ERROR: instance Panel Steel ini tidak terbukti sehat di http://$BIND_CHK:$PORT sesudah 30 detik." >&2
   echo "Cek log: docker compose logs -f   ATAU   journalctl -u panel-steel -f" >&2
   exit 1
 fi
 IP="$(curl -fsS --max-time 5 https://api.ipify.org 2>/dev/null || hostname -I | awk '{print $1}')"
 echo ""
 echo "=================================================="
-if [ "$BIND" = "127.0.0.1" ] || [ "$BIND" = "localhost" ]; then
+if [ "$BIND_EFEKTIF" = "127.0.0.1" ] || [ "$BIND_EFEKTIF" = "localhost" ]; then
   echo " BERHASIL. Dashboard lokal: http://127.0.0.1:$PORT"
   echo " Akses dari HP: SSH tunnel / Tailscale / HTTPS reverse proxy (jangan buka port publik)."
 else
-  echo " BERHASIL. Dashboard: http://$IP:$PORT (bind $BIND)"
+  echo " BERHASIL. Dashboard: http://$IP:$PORT (bind $BIND_EFEKTIF)"
   echo " PERINGATAN: HTTP publik tidak terenkripsi."
 fi
 echo " Login pakai password dashboard kamu."

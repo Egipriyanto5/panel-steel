@@ -4,8 +4,9 @@ Panel tugas pr.social (follow + like) model Kernel: aksi Instagram
 dijalankan di **Steel cloud browser**, bukan instagrapi dan bukan
 browser di VPS. Tiap akun punya profile Steel sendiri
 (`persistProfile` + `profileId` per akun), proxy sticky per akun
-(wajib, akun tidak jalan tanpa proxy), session Steel timeout 15 menit dan selalu
-di-release sesudah aksi.
+(wajib, akun tidak jalan tanpa proxy), session Steel timeout maks 5 menit (dipotong di sisi browser)
+dan selalu di-release sesudah aksi; egress IP+negara dibuktikan
+dari dalam session sebelum IG disentuh.
 
 Aturan main sama seperti Panel Tugas:
 
@@ -50,9 +51,15 @@ Docker dipakai otomatis kalau ada; kalau tidak, venv + systemd.
 Jalankan `bash install.sh` lagi untuk update — `data/` dan `.env`
 tidak dihapus.
 
-**Batasan installer (jujur):** tanpa pin, installer mengambil branch
-`main` terbaru dari GitHub (tidak terpin). Pin commit yang sudah
-diaudit: `PANEL_STEEL_COMMIT=<sha-40-hex> bash install.sh`.
+**Batasan installer (jujur):** download dari GitHub wajib pin
+commit yang sudah diaudit:
+`PANEL_STEEL_COMMIT=<sha-40-hex> bash install.sh` (HEAD
+diverifikasi; tarball tanpa git ditolak karena pin tidak bisa
+dibuktikan). Branch `main` terbaru hanya kalau eksplisit
+`PANEL_STEEL_ALLOW_UNPINNED=1`. Install dari zip/git lokal tidak
+download. Base image Docker dipin versi, belum digest (digest
+tidak dikarang; pin lewat `--build-arg BASE_IMAGE=...@sha256:...`
+sesudah verifikasi registry).
 Dependency: versi langsung dipin di `requirements.txt`, tapi belum
 ada hash-lock (`requirements.lock`) — kalau file itu ditambahkan,
 installer + Dockerfile otomatis pakai `pip --require-hashes`.
@@ -232,8 +239,8 @@ tidak pasti, profile Steel terikat per API key/project, import
 tidak menghidupkan akun terparkir dan setting divalidasi/clamp,
 reset parkir wajib reauth password, XSS nama/label di-escape,
 state korup dikarantina + save fsync, lock anti-dobel atomik
-fail-closed di `/tmp/prsocial-account-locks` (panel lama belum
-membaca lock ini), login rate-limit + audit, header keamanan.
+fail-closed di folder lock akun (default `<data>/account-locks`;
+panel lama hanya ikut kalau `PANEL_LOCK_DIR` sama + user sama), login rate-limit + audit, header keamanan.
 HTTPS lewat reverse proxy/Tailscale/SSH tunnel — HTTP publik
 tidak terenkripsi.
 
@@ -385,3 +392,43 @@ on-failure` (nilai lama `unless-stopped` tidak valid di systemd) +
 hardening. Dependency: pip tidak di-upgrade, `--only-binary`, hash-lock
 dipakai bila `requirements.lock` ada — file itu saat ini belum ada,
 jadi dependency transitif jujur belum ter-hash.
+
+## Audit Yus 08:08 (fix dashboard/browser/installer)
+UI: card akun menampilkan pending tugas (state + target) dan WD
+belum jelas, dengan tombol **Resolve pending** / **Resolve WD**
+(confirm cek pr.social dulu + reauth password; resolve tidak klik
+ulang / tidak submit WD ulang). Alert Ringkasan menghitung
+pending/WD/orphan; daftar orphan Steel (release belum
+terkonfirmasi, link bukti, status jelas bukan bukti masih hidup)
+di tab Biaya Steel. Egress Steel dibuktikan dari dalam session
+(IP+negara cocok tes proxy salt yang sama) sebelum cookie
+di-inject/IG disentuh; snapshot proxy/settings dibekukan di awal
+tugas. Orphan: timeout session Steel dipotong maks 5 menit di
+sisi browser, id dari websocketUrl dipakai buat release, biaya
+orphan/release-unknown ditagih maksimum session penuh, timeout
+create/release adalah budget total (connect+read). Klasifikasi:
+evaluate gagal = macet (bukan ok), overlay fixed/absolute besar
+tanpa role terdeteksi, device viewport/DPR dipin deterministik
+per akun (akun lama bisa berubah sekali lalu stabil; model
+client-hints tetap dari Steel dan dicatat), viewport dibuktikan
+CDP layout metrics + ukuran screenshot render, bukan cuma
+innerWidth yang baru diset. Lock: default `<data>/account-locks`
+(bukan /tmp yang terisolasi PrivateTmp/tmpfs); installer systemd
+menambah BindPaths kalau lock di /tmp, Docker volume lock —
+panel lama hanya ikut kalau `PANEL_LOCK_DIR` sama + user sama.
+Import dashboard schema ketat (field dikenal, tipe/ukuran,
+NaN/Infinity ditolak, setting sensitif dibuang sebelum engine).
+Installer: stop hanya instance yang menunjuk folder ini (unit/
+container instance lain = berhenti + jelaskan), healthcheck
+identitas instance (`PANEL_INSTANCE_ID`) + proses/container yang
+baru distart, salin program all-or-nothing dengan rollback,
+adopsi .env/data lama divalidasi (symlink ditolak), pin commit
+wajib buat download + HEAD terverifikasi, chown data/lock sesuai
+mode (systemd user panel, Docker uid 10001), Docker publish host
+default 127.0.0.1. Export: stat state sebelum/sesudah harus sama
+(race proses lain = 409, hasil dibuang), log WD snapshot konsisten
++ header jumlah WD unknown. Lockout: IP klien asli dari
+X-Forwarded-For hanya dari proxy tepercaya (bind loopback /
+`DASHBOARD_TRUST_PROXY=1`), cap global 100 gagal/15 menit.
+Dependency jujur: versi langsung dipin, transitif belum ter-hash
+(`requirements.lock` belum ada), base image belum digest.
